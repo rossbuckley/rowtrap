@@ -1,6 +1,6 @@
 # STRIDE N+1 Gate
 
-![STRIDE demo](stride-demo.gif)
+![STRIDE terminal demo](stride-terminal.gif)
 
 **Your ORM — or an AI-generated PR — is quietly turning one page into hundreds of database round trips. STRIDE fails the PR that introduces it.**
 
