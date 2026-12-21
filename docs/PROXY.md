@@ -32,7 +32,7 @@ stride proxy --listen 0.0.0.0:6432 --upstream db.internal:5432 --metrics-listen 
 | Flag | Default | Purpose |
 |---|---|---|
 | `--isolation burst\|tx-only` | `burst` | `burst`: speculate outside aborted transactions; `tx-only`: speculate only inside explicit transactions |
-| `--burst-gap-ms` | 15 | idle gap after which the micro-buffer is flushed (bounds cross-connection staleness) |
+| `--burst-gap-ms` | 15 | idle gap after which the micro-buffer is flushed (bounds cross-connection staleness). `stride ci-gate` defaults to 500, because it never serves buffered rows |
 | `--pgbouncer-compat` | off | zero named backend statements/portals: every batch is `Parse("")→Bind→Execute→Sync` (PgBouncer < 1.21 / RDS Proxy transaction pooling) |
 | `--inline-limit-max` | 1024 | bound `LIMIT $N` values `1..=N` are inlined as literals into a dedicated `__stride_b_*_l<n>` statement (per-connection LRU of 32, evicted statements closed upstream); `0` disables |
 | `--upstream-tls` | `disable` | `disable\|prefer\|require\|verify-ca\|verify-full`, with `--upstream-ca`, `--upstream-sni` |

@@ -24,8 +24,16 @@ inputs:
     description: "Maximum per-chain amplification (child queries per needed query). Empty = unlimited."
     required: false
     default: ""
+  burst-gap-ms:
+    description: "Longest pause in milliseconds between two queries of the same N+1 loop. Raise it if your tests do slow work per row. Empty = STRIDE's default (500)."
+    required: false
+    default: ""
+  allow-zero-queries:
+    description: "Set to true to pass when the tests send no queries through STRIDE. By default that fails with exit code 4, because nothing was checked."
+    required: false
+    default: "false"
   version:
-    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.0.2). Empty = the ref this action was used at, else v1.0.2."
+    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.0.3). Empty = the ref this action was used at, else v1.0.3."
     required: false
     default: ""
   stride-bin:
@@ -43,7 +51,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: "ci-gate exit code: 0 pass, 2 N+1 policy violation, otherwise the test command's own code (3 license, 4 internal)."
+    description: "ci-gate exit code: 0 pass, 2 N+1 policy violation, otherwise the test command's own code (3 license, 4 internal error or no queries intercepted)."
     value: ${{ steps.gate.outputs.exit-code }}
   markdown-report:
     value: ${{ steps.gate.outputs.markdown }}
@@ -87,7 +95,7 @@ runs:
         if [ -z "${VERSION}" ]; then
           case "${ACTION_REF}" in
             v*) VERSION="${ACTION_REF}" ;;
-            *)  VERSION="v1.0.2" ;;
+            *)  VERSION="v1.0.3" ;;
           esac
         fi
 
@@ -129,6 +137,8 @@ runs:
         STRIDE_MAX_CHAINS: ${{ inputs.max-n1-chains }}
         STRIDE_MAX_ELIMINATED: ${{ inputs.max-eliminated-queries }}
         STRIDE_MAX_AMP: ${{ inputs.max-amplification }}
+        STRIDE_BURST_GAP_MS_INPUT: ${{ inputs.burst-gap-ms }}
+        STRIDE_ALLOW_ZERO: ${{ inputs.allow-zero-queries }}
         STRIDE_LICENSE_KEY: ${{ inputs.license-key }}
         # Free on public repos, paid on private repos. The binary also
         # auto-detects this from the event payload; passing it explicitly
@@ -144,9 +154,13 @@ runs:
               --json-out "${REPORT_DIR}/n1-report.json" --html-out "${REPORT_DIR}/n1-report.html")
         if [ -n "${STRIDE_MAX_ELIMINATED}" ]; then args+=(--max-eliminated-queries "${STRIDE_MAX_ELIMINATED}"); fi
         if [ -n "${STRIDE_MAX_AMP}" ]; then args+=(--max-amplification "${STRIDE_MAX_AMP}"); fi
+        if [ -n "${STRIDE_BURST_GAP_MS_INPUT}" ]; then args+=(--burst-gap-ms "${STRIDE_BURST_GAP_MS_INPUT}"); fi
+        if [ "${STRIDE_ALLOW_ZERO}" = "true" ]; then args+=(--allow-zero-queries); fi
         if [ "${STRIDE_REPO_PRIVATE}" = "true" ]; then args+=(--require-license); fi
-        "${STRIDE}" "${args[@]}" -- bash -c "${STRIDE_TEST_COMMAND}"
-        rc=$?
+        # GitHub runs this script with `bash -e`: catch the gate's exit code, or the script would
+        # stop here on a blocked build and never write the outputs or the job summary.
+        rc=0
+        "${STRIDE}" "${args[@]}" -- bash -c "${STRIDE_TEST_COMMAND}" || rc=$?
         {
           echo "exit-code=${rc}"
           echo "markdown=${REPORT_DIR}/n1-report.md"

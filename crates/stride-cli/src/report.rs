@@ -278,6 +278,7 @@ pub struct CiPolicy {
     pub max_n1_chains: u64,
     pub max_eliminated_queries: Option<u64>,
     pub max_amplification: Option<f64>,
+    pub allow_zero_queries: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -298,10 +299,15 @@ pub struct CiGateReport {
     pub policy: CiPolicy,
     pub checks: Vec<PolicyCheck>,
     pub violating_chain_ranks: Vec<usize>,
+    /// The tests passed but sent nothing through the tap, so no policy was actually checked.
+    pub tap_bypassed: bool,
     pub audit: AuditReport,
 }
 
 pub const EXIT_POLICY_VIOLATION: i32 = 2;
+/// The gate could not do its job: here, because no query reached the tap.
+pub const EXIT_TAP_BYPASSED: i32 = 4;
+pub const TAP_BYPASSED_HELP: &str = "The tests passed, but none of their queries went through the STRIDE tap, so nothing was checked. Set DATABASE_URL in the environment STRIDE runs in (not inside the test command), or pass the tap's port to your app, for example DB_PORT=$STRIDE_PORT. If this suite really runs no queries, use --allow-zero-queries (action input: allow-zero-queries).";
 
 impl CiGateReport {
     pub fn evaluate(
@@ -354,7 +360,14 @@ impl CiGateReport {
             .collect();
 
         let policy_ok = checks.iter().all(|c| c.passed);
+        let tap_bypassed = test_exit_code == Some(0)
+            && audit.intercepted_queries == 0
+            && !policy.allow_zero_queries;
         let (verdict, exit_code) = match test_exit_code {
+            Some(0) if tap_bypassed => (
+                "FAIL: 0 queries intercepted, tests bypassed the tap".to_owned(),
+                EXIT_TAP_BYPASSED,
+            ),
             Some(0) if policy_ok => ("PASS".to_owned(), 0),
             Some(0) => ("FAIL: N+1 policy violation".to_owned(), EXIT_POLICY_VIOLATION),
             Some(code) => (format!("FAIL: test command exited with {code}"), code),
@@ -369,6 +382,7 @@ impl CiGateReport {
             policy,
             checks,
             violating_chain_ranks,
+            tap_bypassed,
             audit,
         }
     }
@@ -396,6 +410,9 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
         a.stride_version
     );
     let _ = writeln!(md);
+    if r.tap_bypassed {
+        let _ = writeln!(md, "> {TAP_BYPASSED_HELP}\n");
+    }
     let _ = writeln!(md, "| Policy | Limit | Observed | Result |");
     let _ = writeln!(md, "|---|---:|---:|:---:|");
     for c in &r.checks {
@@ -489,6 +506,13 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
             )
         }),
     ));
+    if r.tap_bypassed {
+        cases.push((
+            "stride.ci_gate".to_owned(),
+            "queries went through the tap".to_owned(),
+            Some((r.verdict.clone(), TAP_BYPASSED_HELP.to_owned())),
+        ));
+    }
     for c in &r.checks {
         cases.push((
             "stride.ci_gate.policy".to_owned(),
@@ -665,6 +689,9 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
             "<div class=\"verdict {cls}\">{}</div>",
             html_escape(&r.verdict)
         );
+        if r.tap_bypassed {
+            let _ = write!(h, "<p>{}</p>", html_escape(TAP_BYPASSED_HELP));
+        }
     }
     h.push_str("</header>\n");
 
@@ -1010,6 +1037,7 @@ mod tests {
             max_n1_chains: 0,
             max_eliminated_queries: None,
             max_amplification: None,
+            allow_zero_queries: false,
         };
         let clean = CiGateReport::evaluate(
             sample_audit(vec![]),
@@ -1039,6 +1067,42 @@ mod tests {
     }
 
     #[test]
+    fn zero_intercepted_queries_fail_loudly_unless_allowed() {
+        let eval = |allow_zero_queries, test_exit| {
+            let mut audit = sample_audit(vec![]);
+            audit.intercepted_queries = 0;
+            CiGateReport::evaluate(
+                audit,
+                CiPolicy {
+                    max_n1_chains: 0,
+                    max_eliminated_queries: None,
+                    max_amplification: None,
+                    allow_zero_queries,
+                },
+                vec!["pytest".into()],
+                Some(test_exit),
+                "x".into(),
+            )
+        };
+        let bypassed = eval(false, 0);
+        assert_eq!(bypassed.exit_code, EXIT_TAP_BYPASSED);
+        assert!(bypassed.tap_bypassed);
+        for out in [
+            render_ci_markdown(&bypassed),
+            render_audit_html(&bypassed.audit, Some(&bypassed)),
+            render_ci_junit(&bypassed),
+        ] {
+            assert!(out.contains("0 queries intercepted"), "{out}");
+            assert!(out.contains("DB_PORT=$STRIDE_PORT"), "{out}");
+        }
+        assert!(render_ci_junit(&bypassed).contains(r#"failures="1""#));
+
+        assert_eq!(eval(true, 0).exit_code, 0);
+        // A failing test command keeps its own exit code.
+        assert_eq!(eval(false, 7).exit_code, 7);
+    }
+
+    #[test]
     fn zero_eliminated_chain_does_not_fail_ci() {
         let idle = ChainReport {
             rank: 2,
@@ -1053,6 +1117,7 @@ mod tests {
             max_n1_chains: 0,
             max_eliminated_queries: None,
             max_amplification: None,
+            allow_zero_queries: false,
         };
         let eval = |chains| {
             CiGateReport::evaluate(
@@ -1123,6 +1188,7 @@ mod tests {
                 max_n1_chains: 0,
                 max_eliminated_queries: None,
                 max_amplification: None,
+                allow_zero_queries: false,
             },
             vec!["t".into()],
             Some(0),
@@ -1157,6 +1223,7 @@ mod tests {
             max_n1_chains: 10,
             max_eliminated_queries: Some(100),
             max_amplification: Some(5.0),
+            allow_zero_queries: false,
         };
         let r = CiGateReport::evaluate(
             sample_audit(vec![sample_chain()]),
@@ -1180,6 +1247,7 @@ mod tests {
                 max_n1_chains: 0,
                 max_eliminated_queries: None,
                 max_amplification: None,
+                allow_zero_queries: false,
             },
             vec!["t".into()],
             Some(0),
@@ -1210,6 +1278,7 @@ mod tests {
                 max_n1_chains: 0,
                 max_eliminated_queries: None,
                 max_amplification: None,
+                allow_zero_queries: false,
             },
             vec!["pytest".into()],
             Some(0),

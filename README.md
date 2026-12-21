@@ -17,7 +17,7 @@ STRIDE runs your existing test suite behind a passive PostgreSQL tap. It watches
 Replace your test step with this:
 
 ```yaml
-- uses: rossbuckley/stride@v1.0.2
+- uses: rossbuckley/stride@v1.0.3
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -60,7 +60,7 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements.txt
 
-      - uses: rossbuckley/stride@v1.0.2
+      - uses: rossbuckley/stride@v1.0.3
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
         with:
@@ -76,7 +76,7 @@ jobs:
 If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 
 ```yaml
-- uses: rossbuckley/stride@v1.0.2
+- uses: rossbuckley/stride@v1.0.3
   env:
     DB_HOST: "127.0.0.1"
   with:
@@ -87,12 +87,12 @@ If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 
 ## What a failure looks like
 
-This is the unedited report from v1.0.2 for [`lazy_n1_test.py`](tests/ci_gate_fixtures/lazy_n1_test.py), a test that passes while running 51 queries. The build exits `2`.
+This is the unedited report from v1.0.3 for [`lazy_n1_test.py`](tests/ci_gate_fixtures/lazy_n1_test.py), a test that passes while running 51 queries. The build exits `2`.
 
 ````markdown
 ## ❌ STRIDE N+1 Gate: FAIL: N+1 policy violation
 
-`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.0.2
+`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.0.3
 
 | Policy | Limit | Observed | Result |
 |---|---:|---:|:---:|
@@ -124,7 +124,7 @@ ORDER BY id
 _Fix: eager-load the child relation (e.g. `selectinload` / `includes` / `Preload`) or fetch children with `WHERE order_id = ANY($1)` once per parent result._
 ````
 
-The same result is written as JUnit XML, JSON and a self-contained HTML page. The file paths are available as step outputs.
+The same result is written as JUnit XML, JSON and a self-contained HTML page. The file paths and exit code are also available as step outputs, including when the gate fails the build.
 
 ## Already have N+1s?
 
@@ -138,7 +138,7 @@ Because it is a count, fixing one chain and adding another keeps the build green
 
 ## Tested on real suites
 
-We ran v1.0.2 against two open-source projects, unmodified and then with N+1s planted in their code:
+We ran v1.0.3 against two open-source projects, unmodified and then with N+1s planted in their code:
 
 | Project | Stack | Tests passing behind STRIDE | False positives | Planted N+1s caught |
 |---|---|---:|---:|---:|
@@ -151,7 +151,7 @@ No test broke and there were no wire errors. The planted N+1s were a role-named 
 
 - **PostgreSQL only.**
 - **Your tests have to exercise the loop with at least 3 different parent rows.** With one or two rows, batching saves nothing, so STRIDE reports nothing.
-- **Slow loops are missed.** If your code spends about 15 ms or more on each row between queries, the chain is not reported. On the command line, `--burst-gap-ms 1000` raises that limit. The GitHub Action doesn't have this setting yet.
+- **Very slow loops need a setting.** A loop is only recognised if the pause between its queries stays under 500 ms. If your tests do slower work on each row, raise `burst-gap-ms`.
 - **Loops that also write are missed.** A write on the same connection between the reads resets detection, because those reads can't safely be batched.
 - **Large, query-heavy suites run slower.** The healthchecks suite (about 56,000 queries) took roughly 45% longer behind STRIDE, measured on v1.0.1 on a laptop. The FastAPI suite showed no measurable change.
 - **Projected savings can shift by a query or two between runs** on a busy machine, so prefer `max-n1-chains` over exact query budgets.
@@ -165,19 +165,21 @@ No test broke and there were no wire errors. The planted N+1s were a role-named 
 | `max-n1-chains` | `--max-n1-chains` | `0` | N+1 chains allowed |
 | `max-eliminated-queries` | `--max-eliminated-queries` | unlimited | redundant queries allowed |
 | `max-amplification` | `--max-amplification` | unlimited | child queries issued ÷ child queries needed, per chain |
+| `burst-gap-ms` | `--burst-gap-ms` | `500` | longest pause, in milliseconds, between two queries of the same loop |
+| `allow-zero-queries` | `--allow-zero-queries` | `false` | pass even when no query went through the tap |
 | `license-key` | `--license-key` | — | required on private repositories |
 | `report-dir` | `--markdown-out`, `--junit-out`, `--json-out`, `--html-out` | `$RUNNER_TEMP/stride-n1` | where reports are written |
 
 Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. Set `DATABASE_URL` in `env:` as shown above. Setting it inside `test-command` would bypass the tap.
 
-**Check your first report.** If it says `0 queries intercepted`, your tests did not go through the tap, and the gate passed without checking anything.
+**If the gate exits `4` with `0 queries intercepted`,** your tests passed but never went through the tap, so nothing was checked. Set `DATABASE_URL` in `env:`, or pass `DB_PORT=$STRIDE_PORT` as in the Django example. For a suite that really runs no queries, set `allow-zero-queries: "true"`.
 
 | Exit code | Meaning |
 |---|---|
 | `0` | tests passed, policy passed |
 | `2` | tests passed, N+1 policy violated |
 | `3` | licence error |
-| `4` | internal error |
+| `4` | nothing was checked: no queries went through the tap, or an internal error |
 | other | your test command failed; its own exit code is kept |
 
 ## Run it locally or in other CI
@@ -185,7 +187,7 @@ Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. 
 Local runs are free and need no key. Download the Linux binary from [Releases](https://github.com/rossbuckley/stride/releases/latest), or build it (Rust, a C toolchain and cmake):
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.0.2 stride-cli
+cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.0.3 stride-cli
 ```
 
 ```bash

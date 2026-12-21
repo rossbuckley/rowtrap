@@ -14,6 +14,8 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
+import textwrap
 import time
 import urllib.error
 import urllib.request
@@ -1599,7 +1601,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     env["DATABASE_URL"] = f"postgresql://{PG_USER}@{PG_HOST}:{VANILLA_PORT}/{PG_DB}"
     env.pop("STRIDE_LICENSE_KEY", None)
 
-    def gate(script: list[str]) -> subprocess.CompletedProcess[str]:
+    def gate(script: list[str], *flags: str) -> subprocess.CompletedProcess[str]:
         for f in (md, xml_path, html, js):
             if os.path.exists(f):
                 os.remove(f)
@@ -1619,6 +1621,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
                 html,
                 "--json-out",
                 js,
+                *flags,
                 "--",
                 *script,
             ],
@@ -1672,6 +1675,66 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     proxied = get_metrics()
     assert proxied["batch_queries_total"] == 0, f"active proxy must stay fail-closed: {proxied}"
 
+    # 30 ms of work per row between queries is caught with default settings. The old 15 ms gap
+    # (still the proxy's default) would have missed it.
+    slow_script = [sys.executable, os.path.join(fixtures, "slow_n1_test.py")]
+    slow = gate(slow_script)
+    assert slow.returncode == 2, f"slow N+1 must exit 2: rc={slow.returncode}\n{slow.stderr[-1500:]}"
+    slow_chains = json.load(open(js))["audit"]["chains"]
+    assert [c["join_key"] for c in slow_chains] == ["orders.id -> order_items.order_id"], slow_chains
+    assert gate(slow_script, "--burst-gap-ms", "15").returncode == 0, "--burst-gap-ms must be honoured"
+
+    # A run that never touches the tap checked nothing: exit 4, unless explicitly allowed.
+    no_queries = [sys.executable, "-c", "pass"]
+    bypassed = gate(no_queries)
+    assert bypassed.returncode == 4, f"0 queries must exit 4: rc={bypassed.returncode}\n{bypassed.stderr[-1500:]}"
+    assert "DB_PORT=$STRIDE_PORT" in bypassed.stderr and "0 queries intercepted" in open(md).read()
+    assert gate(no_queries, "--allow-zero-queries").returncode == 0
+
+    # The GitHub Action must publish its outputs and job summary on a blocked build too. Run its
+    # script with the shell flags GitHub uses, `-e` included.
+    action = open(os.path.join(os.path.dirname(fixtures), "..", "action.yml")).read()
+    gate_step = action[action.index("- name: Run tests behind the STRIDE N+1 gate"):]
+    action_script = textwrap.dedent(gate_step.split("run: |\n", 1)[1])
+
+    def run_action(test_command: str) -> tuple[int, dict[str, str], str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            script, output, summary = (os.path.join(tmp, n) for n in ("step.sh", "output", "summary"))
+            open(script, "w").write(action_script)
+            step = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script],
+                env={
+                    **env,
+                    "STRIDE": STRIDE_BIN,
+                    "STRIDE_UPSTREAM": f"{PG_HOST}:{VANILLA_PORT}",
+                    "STRIDE_TEST_COMMAND": test_command,
+                    "STRIDE_MAX_CHAINS": "0",
+                    "STRIDE_MAX_ELIMINATED": "",
+                    "STRIDE_MAX_AMP": "",
+                    "STRIDE_BURST_GAP_MS_INPUT": "",
+                    "STRIDE_ALLOW_ZERO": "false",
+                    "STRIDE_LICENSE_KEY": "",
+                    "STRIDE_REPO_PRIVATE": "false",
+                    "REPORT_DIR": os.path.join(tmp, "reports"),
+                    "GITHUB_OUTPUT": output,
+                    "GITHUB_STEP_SUMMARY": summary,
+                },
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert os.path.exists(output), f"action wrote no outputs: rc={step.returncode}\n{step.stderr[-1500:]}"
+            outputs = dict(line.split("=", 1) for line in open(output).read().splitlines())
+            assert os.path.exists(outputs["json"]) and os.path.exists(outputs["html"]), outputs
+            return step.returncode, outputs, open(summary).read()
+
+    for fixture, want in (("lazy_n1_test.py", 2), ("eager_test.py", 0)):
+        rc, outputs, summary = run_action(f"{sys.executable} {os.path.join(fixtures, fixture)}")
+        assert (rc, outputs["exit-code"]) == (want, str(want)), (fixture, rc, outputs)
+        assert "STRIDE N+1 Gate" in summary, "the job summary must carry the report"
+    rc, outputs, _ = run_action("true")
+    assert (rc, outputs["exit-code"]) == (4, "4"), (rc, outputs)
+
     # A failing test command's own exit code is preserved (distinct from policy exit 2).
     failing = gate([sys.executable, "-c", "import sys; sys.exit(1)"])
     assert failing.returncode == 1, f"test failure exit code must be preserved, got {failing.returncode}"
@@ -1679,7 +1742,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     return (
         f"eager -> exit 0 (0 chains) | lazy N+1 -> exit 2 ({chain['observed_child_queries']} child queries, "
         f"{chain['amplification']:.1f}x amplification, {len(failures)} JUnit failure(s)) | "
-        f"UNION parent -> exit 2, proxy batches=0 | failing tests -> exit 1 | HTML {len(html_text) // 1024} KiB, 0 external refs"
+        f"UNION parent -> exit 2, proxy batches=0 | 30 ms/row -> exit 2 | 0 queries -> exit 4 | action outputs on failure OK | failing tests -> exit 1 | HTML {len(html_text) // 1024} KiB, 0 external refs"
     )
 
 

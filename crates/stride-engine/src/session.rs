@@ -28,7 +28,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
 use crate::buffer::{
-    BufferKey, MicroBuffer, RESULT_FMT_ALL_TEXT, compute_result_format_tag, hash_non_target_params,
+    BufferKey, DEFAULT_MAX_BUFFER_BYTES, MicroBuffer, RESULT_FMT_ALL_TEXT, compute_result_format_tag, hash_non_target_params,
 };
 use crate::lineage::{MAX_LINEAGE_ROWS_PER_SOURCE, MissedSlotQuery, WaterfallDetector};
 use crate::telemetry::{
@@ -47,6 +47,9 @@ pub struct EngineConfig {
     pub mode: ProxyMode,
     pub isolation: IsolationPolicy,
     pub burst_gap: Duration,
+    /// How long a prefetched key stays valid. The proxy bounds staleness with
+    /// `DEFAULT_MICRO_BUFFER_TTL`; a passive tap serves no buffered rows, so it may wait longer.
+    pub micro_buffer_ttl: Duration,
     pub sim_rtt: Duration,
     pub upstream_tls: UpstreamTlsConfig,
     pub frontend_tls: Option<TlsAcceptor>,
@@ -218,6 +221,7 @@ pub async fn handle_client_connection(
         return Ok(());
     };
 
+    let micro_buffer = MicroBuffer::new(config.micro_buffer_ttl, DEFAULT_MAX_BUFFER_BYTES);
     let mut session = ConnectionSession {
         client,
         upstream,
@@ -233,7 +237,7 @@ pub async fn handle_client_connection(
         prepared_batch_stmts: HashSet::with_capacity(16),
         template_meta: HashMap::with_capacity(32),
         describe_cache: HashMap::with_capacity(32),
-        micro_buffer: MicroBuffer::default(),
+        micro_buffer,
         detector: WaterfallDetector::new(),
         passthrough_active: false,
         limit_stmt_lru: VecDeque::with_capacity(MAX_LIMIT_SPECIALIZED_STMTS + 1),
@@ -1111,7 +1115,7 @@ impl ConnectionSession {
     fn sync_ttl_and_demotion_telemetry(&mut self) {
         if self.micro_buffer.take_ttl_expired_count() > 0 {
             self.detector
-                .close_expired_windows(crate::buffer::DEFAULT_MICRO_BUFFER_TTL);
+                .close_expired_windows(self.config.micro_buffer_ttl);
         }
         let demotions = self.detector.take_demotions();
         if demotions > 0 {

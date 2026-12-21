@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use stride_ast::{StatementAnalysis, analyze_sql};
 use stride_engine::{
-    EngineConfig, IsolationPolicy, ProxyMode, Telemetry, handle_client_connection,
+    DEFAULT_MICRO_BUFFER_TTL, EngineConfig, IsolationPolicy, ProxyMode, Telemetry, handle_client_connection,
 };
 use stride_license::{FEATURE_CI_GATE, LicenseStatus, resolve_license};
 use stride_wire::{
@@ -22,8 +22,8 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::report::{
-    AuditReport, CiGateReport, CiPolicy, CostAssumptions, render_audit_html, render_ci_junit,
-    render_ci_markdown,
+    AuditReport, CiGateReport, CiPolicy, CostAssumptions, TAP_BYPASSED_HELP, render_audit_html,
+    render_ci_junit, render_ci_markdown,
 };
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -83,9 +83,10 @@ struct UpstreamArgs {
     #[arg(long, value_enum, default_value_t = CliIsolationMode::Burst)]
     isolation: CliIsolationMode,
 
-    /// Idle burst-gap auto-flush threshold in milliseconds (active under `--isolation burst`)
-    #[arg(long, default_value_t = 15)]
-    burst_gap_ms: u64,
+    /// Idle gap in milliseconds after which a query burst is considered over (active under
+    /// `--isolation burst`) [default: 15 for `proxy` and `audit`, 500 for `ci-gate`]
+    #[arg(long)]
+    burst_gap_ms: Option<u64>,
 
     /// Simulated upstream network round-trip latency in milliseconds
     #[arg(long, default_value_t = 0)]
@@ -306,6 +307,11 @@ struct CiGateArgs {
     #[arg(long)]
     max_amplification: Option<f64>,
 
+    /// Pass even if the test command sent no queries through the tap (default: exit 4, because
+    /// a run that bypassed the tap checked nothing)
+    #[arg(long, default_value_t = false)]
+    allow_zero_queries: bool,
+
     /// Write GitHub-flavored Markdown report (e.g. for $GITHUB_STEP_SUMMARY)
     #[arg(long)]
     markdown_out: Option<PathBuf>,
@@ -457,10 +463,24 @@ fn run_rewrite(sql: &str, keys: Option<String>, family: &str, slot: usize) -> Ex
 // Server lifecycle
 // -------------------------------------------------------------------------------------------
 
+/// Burst gap for `proxy` and `audit`: it bounds how stale a buffered row can be.
+const DEFAULT_BURST_GAP_MS: u64 = 15;
+/// Burst gap for `ci-gate`. The gate never serves buffered rows, so staleness is not a concern;
+/// the gap only has to outlast the per-row work of a slow test.
+const CI_GATE_BURST_GAP_MS: u64 = 500;
+/// `ci-gate` lets the burst gap be the only time limit on a chain.
+const CI_GATE_MICRO_BUFFER_TTL: Duration = Duration::from_secs(60);
+
+fn burst_gap_ms(args: &UpstreamArgs, mode_default: u64) -> u64 {
+    args.burst_gap_ms.unwrap_or(mode_default)
+}
+
 struct ServerSettings {
     listen: SocketAddr,
     metrics_listen: SocketAddr,
     upstream: UpstreamArgs,
+    burst_gap_ms: u64,
+    micro_buffer_ttl: Duration,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     pgbouncer_compat: bool,
@@ -523,7 +543,8 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
         upstream_addr,
         mode,
         isolation,
-        burst_gap: Duration::from_millis(s.upstream.burst_gap_ms),
+        burst_gap: Duration::from_millis(s.burst_gap_ms),
+        micro_buffer_ttl: s.micro_buffer_ttl,
         sim_rtt: Duration::from_millis(s.upstream.sim_rtt_ms),
         upstream_tls,
         frontend_tls: frontend_tls.clone(),
@@ -540,7 +561,7 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
         upstream_addr,
         s.upstream.upstream_tls,
         isolation,
-        s.upstream.burst_gap_ms,
+        s.burst_gap_ms,
         s.upstream.sim_rtt_ms,
         s.pgbouncer_compat,
         metrics_addr
@@ -642,6 +663,8 @@ async fn run_long_lived(
         ServerSettings {
             listen: args.listen,
             metrics_listen: args.metrics_listen,
+            burst_gap_ms: burst_gap_ms(&args.upstream, DEFAULT_BURST_GAP_MS),
+            micro_buffer_ttl: DEFAULT_MICRO_BUFFER_TTL,
             upstream: args.upstream,
             tls_cert: args.tls_cert,
             tls_key: args.tls_key,
@@ -1107,6 +1130,8 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             listen: args.listen,
             metrics_listen: args.metrics_listen,
             upstream: args.upstream.clone(),
+            burst_gap_ms: burst_gap_ms(&args.upstream, CI_GATE_BURST_GAP_MS),
+            micro_buffer_ttl: CI_GATE_MICRO_BUFFER_TTL,
             tls_cert: None,
             tls_key: None,
             pgbouncer_compat: false,
@@ -1190,6 +1215,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             max_n1_chains: args.max_n1_chains,
             max_eliminated_queries: args.max_eliminated_queries,
             max_amplification: args.max_amplification,
+            allow_zero_queries: args.allow_zero_queries,
         },
         args.command.clone(),
         test_exit_code,
@@ -1224,8 +1250,17 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         a.projected_stride_queries,
         a.queries_eliminated,
         a.chains.len(),
-        if report.policy_passed() { "passed" } else { "VIOLATED" }
+        if report.tap_bypassed {
+            "NOT CHECKED"
+        } else if report.policy_passed() {
+            "passed"
+        } else {
+            "VIOLATED"
+        }
     );
+    if report.tap_bypassed {
+        eprintln!("  - {TAP_BYPASSED_HELP}");
+    }
     for c in report.checks.iter().filter(|c| !c.passed) {
         eprintln!(
             "  - {} exceeded: observed {} > limit {}",
@@ -1244,6 +1279,32 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_gap_default_is_raised_for_ci_gate_only() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        let gate = |args: &[&str]| match parse(args) {
+            Commands::CiGate(a) => (
+                burst_gap_ms(&a.upstream, CI_GATE_BURST_GAP_MS),
+                a.allow_zero_queries,
+            ),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(gate(&["stride", "ci-gate", "--", "true"]), (500, false));
+        assert_eq!(
+            gate(&["stride", "ci-gate", "--burst-gap-ms", "40", "--allow-zero-queries", "--", "t"]),
+            (40, true)
+        );
+        for mode in ["proxy", "audit"] {
+            let (Commands::Proxy { server, .. } | Commands::Audit { server, .. }) =
+                parse(&["stride", mode])
+            else {
+                panic!("{mode}");
+            };
+            assert_eq!(burst_gap_ms(&server.upstream, DEFAULT_BURST_GAP_MS), 15, "{mode}");
+        }
+        assert_eq!(DEFAULT_MICRO_BUFFER_TTL, Duration::from_millis(100));
+    }
 
     #[test]
     fn database_url_rewrite_url_form() {
