@@ -1,0 +1,21 @@
+[package]
+name = "stride-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stride"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stride-ast = { path = "../stride-ast" }
+stride-engine = { path = "../stride-engine" }
+stride-license = { path = "../stride-license" }
+stride-wire = { path = "../stride-wire" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
