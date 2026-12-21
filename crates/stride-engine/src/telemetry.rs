@@ -1,0 +1,515 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
+use stride_ast::fast_hash64;
+
+use crate::control::ControlPlane;
+
+/// Max characters of parent/child SQL retained per chain for reports (`--html-out`, `ci-gate`).
+pub const REPORT_SQL_MAX_CHARS: usize = 4000;
+/// Max characters of SQL shown per chain in the terminal ROI receipt.
+const RECEIPT_SQL_MAX_CHARS: usize = 110;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    Proxy,
+    Audit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IsolationPolicy {
+    Burst,
+    TxOnly,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetectedChainSummary {
+    /// Whitespace-normalized parent SQL (up to `REPORT_SQL_MAX_CHARS`).
+    pub parent_sql: String,
+    pub parent_table: String,
+    pub parent_column: String,
+    /// Normalized child template (`__STRIDE_KEY__` marks the per-row join key slot).
+    pub child_template_sql: String,
+    /// First observed concrete child SQL text for this chain.
+    pub child_sql_example: String,
+    pub child_table: String,
+    pub child_column: String,
+    pub observed_child_queries: u64,
+    pub collapsed_batches: u64,
+    pub prefetched_keys: u64,
+    pub queries_eliminated: u64,
+}
+
+impl DetectedChainSummary {
+    /// Child queries that STRIDE would still send upstream for this chain
+    /// (cold first miss + batched round trips) = observed - eliminated.
+    pub fn projected_child_queries(&self) -> u64 {
+        self.observed_child_queries
+            .saturating_sub(self.queries_eliminated)
+            .max(1)
+    }
+
+    /// N+1 amplification: child queries issued per child query STRIDE would need
+    /// (`observed / projected`). `1.0` means no redundant round trips.
+    pub fn amplification(&self) -> f64 {
+        (self.observed_child_queries as f64) / (self.projected_child_queries() as f64)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ChainRecord {
+    parent_sql: String,
+    parent_table: String,
+    parent_column: String,
+    child_template_sql: String,
+    child_sql_example: String,
+    child_table: String,
+    child_column: String,
+    observed_child_queries: u64,
+    collapsed_batches: u64,
+    prefetched_keys: u64,
+    queries_eliminated: u64,
+}
+
+/// Identity of one N+1 waterfall chain observed by the engine.
+pub struct ChainBatchEvent<'a> {
+    pub parent_sql: &'a str,
+    pub parent_table: &'a str,
+    pub parent_column: &'a str,
+    pub child_hash: u64,
+    pub child_template_sql: &'a str,
+    pub child_sql: &'a str,
+    pub child_table: &'a str,
+    pub child_column: &'a str,
+    pub batch_keys_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OperationsSnapshot {
+    pub passthrough_enabled: bool,
+    pub passthrough_toggles_total: u64,
+    pub draining: bool,
+    pub inflight_turns: u64,
+    pub drain_rejected_total: u64,
+    pub quarantined_templates_total: u64,
+    pub quarantined_templates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HotPathStageBreakdownUs {
+    pub frontend_decode_us: f64,
+    pub ast_analyze_us: f64,
+    pub buffer_lookup_us: f64,
+    pub lineage_ingest_us: f64,
+    pub upstream_exec_us: f64,
+    pub frontend_write_us: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsSnapshot {
+    pub mode: ProxyMode,
+    pub active_connections: u64,
+    pub total_connections: u64,
+    pub frontend_queries_total: u64,
+    pub backend_queries_total: u64,
+    pub passthrough_queries_total: u64,
+    pub batch_queries_total: u64,
+    pub prefetched_keys_total: u64,
+    pub micro_buffer_hits_total: u64,
+    pub batch_served_queries_total: u64,
+    pub negative_cache_hits_total: u64,
+    /// Counts ONLY write/state-transition barriers that flushed a NON-EMPTY micro-buffer.
+    pub mvcc_write_flushes: u64,
+    /// Backwards-compatible alias of `mvcc_write_flushes`.
+    pub invalidation_flushes_total: u64,
+    /// Total write/DDL/transaction/state-transition barrier statements observed (empty or non-empty).
+    pub barrier_events_total: u64,
+    /// Non-empty micro-buffer flushes triggered by idle `--burst-gap-ms` boundary.
+    pub burst_gap_flushes_total: u64,
+    /// TCP Reno multiplicative decrease (`ssthresh` halving) events on under-utilized batch windows.
+    pub ssthresh_demotions_total: u64,
+    pub fail_closed_total: u64,
+    /// Batches executed with an inlined `LIMIT <n>` literal (generic-plan-safe specialization).
+    pub limit_specialized_batches_total: u64,
+    /// Batch rewrite attempts skipped because the template is quarantined by the circuit breaker.
+    pub quarantine_skips_total: u64,
+    /// Current number of templates quarantined to fail-closed passthrough.
+    pub quarantined_templates_total: u64,
+    pub audit_would_be_backend_queries: u64,
+    pub audit_chains_detected: usize,
+    pub collapse_ratio: f64,
+    pub query_reduction_pct: f64,
+    pub stage_timings_us: HotPathStageBreakdownUs,
+    pub operations: OperationsSnapshot,
+    pub chains: Vec<DetectedChainSummary>,
+}
+
+pub struct Telemetry {
+    mode: ProxyMode,
+    pub active_connections: AtomicU64,
+    pub total_connections: AtomicU64,
+    pub frontend_queries_total: AtomicU64,
+    pub backend_queries_total: AtomicU64,
+    pub passthrough_queries_total: AtomicU64,
+    pub batch_queries_total: AtomicU64,
+    pub prefetched_keys_total: AtomicU64,
+    pub micro_buffer_hits_total: AtomicU64,
+    pub batch_served_queries_total: AtomicU64,
+    pub negative_cache_hits_total: AtomicU64,
+    pub mvcc_write_flushes: AtomicU64,
+    pub barrier_events_total: AtomicU64,
+    pub burst_gap_flushes_total: AtomicU64,
+    pub ssthresh_demotions_total: AtomicU64,
+    pub fail_closed_total: AtomicU64,
+    pub limit_specialized_batches_total: AtomicU64,
+    pub quarantine_skips_total: AtomicU64,
+    pub audit_queries_eliminated: AtomicU64,
+    pub stage_frontend_decode_ns: AtomicU64,
+    pub stage_ast_analyze_ns: AtomicU64,
+    pub stage_buffer_lookup_ns: AtomicU64,
+    pub stage_lineage_ingest_ns: AtomicU64,
+    pub stage_upstream_exec_ns: AtomicU64,
+    pub stage_frontend_write_ns: AtomicU64,
+    chains: Mutex<HashMap<(u64, u64), ChainRecord>>,
+    /// Live production-operations state (passthrough kill-switch, drain, circuit breaker).
+    pub control: ControlPlane,
+}
+
+impl Telemetry {
+    pub fn new(mode: ProxyMode) -> Self {
+        Self {
+            mode,
+            active_connections: AtomicU64::new(0),
+            total_connections: AtomicU64::new(0),
+            frontend_queries_total: AtomicU64::new(0),
+            backend_queries_total: AtomicU64::new(0),
+            passthrough_queries_total: AtomicU64::new(0),
+            batch_queries_total: AtomicU64::new(0),
+            prefetched_keys_total: AtomicU64::new(0),
+            micro_buffer_hits_total: AtomicU64::new(0),
+            batch_served_queries_total: AtomicU64::new(0),
+            negative_cache_hits_total: AtomicU64::new(0),
+            mvcc_write_flushes: AtomicU64::new(0),
+            barrier_events_total: AtomicU64::new(0),
+            burst_gap_flushes_total: AtomicU64::new(0),
+            ssthresh_demotions_total: AtomicU64::new(0),
+            fail_closed_total: AtomicU64::new(0),
+            limit_specialized_batches_total: AtomicU64::new(0),
+            quarantine_skips_total: AtomicU64::new(0),
+            audit_queries_eliminated: AtomicU64::new(0),
+            stage_frontend_decode_ns: AtomicU64::new(0),
+            stage_ast_analyze_ns: AtomicU64::new(0),
+            stage_buffer_lookup_ns: AtomicU64::new(0),
+            stage_lineage_ingest_ns: AtomicU64::new(0),
+            stage_upstream_exec_ns: AtomicU64::new(0),
+            stage_frontend_write_ns: AtomicU64::new(0),
+            chains: Mutex::new(HashMap::new()),
+            control: ControlPlane::default(),
+        }
+    }
+
+    pub fn mode(&self) -> ProxyMode {
+        self.mode
+    }
+
+    pub fn reset(&self) {
+        self.frontend_queries_total.store(0, Ordering::Relaxed);
+        self.backend_queries_total.store(0, Ordering::Relaxed);
+        self.passthrough_queries_total.store(0, Ordering::Relaxed);
+        self.batch_queries_total.store(0, Ordering::Relaxed);
+        self.prefetched_keys_total.store(0, Ordering::Relaxed);
+        self.micro_buffer_hits_total.store(0, Ordering::Relaxed);
+        self.batch_served_queries_total.store(0, Ordering::Relaxed);
+        self.negative_cache_hits_total.store(0, Ordering::Relaxed);
+        self.mvcc_write_flushes.store(0, Ordering::Relaxed);
+        self.barrier_events_total.store(0, Ordering::Relaxed);
+        self.burst_gap_flushes_total.store(0, Ordering::Relaxed);
+        self.ssthresh_demotions_total.store(0, Ordering::Relaxed);
+        self.fail_closed_total.store(0, Ordering::Relaxed);
+        self.limit_specialized_batches_total.store(0, Ordering::Relaxed);
+        self.quarantine_skips_total.store(0, Ordering::Relaxed);
+        self.audit_queries_eliminated.store(0, Ordering::Relaxed);
+        self.stage_frontend_decode_ns.store(0, Ordering::Relaxed);
+        self.stage_ast_analyze_ns.store(0, Ordering::Relaxed);
+        self.stage_buffer_lookup_ns.store(0, Ordering::Relaxed);
+        self.stage_lineage_ingest_ns.store(0, Ordering::Relaxed);
+        self.stage_upstream_exec_ns.store(0, Ordering::Relaxed);
+        self.stage_frontend_write_ns.store(0, Ordering::Relaxed);
+        if let Ok(mut guard) = self.chains.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn record_chain_batch(&self, ev: &ChainBatchEvent<'_>) -> u64 {
+        let receipt_parent = truncate_sql(ev.parent_sql, RECEIPT_SQL_MAX_CHARS);
+        let parent_key = fast_hash64(&receipt_parent);
+        if let Ok(mut guard) = self.chains.lock() {
+            let entry = guard
+                .entry((parent_key, ev.child_hash))
+                .or_insert_with(|| ChainRecord {
+                    parent_sql: truncate_sql(ev.parent_sql, REPORT_SQL_MAX_CHARS),
+                    parent_table: ev.parent_table.to_owned(),
+                    parent_column: ev.parent_column.to_owned(),
+                    child_template_sql: truncate_sql(ev.child_template_sql, REPORT_SQL_MAX_CHARS),
+                    child_sql_example: truncate_sql(ev.child_sql, REPORT_SQL_MAX_CHARS),
+                    child_table: ev.child_table.to_owned(),
+                    child_column: ev.child_column.to_owned(),
+                    observed_child_queries: 1,
+                    collapsed_batches: 0,
+                    prefetched_keys: 0,
+                    queries_eliminated: 0,
+                });
+            entry.observed_child_queries += 1;
+            entry.collapsed_batches += 1;
+            entry.prefetched_keys += ev.batch_keys_len;
+        }
+        parent_key
+    }
+
+    #[inline]
+    pub fn record_chain_hit_by_key(&self, parent_key: u64, child_hash: u64) {
+        if self.mode == ProxyMode::Audit {
+            self.audit_queries_eliminated.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut guard) = self.chains.lock() {
+                if let Some(entry) = guard.get_mut(&(parent_key, child_hash)) {
+                    entry.observed_child_queries += 1;
+                    entry.queries_eliminated += 1;
+                }
+            }
+        }
+    }
+
+    pub fn record_chain_hit(&self, parent_sql: &str, child_hash: u64) {
+        if self.mode == ProxyMode::Audit {
+            let normalized_parent = truncate_sql(parent_sql, RECEIPT_SQL_MAX_CHARS);
+            let parent_key = fast_hash64(&normalized_parent);
+            self.record_chain_hit_by_key(parent_key, child_hash);
+        }
+    }
+
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        let frontend = self.frontend_queries_total.load(Ordering::Relaxed);
+        let backend = self.backend_queries_total.load(Ordering::Relaxed);
+        let eliminated_audit = self.audit_queries_eliminated.load(Ordering::Relaxed);
+
+        let effective_backend = match self.mode {
+            ProxyMode::Proxy => backend,
+            ProxyMode::Audit => backend.saturating_sub(eliminated_audit),
+        };
+
+        let collapse_ratio = if effective_backend > 0 && frontend > 0 {
+            (frontend as f64) / (effective_backend as f64)
+        } else {
+            1.0
+        };
+        let query_reduction_pct = if frontend > 0 && frontend >= effective_backend {
+            ((frontend - effective_backend) as f64 / (frontend as f64)) * 100.0
+        } else {
+            0.0
+        };
+
+        let mut chains = Vec::new();
+        if let Ok(guard) = self.chains.lock() {
+            for rec in guard.values() {
+                chains.push(DetectedChainSummary {
+                    parent_sql: rec.parent_sql.clone(),
+                    parent_table: rec.parent_table.clone(),
+                    parent_column: rec.parent_column.clone(),
+                    child_template_sql: rec.child_template_sql.clone(),
+                    child_sql_example: rec.child_sql_example.clone(),
+                    child_table: rec.child_table.clone(),
+                    child_column: rec.child_column.clone(),
+                    observed_child_queries: rec.observed_child_queries,
+                    collapsed_batches: rec.collapsed_batches,
+                    prefetched_keys: rec.prefetched_keys,
+                    queries_eliminated: rec.queries_eliminated,
+                });
+            }
+        }
+        chains.sort_by(|a, b| {
+            b.queries_eliminated
+                .cmp(&a.queries_eliminated)
+                .then(b.observed_child_queries.cmp(&a.observed_child_queries))
+                .then_with(|| a.parent_sql.cmp(&b.parent_sql))
+        });
+
+        let mvcc_flushes = self.mvcc_write_flushes.load(Ordering::Relaxed);
+
+        MetricsSnapshot {
+            mode: self.mode,
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            total_connections: self.total_connections.load(Ordering::Relaxed),
+            frontend_queries_total: frontend,
+            backend_queries_total: backend,
+            passthrough_queries_total: self.passthrough_queries_total.load(Ordering::Relaxed),
+            batch_queries_total: self.batch_queries_total.load(Ordering::Relaxed),
+            prefetched_keys_total: self.prefetched_keys_total.load(Ordering::Relaxed),
+            micro_buffer_hits_total: self.micro_buffer_hits_total.load(Ordering::Relaxed),
+            batch_served_queries_total: self.batch_served_queries_total.load(Ordering::Relaxed),
+            negative_cache_hits_total: self.negative_cache_hits_total.load(Ordering::Relaxed),
+            mvcc_write_flushes: mvcc_flushes,
+            invalidation_flushes_total: mvcc_flushes,
+            barrier_events_total: self.barrier_events_total.load(Ordering::Relaxed),
+            burst_gap_flushes_total: self.burst_gap_flushes_total.load(Ordering::Relaxed),
+            ssthresh_demotions_total: self.ssthresh_demotions_total.load(Ordering::Relaxed),
+            fail_closed_total: self.fail_closed_total.load(Ordering::Relaxed),
+            limit_specialized_batches_total: self
+                .limit_specialized_batches_total
+                .load(Ordering::Relaxed),
+            quarantine_skips_total: self.quarantine_skips_total.load(Ordering::Relaxed),
+            quarantined_templates_total: self.control.quarantined_templates_total(),
+            audit_would_be_backend_queries: effective_backend,
+            audit_chains_detected: chains.len(),
+            collapse_ratio,
+            query_reduction_pct,
+            stage_timings_us: HotPathStageBreakdownUs {
+                frontend_decode_us: self.stage_frontend_decode_ns.load(Ordering::Relaxed) as f64
+                    / 1000.0,
+                ast_analyze_us: self.stage_ast_analyze_ns.load(Ordering::Relaxed) as f64 / 1000.0,
+                buffer_lookup_us: self.stage_buffer_lookup_ns.load(Ordering::Relaxed) as f64
+                    / 1000.0,
+                lineage_ingest_us: self.stage_lineage_ingest_ns.load(Ordering::Relaxed) as f64
+                    / 1000.0,
+                upstream_exec_us: self.stage_upstream_exec_ns.load(Ordering::Relaxed) as f64
+                    / 1000.0,
+                frontend_write_us: self.stage_frontend_write_ns.load(Ordering::Relaxed) as f64
+                    / 1000.0,
+            },
+            operations: OperationsSnapshot {
+                passthrough_enabled: self.control.passthrough(),
+                passthrough_toggles_total: self.control.passthrough_toggles_total(),
+                draining: self.control.draining(),
+                inflight_turns: self.control.inflight_turns(),
+                drain_rejected_total: self.control.drain_rejected_total(),
+                quarantined_templates_total: self.control.quarantined_templates_total(),
+                quarantined_templates: self
+                    .control
+                    .quarantined_templates()
+                    .into_iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect(),
+            },
+            chains,
+        }
+    }
+
+    pub fn format_roi_receipt(&self, elapsed_secs: f64) -> String {
+        let snap = self.snapshot();
+        let secs = elapsed_secs.max(0.001);
+        let observed_qps = (snap.frontend_queries_total as f64) / secs;
+        let projected_qps = (snap.audit_would_be_backend_queries as f64) / secs;
+        let saved_queries = snap
+            .frontend_queries_total
+            .saturating_sub(snap.audit_would_be_backend_queries);
+        let saved_rtt_ms_at_2ms = (saved_queries as f64) * 2.0;
+
+        let (tier_from, tier_to, monthly_savings_usd) = if snap.query_reduction_pct >= 80.0 {
+            ("db.r6g.2xlarge (Multi-AZ)", "db.r6g.large (Multi-AZ)", 1432)
+        } else if snap.query_reduction_pct >= 50.0 {
+            ("db.r6g.xlarge (Multi-AZ)", "db.r6g.large (Multi-AZ)", 477)
+        } else {
+            ("db.r6g.large (Multi-AZ)", "db.r6g.large (headroom)", 0)
+        };
+
+        let mut out = String::new();
+        out.push_str(
+            "================================================================================\n",
+        );
+        out.push_str(&format!(
+            " STRIDE {} TELEMETRY & ROI RECEIPT (window: {:.2}s)\n",
+            match snap.mode {
+                ProxyMode::Proxy => "ACTIVE PROXY",
+                ProxyMode::Audit => "PASSIVE AUDIT (--audit)",
+            },
+            secs
+        ));
+        out.push_str(
+            "================================================================================\n",
+        );
+        out.push_str(&format!(
+            " Intercepted Frontend Queries : {}\n",
+            snap.frontend_queries_total
+        ));
+        out.push_str(&format!(
+            " Actual Upstream PG Queries   : {}\n",
+            snap.backend_queries_total
+        ));
+        out.push_str(&format!(
+            " Projected STRIDE PG Queries  : {} ({} queries eliminated)\n",
+            snap.audit_would_be_backend_queries, saved_queries
+        ));
+        out.push_str(&format!(
+            " N+1 Waterfall Chains Detected: {}\n",
+            snap.audit_chains_detected
+        ));
+        out.push_str(&format!(
+            " Query Collapse Ratio         : {:.2}x ({:.1}% backend QPS reduction)\n",
+            snap.collapse_ratio, snap.query_reduction_pct
+        ));
+        out.push_str(&format!(
+            " Observed -> Projected QPS    : {:.1} QPS -> {:.1} QPS\n",
+            observed_qps, projected_qps
+        ));
+        out.push_str(&format!(
+            " Cumulative Cloud RTT Saved   : {:.1} ms (@ 2.0ms Multi-AZ RDS RTT)\n",
+            saved_rtt_ms_at_2ms
+        ));
+        out.push_str(&format!(
+            " MVCC Non-Empty Buffer Flushes: {} (barriers: {}, burst-gap: {}) | Fail-Closed: {}\n",
+            snap.mvcc_write_flushes,
+            snap.barrier_events_total,
+            snap.burst_gap_flushes_total,
+            snap.fail_closed_total
+        ));
+        out.push_str(&format!(
+            " Estimated RDS Downsize ROI   : {} -> {}\n",
+            tier_from, tier_to
+        ));
+        out.push_str(&format!(
+            " Estimated Cloud Savings      : ~${}/month (~${}/year)\n",
+            monthly_savings_usd,
+            monthly_savings_usd * 12
+        ));
+
+        if !snap.chains.is_empty() {
+            out.push_str(
+                "--------------------------------------------------------------------------------\n",
+            );
+            out.push_str(" Top Detected N+1 Waterfall Lineages:\n");
+            for (idx, c) in snap.chains.iter().take(5).enumerate() {
+                out.push_str(&format!(
+                    "  [{}] Parent ({}) : {}\n      Child  ({}) : {}\n      Impact : {} child queries -> {} LATERAL batches ({} eliminated)\n",
+                    idx + 1,
+                    c.parent_column,
+                    truncate_sql(&c.parent_sql, RECEIPT_SQL_MAX_CHARS),
+                    c.child_column,
+                    truncate_sql(&c.child_template_sql, RECEIPT_SQL_MAX_CHARS),
+                    c.observed_child_queries,
+                    c.collapsed_batches + 1,
+                    c.queries_eliminated
+                ));
+            }
+        }
+        out.push_str(
+            "================================================================================\n",
+        );
+        out
+    }
+}
+
+fn truncate_sql(sql: &str, max_chars: usize) -> String {
+    let collapsed: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= max_chars {
+        collapsed
+    } else {
+        let mut cut = max_chars;
+        while !collapsed.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...", &collapsed[..cut])
+    }
+}
