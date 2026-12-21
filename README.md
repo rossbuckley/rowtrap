@@ -1,5 +1,7 @@
 # STRIDE N+1 Gate
 
+![STRIDE demo](stride-demo.gif)
+
 **Your ORM — or an AI-generated PR — is quietly turning one page into hundreds of database round trips. STRIDE fails the PR that introduces it.**
 
 For developers, CTOs and CISOs: see [SECURITY.md](SECURITY.md) — zero network egress, no telemetry, no licence phone-home, queries never leave your runner.
