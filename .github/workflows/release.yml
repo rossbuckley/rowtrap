@@ -1,0 +1,53 @@
+name: Release
+
+# Tag a release (e.g. v1.0.0) to build the prebuilt Linux binary the
+# composite action downloads, so customer PRs never compile Rust.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (aws-lc-sys)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: RUSTFLAGS="-D warnings" cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked -p stride-cli
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/stride dist/stride
+          tar -czf stride-linux-x86_64.tar.gz -C dist stride
+          sha256sum stride-linux-x86_64.tar.gz > stride-linux-x86_64.tar.gz.sha256
+          ls -lh stride-linux-x86_64.tar.gz*
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            stride-linux-x86_64.tar.gz \
+            stride-linux-x86_64.tar.gz.sha256 \
+            --title "STRIDE ${GITHUB_REF_NAME}" \
+            --generate-notes \
+          || gh release upload "${GITHUB_REF_NAME}" \
+            stride-linux-x86_64.tar.gz \
+            stride-linux-x86_64.tar.gz.sha256 \
+            --clobber
