@@ -56,9 +56,17 @@ export STRIDE_METRICS_URL="http://${PGHOST}:${METRICS_PORT}"
 
 # 1. Python psycopg v3 (Text & Binary wire format=1)
 PYTHON_BIN="${ROOT_DIR}/.venv/bin/python"
-if [ -x "${PYTHON_BIN}" ]; then
-    "${PYTHON_BIN}" "${ROOT_DIR}/tests/drivers/python_driver.py"
+if [ ! -x "${PYTHON_BIN}" ]; then
+    echo "[FAIL] Python driver suite cannot run: ${PYTHON_BIN} not found." >&2
+    echo "       Create it first: python3 -m venv .venv && .venv/bin/pip install 'psycopg[binary]' sqlalchemy" >&2
+    exit 1
 fi
+if ! "${PYTHON_BIN}" -c "import psycopg" >/dev/null 2>&1; then
+    echo "[FAIL] Python driver suite cannot run: psycopg is not installed in ${ROOT_DIR}/.venv." >&2
+    echo "       Install it: .venv/bin/pip install 'psycopg[binary]' sqlalchemy" >&2
+    exit 1
+fi
+"${PYTHON_BIN}" "${ROOT_DIR}/tests/drivers/python_driver.py"
 
 # 2. Node.js node-postgres (`pg`)
 if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then

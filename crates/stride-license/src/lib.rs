@@ -20,13 +20,12 @@ use serde::{Deserialize, Serialize};
 pub const TOKEN_PREFIX: &str = "stride1";
 /// Domain-separation prefix signed together with the payload bytes.
 pub const SIGNING_CONTEXT: &[u8] = b"STRIDE-LICENSE-V1\n";
-/// Env var overriding the embedded vendor public key (self-builds and tests).
-pub const ENV_PUBLIC_KEY: &str = "STRIDE_LICENSE_PUBKEY_B64";
 /// Env var carrying the license token.
 pub const ENV_LICENSE_KEY: &str = "STRIDE_LICENSE_KEY";
 
 /// Embedded vendor Ed25519 verifying key (base64url, 32 bytes). Its signing half is never
-/// distributed with the source tree.
+/// distributed with the source tree. This is the only key a shipped binary trusts: there is
+/// deliberately no runtime (env var or flag) override, so a self-minted key cannot unlock the gate.
 pub const EMBEDDED_PUBLIC_KEY_B64: &str = "3-XR-rfKFnpwCMqx_PJ1QXktuIkoWUMzBqXGWkqNbMc";
 
 /// Known feature flags carried in license payloads.
@@ -181,12 +180,9 @@ fn decode_b64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
     URL_SAFE_NO_PAD.decode(s.trim_end_matches('='))
 }
 
-/// Vendor public key: `STRIDE_LICENSE_PUBKEY_B64` when set, else the embedded key.
-pub fn effective_public_key() -> Result<VerifyingKey, LicenseError> {
-    match std::env::var(ENV_PUBLIC_KEY) {
-        Ok(v) if !v.trim().is_empty() => decode_public_key_b64(&v),
-        _ => decode_public_key_b64(EMBEDDED_PUBLIC_KEY_B64),
-    }
+/// The embedded vendor public key. Nothing in the environment can replace it.
+pub fn vendor_public_key() -> Result<VerifyingKey, LicenseError> {
+    decode_public_key_b64(EMBEDDED_PUBLIC_KEY_B64)
 }
 
 fn signing_message(payload_bytes: &[u8]) -> Vec<u8> {
@@ -266,17 +262,23 @@ pub fn verify_token(
 /// downgrade), so forged, tampered or expired keys are rejected loudly.
 pub fn resolve_license(cli_key: Option<&str>, require: bool) -> Result<LicenseStatus, LicenseError> {
     let env_key = std::env::var(ENV_LICENSE_KEY).ok();
-    let key = cli_key
-        .map(str::to_owned)
-        .or(env_key)
-        .filter(|k| !k.trim().is_empty());
+    resolve_license_with_key(cli_key, env_key.as_deref(), require, &vendor_public_key()?, now_unix())
+}
+
+/// [`resolve_license`] with the key sources, verifying key and clock passed in explicitly, so
+/// tests can exercise the resolution rules with their own keypairs without any env override.
+pub fn resolve_license_with_key(
+    cli_key: Option<&str>,
+    env_key: Option<&str>,
+    require: bool,
+    public_key: &VerifyingKey,
+    now: u64,
+) -> Result<LicenseStatus, LicenseError> {
+    let key = cli_key.or(env_key).filter(|k| !k.trim().is_empty());
     match key {
         None if require => Err(LicenseError::Missing),
         None => Ok(LicenseStatus::Community),
-        Some(k) => {
-            let pk = effective_public_key()?;
-            verify_token(&k, &pk, now_unix()).map(LicenseStatus::Licensed)
-        }
+        Some(k) => verify_token(k, public_key, now).map(LicenseStatus::Licensed),
     }
 }
 
@@ -329,6 +331,43 @@ mod tests {
     }
 
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn self_minted_key_is_rejected_by_the_vendor_key() {
+        // Regression for v1.0.0: a key signed by anyone but the vendor must never verify,
+        // and there is no runtime public-key override that could make it verify.
+        let (sk, _) = keypair(42);
+        let token = mint_token(&sk, &payload(u64::MAX / 2)).unwrap();
+        let vendor = vendor_public_key().unwrap();
+        let err = resolve_license_with_key(Some(&token), None, true, &vendor, 1_000).unwrap_err();
+        assert!(matches!(err, LicenseError::BadSignature), "{err:?}");
+        let err = resolve_license_with_key(None, Some(&token), false, &vendor, 1_000).unwrap_err();
+        assert!(matches!(err, LicenseError::BadSignature), "{err:?}");
+    }
+
+    #[test]
+    fn resolve_rules_with_injected_key() {
+        let (sk, vk) = keypair(7);
+        let good = mint_token(&sk, &payload(2_000)).unwrap();
+        // No key: community, unless required.
+        assert!(matches!(
+            resolve_license_with_key(None, Some("  "), false, &vk, 1_000),
+            Ok(LicenseStatus::Community)
+        ));
+        assert!(matches!(
+            resolve_license_with_key(None, None, true, &vk, 1_000),
+            Err(LicenseError::Missing)
+        ));
+        // CLI key wins over the env key.
+        let st = resolve_license_with_key(Some(&good), Some("stride1.bogus"), true, &vk, 1_000).unwrap();
+        assert!(st.has_feature(FEATURE_CI_GATE));
+        // Env key is used when no CLI key is given; expiry is enforced.
+        assert!(resolve_license_with_key(None, Some(&good), true, &vk, 1_000).is_ok());
+        assert!(matches!(
+            resolve_license_with_key(None, Some(&good), true, &vk, 3_000),
+            Err(LicenseError::Expired { .. })
+        ));
+    }
 
     #[test]
     fn valid_key_verifies_offline() {

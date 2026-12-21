@@ -58,7 +58,7 @@ enum Cmd {
     Verify {
         #[arg(long)]
         token: String,
-        /// Base64url public key (defaults to STRIDE_LICENSE_PUBKEY_B64 or the embedded key)
+        /// Base64url public key (defaults to the embedded vendor key)
         #[arg(long)]
         pubkey: Option<String>,
     },
@@ -95,7 +95,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("STRIDE_LICENSE_SIGNING_KEY_B64={sk_b64}");
                 }
             }
-            println!("STRIDE_LICENSE_PUBKEY_B64={pk_b64}");
+            println!("public key (base64url; embed as EMBEDDED_PUBLIC_KEY_B64): {pk_b64}");
             Ok(())
         }
         Cmd::Pubkey { signing_key } => {
@@ -138,7 +138,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Verify { token, pubkey } => {
             let vk = match pubkey {
                 Some(b64) => decode_public_key_b64(&b64),
-                None => stride_license::effective_public_key(),
+                None => stride_license::vendor_public_key(),
             }
             .map_err(|e| e.to_string())?;
             let lic = verify_token(&token, &vk, now_unix()).map_err(|e| e.to_string())?;

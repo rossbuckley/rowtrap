@@ -27,8 +27,11 @@ jobs:
       - name: Test
         run: RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
-      - name: Build release binary
-        run: cargo build --release --locked -p stride-cli
+      - name: Build release binaries
+        run: cargo build --release --locked -p stride-cli -p stride-license
+
+      - name: Licence bypass regression check
+        run: ./scripts/check_license_bypass.sh target/release
 
       - name: Package
         run: |
