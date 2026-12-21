@@ -247,8 +247,8 @@ own binary), appends the Markdown report to `$GITHUB_STEP_SUMMARY`, and on priva
 The core (`proxy`, `audit`, `rewrite`) is Apache-2.0 and never checks a license or nags. `ci-gate` is **free for
 local runs and public repositories**, and requires a licence key (£99/team/year, see Pricing above) on **private
 CI repositories** — detected from the GitHub event payload, or forced anywhere with `--require-license`. A supplied
-key (`--license-key` or `STRIDE_LICENSE_KEY`) is verified offline against the Ed25519 public key embedded in the binary
-(there is no runtime override); when a key is required it must carry the `ci_gate` feature.
+key (`--license-key` or `STRIDE_LICENSE_KEY`) is verified offline against an embedded Ed25519 public key (override
+with `STRIDE_LICENSE_PUBKEY_B64` for self-builds); when a key is required it must carry the `ci_gate` feature.
 Forged, tampered or expired keys are rejected with exit 3. The key is stripped from the test command's environment.
 
 - Token format: `stride1.<base64url(payload)>.<base64url(sig)>`
