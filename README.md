@@ -13,7 +13,7 @@ STRIDE ci-gate runs your existing test suite behind a passive PostgreSQL audit t
 ## Add it to GitHub Actions (under 5 lines)
 
 ```yaml
-- uses: rossbuckley/stride@v1.0.1
+- uses: rossbuckley/stride@v1.0.2
   env: { DATABASE_URL: postgresql://postgres@127.0.0.1:5432/app_test }
   with: { upstream: "127.0.0.1:5432", test-command: "pytest -q", license-key: "${{ secrets.STRIDE_LICENSE_KEY }}" }
 ```
@@ -86,7 +86,8 @@ All numbers below are from the final verification run of `./scripts/prove_benchm
 (10 cores: 4P+6E), PostgreSQL 17.10 (Homebrew), with client, STRIDE and PostgreSQL co-located. For 2 ms RTT, the
 baseline goes through a zero-rewrite `stride audit` tap with the *same* `--sim-rtt-ms 2` as STRIDE, so both sides pay
 identical network cost. Each endpoint renders 50 orders → items → products → top-3 shipping events; every response is
-compared byte-for-byte (JSON / SHA-256) against vanilla.
+compared byte-for-byte (JSON / SHA-256) against vanilla. Row C was re-measured on v1.0.2, which changed how audit
+savings are attributed; the other rows are the v1.0.0 run.
 
 | Benchmark | Client | Queries / request | p50 vanilla → STRIDE | p50 speedup | p99 speedup | Gate |
 |---|---|---|---|---|---|---|
@@ -94,7 +95,7 @@ compared byte-for-byte (JSON / SHA-256) against vanilla.
 | A2 0 ms RTT | SQLAlchemy 2 + psycopg 3 | 351.0 → 4.0 | 30.00 → 31.02 ms | 0.97x | 0.80x | pass (reduction gate only) |
 | B1 2 ms RTT | SQLAlchemy 2 + psycopg 3 | 351.0 → 4.0 | 1378.39 → 44.16 ms | 31.21x | 24.29x | pass |
 | B2 2 ms RTT | Go pgx/v5 | 351.0 → 4.0 | 1248.82 → 26.63 ms | 46.90x | 31.10x | pass |
-| C audit | SQLAlchemy (10 users) | 3510 observed → 104 projected | — | — | — | pass |
+| C audit | SQLAlchemy (10 users) | 3510 observed → 87 projected | — | — | — | pass |
 | D 32 workers, 0 ms | Go pgx/v5 | 351.0 → 4.9 | 38.90 → 61.64 ms | 0.63x | 3.51x | **fail** (throughput 1.49x < 3.0x, p50 < 1.5x) |
 
 What this shows, honestly:
@@ -217,8 +218,11 @@ stride ci-gate --upstream 127.0.0.1:5432 --max-n1-chains 0 \
 - Starts a passive audit tap on an ephemeral localhost port. The test command gets `STRIDE_HOST`, `STRIDE_PORT`,
   `STRIDE_ADDR` and `STRIDE_METRICS_URL`, and an existing `DATABASE_URL` is rewritten (URL or `key=value` form) to the tap.
   Export `DATABASE_URL` in the environment; a `DATABASE_URL=… cmd` prefix inside the test command would bypass the tap.
+- If your app reads `DB_HOST`/`DB_PORT` instead of `DATABASE_URL` (common in Django), point the port at the tap:
+  `stride ci-gate … -- sh -c 'DB_PORT=$STRIDE_PORT exec python manage.py test'`
 - Policies: `--max-n1-chains` (default 0), `--max-eliminated-queries`, `--max-amplification`. Amplification for a chain
   is child queries issued ÷ child queries STRIDE would need.
+  Only chains where batching saves a round trip count, so test data needs at least 3 parent rows to reveal an N+1.
 - Exit codes:
   - `0` pass
   - `2` N+1 policy violation
@@ -234,7 +238,7 @@ own binary), appends the Markdown report to `$GITHUB_STEP_SUMMARY`, and on priva
 `--require-license`:
 
 ```yaml
-- uses: rossbuckley/stride@v1.0.1
+- uses: rossbuckley/stride@v1.0.2
   env:
     DATABASE_URL: postgresql://postgres@127.0.0.1:5432/app_test
   with:
@@ -249,8 +253,8 @@ own binary), appends the Markdown report to `$GITHUB_STEP_SUMMARY`, and on priva
 The core (`proxy`, `audit`, `rewrite`) is Apache-2.0 and never checks a license or nags. `ci-gate` is **free for
 local runs and public repositories**, and requires a licence key (£99/team/year, see Pricing above) on **private
 CI repositories** — detected from the GitHub event payload, or forced anywhere with `--require-license`. A supplied
-key (`--license-key` or `STRIDE_LICENSE_KEY`) is verified offline against an embedded Ed25519 public key (override
-with `STRIDE_LICENSE_PUBKEY_B64` for self-builds); when a key is required it must carry the `ci_gate` feature.
+key (`--license-key` or `STRIDE_LICENSE_KEY`) is verified offline against the Ed25519 public key embedded in the binary
+(there is no runtime override); when a key is required it must carry the `ci_gate` feature.
 Forged, tampered or expired keys are rejected with exit 3. The key is stripped from the test command's environment.
 
 - Token format: `stride1.<base64url(payload)>.<base64url(sig)>`

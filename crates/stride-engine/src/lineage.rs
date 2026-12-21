@@ -72,6 +72,37 @@ struct EdgeState {
     active_batch_consumed: usize,
     active_batch_closed: bool,
     batch_opened_at: Instant,
+    /// Last parent key this edge matched, and whether two different ones have been seen.
+    last_key: Option<CompactKey>,
+    has_distinct_keys: bool,
+}
+
+impl EdgeState {
+    fn new(structural_key: StructuralLineageKey, next_window: usize) -> Self {
+        Self {
+            seen_count: 0,
+            next_window,
+            audit_open_batch_credit: 0,
+            structural_key,
+            total_consumed_in_loop: 0,
+            active_batch_prefetched: 0,
+            active_batch_consumed: 0,
+            active_batch_closed: true,
+            batch_opened_at: Instant::now(),
+            last_key: None,
+            has_distinct_keys: false,
+        }
+    }
+
+    /// Records a matched parent key; returns `true` when it differs from the previous one.
+    fn note_key(&mut self, key: &CompactKey) -> bool {
+        let changed = self.last_key.as_ref() != Some(key);
+        if changed {
+            self.has_distinct_keys |= self.last_key.is_some();
+            self.last_key = Some(key.clone());
+        }
+        changed
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -335,64 +366,105 @@ impl WaterfallDetector {
         slot_col_name: &str,
         non_target_params_hash: u64,
         key: &CompactKey,
+        is_audit_mode: bool,
     ) -> Option<MatchedParentRef> {
-        let key_family = key.family();
-        for tier in [4u8, 3, 2, 1] {
-            for source in self.sources.iter().rev() {
-                for (col_pos, col) in source.columns.iter().enumerate() {
-                    if col.family == key_family
-                        && fk_affinity_tier(
-                            &source.table_name,
-                            &col.col_name,
-                            child_table,
-                            slot_col_name,
-                        ) == tier
-                        && col.first_pos.contains_key(key)
-                    {
-                        let structural_key = StructuralLineageKey {
-                            parent_table_hash: fast_hash64(&source.table_name),
-                            parent_col_hash: fast_hash64(&col.col_name),
-                            child_template_hash: template_hash,
-                            child_slot_id: slot_id,
-                        };
-                        let init_window = self
-                            .proven_ssthresh
-                            .get(&structural_key)
-                            .map_or(SLOW_START_WINDOWS[0], |p| p.ssthresh.max(SLOW_START_WINDOWS[0]));
-                        let edge_key = EdgeKey {
-                            child_template_hash: template_hash,
-                            child_slot_id: slot_id,
-                            non_target_params_hash,
-                            parent_source_id: source.source_id,
-                            parent_col_pos: col_pos,
-                        };
-                        let state = self.edges.entry(edge_key).or_insert(EdgeState {
-                            seen_count: 0,
-                            next_window: init_window,
-                            audit_open_batch_credit: 0,
-                            structural_key,
-                            total_consumed_in_loop: 0,
-                            active_batch_prefetched: 0,
-                            active_batch_consumed: 0,
-                            active_batch_closed: true,
-                            batch_opened_at: Instant::now(),
-                        });
-                        state.seen_count += 1;
-                        state.total_consumed_in_loop += 1;
-                        if state.active_batch_prefetched > 0 {
-                            state.active_batch_consumed += 1;
-                            maybe_promote_ssthresh(state, &mut self.proven_ssthresh);
-                        }
-                        return Some(MatchedParentRef {
-                            parent_source_id: source.source_id,
-                            parent_sql: source.origin_sql.clone(),
-                            parent_col_name: col.col_name.clone(),
-                        });
+        let (src_idx, col_pos, _) = self.find_parent(
+            child_table,
+            slot_col_name,
+            std::slice::from_ref(key),
+            is_audit_mode,
+        )?;
+        let source = &self.sources[src_idx];
+        let col = &source.columns[col_pos];
+        let structural_key = StructuralLineageKey {
+            parent_table_hash: fast_hash64(&source.table_name),
+            parent_col_hash: fast_hash64(&col.col_name),
+            child_template_hash: template_hash,
+            child_slot_id: slot_id,
+        };
+        let init_window = self
+            .proven_ssthresh
+            .get(&structural_key)
+            .map_or(SLOW_START_WINDOWS[0], |p| p.ssthresh.max(SLOW_START_WINDOWS[0]));
+        let edge_key = EdgeKey {
+            child_template_hash: template_hash,
+            child_slot_id: slot_id,
+            non_target_params_hash,
+            parent_source_id: source.source_id,
+            parent_col_pos: col_pos,
+        };
+        let state = self
+            .edges
+            .entry(edge_key)
+            .or_insert_with(|| EdgeState::new(structural_key, init_window));
+        state.note_key(key);
+        state.seen_count += 1;
+        state.total_consumed_in_loop += 1;
+        if state.active_batch_prefetched > 0 {
+            state.active_batch_consumed += 1;
+            maybe_promote_ssthresh(state, &mut self.proven_ssthresh);
+        }
+        Some(MatchedParentRef {
+            parent_source_id: source.source_id,
+            parent_sql: source.origin_sql.clone(),
+            parent_col_name: col.col_name.clone(),
+        })
+    }
+
+    /// Picks the tracked parent column a child key most plausibly came from: strongest FK
+    /// affinity first, then the most recent result set.
+    ///
+    /// Audit mode ignores [`AFFINITY_WEAK`] matches: with neither an id-shaped column nor matching
+    /// FK naming, equal values are coincidence, not evidence of an N+1. The active proxy may still
+    /// speculate on them, because every batched row set is keyed and answered by its own child key.
+    fn find_parent(
+        &self,
+        child_table: &str,
+        slot_col_name: &str,
+        candidate_keys: &[CompactKey],
+        is_audit_mode: bool,
+    ) -> Option<(usize, usize, CompactKey)> {
+        let min_tier = if is_audit_mode {
+            AFFINITY_LOOSE
+        } else {
+            AFFINITY_WEAK
+        };
+        let mut best: Option<(u8, usize, usize, &CompactKey)> = None;
+        'sources: for (src_idx, source) in self.sources.iter().enumerate().rev() {
+            for (col_pos, col) in source.columns.iter().enumerate() {
+                let Some(key) = candidate_keys
+                    .iter()
+                    .find(|k| k.family() == col.family && col.first_pos.contains_key(*k))
+                else {
+                    continue;
+                };
+                let tier =
+                    fk_affinity_tier(&source.table_name, &col.col_name, child_table, slot_col_name);
+                if tier >= min_tier && best.is_none_or(|(b, ..)| tier > b) {
+                    best = Some((tier, src_idx, col_pos, key));
+                    if tier == AFFINITY_EXACT {
+                        break 'sources;
                     }
                 }
             }
         }
-        None
+        let (tier, src_idx, col_pos, key) = best?;
+
+        // `orders.user_id` names `users`. Once a `users` result is tracked, an unrelated
+        // `products.id` that merely contains the same small integer must not claim the lookup.
+        if tier <= AFFINITY_ROLE
+            && self.sources[src_idx].columns[col_pos]
+                .col_name
+                .eq_ignore_ascii_case("id")
+            && self.sources.iter().any(|s| {
+                s.columns.iter().any(|c| c.col_name.eq_ignore_ascii_case("id"))
+                    && fk_affinity_tier(&s.table_name, "id", child_table, slot_col_name)
+                        >= AFFINITY_PREFIXED
+            })
+        {
+            return None;
+        }
+        Some((src_idx, col_pos, key.clone()))
     }
 
     pub fn evaluate_miss_for_slot(
@@ -408,34 +480,15 @@ impl WaterfallDetector {
             return (None, None, None);
         }
 
-        let mut best_match: Option<(u64, usize, usize, CompactKey)> = None;
-
-        'outer: for tier in [4u8, 3, 2, 1] {
-            for (src_rev_idx, source) in self.sources.iter().enumerate().rev() {
-                for (col_pos, col) in source.columns.iter().enumerate() {
-                    if fk_affinity_tier(
-                        &source.table_name,
-                        &col.col_name,
-                        q.child_table,
-                        q.slot_col_name,
-                    ) != tier
-                    {
-                        continue;
-                    }
-                    for cand in q.candidate_keys {
-                        if col.family == cand.family() && col.first_pos.contains_key(cand) {
-                            best_match =
-                                Some((source.source_id, src_rev_idx, col_pos, cand.clone()));
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
-
-        let Some((parent_source_id, src_idx, col_pos, matched_key)) = best_match else {
+        let Some((src_idx, col_pos, matched_key)) = self.find_parent(
+            q.child_table,
+            q.slot_col_name,
+            q.candidate_keys,
+            q.is_audit_mode,
+        ) else {
             return (None, None, None);
         };
+        let parent_source_id = self.sources[src_idx].source_id;
 
         let structural_key = StructuralLineageKey {
             parent_table_hash: fast_hash64(&self.sources[src_idx].table_name),
@@ -462,25 +515,28 @@ impl WaterfallDetector {
         let parent_col_snapshot = self.sources[src_idx].columns[col_pos].col_name.clone();
         let parent_table_snapshot = self.sources[src_idx].table_name.clone();
 
-        let (seen_count, window, consumed_audit_credit) = {
-            let state = self.edges.entry(edge_key).or_insert(EdgeState {
-                seen_count: 0,
-                next_window: proven_ssthresh_val.unwrap_or(SLOW_START_WINDOWS[0]),
-                audit_open_batch_credit: 0,
-                structural_key,
-                total_consumed_in_loop: 0,
-                active_batch_prefetched: 0,
-                active_batch_consumed: 0,
-                active_batch_closed: true,
-                batch_opened_at: Instant::now(),
+        let (seen_count, window, consumed_audit_credit, has_distinct_keys) = {
+            let state = self.edges.entry(edge_key).or_insert_with(|| {
+                EdgeState::new(
+                    structural_key,
+                    proven_ssthresh_val.unwrap_or(SLOW_START_WINDOWS[0]),
+                )
             });
+            let new_key = state.note_key(&matched_key);
             state.seen_count += 1;
-            if q.is_audit_mode && is_child_stream && state.audit_open_batch_credit > 0 {
+            let use_credit = q.is_audit_mode
+                && is_child_stream
+                && new_key
+                && state.audit_open_batch_credit > 0;
+            if use_credit {
                 state.audit_open_batch_credit -= 1;
-                (state.seen_count, state.next_window, true)
-            } else {
-                (state.seen_count, state.next_window, false)
             }
+            (
+                state.seen_count,
+                state.next_window,
+                use_credit,
+                state.has_distinct_keys,
+            )
         };
 
         if consumed_audit_credit {
@@ -509,7 +565,11 @@ impl WaterfallDetector {
             2
         };
 
-        if seen_count < min_seen_to_trigger || !q.has_template_meta {
+        // An audit chain needs at least two different parent keys: re-reading one row
+        // (`refresh_from_db()`, `session.get()`) is a repeated lookup, not a waterfall.
+        let same_row_refetch = q.is_audit_mode && !has_distinct_keys;
+
+        if seen_count < min_seen_to_trigger || !q.has_template_meta || same_row_refetch {
             if let Some(state) = self.edges.get_mut(&edge_key) {
                 state.total_consumed_in_loop += 1;
             }
@@ -693,6 +753,25 @@ fn extract_primary_table_name(sql: &str) -> String {
     String::new()
 }
 
+/// How strongly a `parent.col -> child.col` pair looks like a foreign key, strongest first.
+/// Tiers only rank candidate parents; a match also needs the child key to be present in the
+/// parent column.
+///
+/// FK column names the parent table: `orders.id -> order_items.order_id`.
+const AFFINITY_EXACT: u8 = 6;
+/// FK column names the parent table minus a prefix: `api_check.id -> api_flip.check_id`.
+const AFFINITY_PREFIXED: u8 = 5;
+/// Both sides carry the same FK: `order_items.order_id -> shipping_events.order_id`.
+const AFFINITY_SHARED: u8 = 4;
+/// FK named after its role: `api_check.id -> api_ping.owner_id`, `item.owner_id -> user.id`.
+const AFFINITY_ROLE: u8 = 3;
+/// Self-table lookups (trees, re-reads by primary key) and FKs without an underscore (`authorId`).
+const AFFINITY_LOOSE: u8 = 2;
+/// The columns do not look like a key pair (`products.stock -> orders.id`).
+const AFFINITY_WEAK: u8 = 1;
+/// Known mismatch: two different entities' ids.
+const AFFINITY_NONE: u8 = 0;
+
 fn fk_affinity_tier(
     parent_table: &str,
     parent_col: &str,
@@ -701,44 +780,104 @@ fn fk_affinity_tier(
 ) -> u8 {
     let pc = parent_col.to_ascii_lowercase();
     let cc = child_col.to_ascii_lowercase();
-    let pt_stem = parent_table.strip_suffix('s').unwrap_or(parent_table);
-    let ct_stem = child_table.strip_suffix('s').unwrap_or(child_table);
+    let tables_known = !parent_table.is_empty() && !child_table.is_empty();
+    let same_table = tables_known && parent_table == child_table;
+    // Role-named FKs carry no table name, so they only count between two different known tables.
+    let role = if tables_known && !same_table {
+        AFFINITY_ROLE
+    } else {
+        AFFINITY_LOOSE
+    };
 
-    if pc == "id" && !pt_stem.is_empty() && cc.ends_with("_id") {
-        let fk = format!("{pt_stem}_id");
-        let suffix_fk = format!("_{pt_stem}_id");
-        if cc == fk || cc.ends_with(&suffix_fk) {
-            return 4;
+    match (pc.as_str(), cc.as_str()) {
+        ("id", "id") if same_table => return AFFINITY_LOOSE,
+        ("id", "id") if tables_known => return AFFINITY_NONE,
+        ("id", "id") => return AFFINITY_WEAK,
+        _ => {}
+    }
+    let fk_to_id = |fk: &str, table: &str| {
+        let (base, unnamed) = if let Some(base) = fk.strip_suffix("_id") {
+            (base, role)
+        } else if let Some(base) = fk.strip_suffix("id") {
+            (base, AFFINITY_LOOSE)
+        } else {
+            (fk, AFFINITY_WEAK)
+        };
+        table_name_affinity(base, table).unwrap_or(unnamed)
+    };
+    if pc == "id" {
+        return fk_to_id(&cc, parent_table);
+    }
+    if cc == "id" {
+        // `SELECT "user".id AS user_id` is the table's own primary key under an alias.
+        return fk_to_id(&pc, child_table).min(if same_table {
+            AFFINITY_LOOSE
+        } else {
+            AFFINITY_EXACT
+        });
+    }
+
+    match (pc.ends_with("_id"), cc.ends_with("_id")) {
+        (true, true) if pc == cc => AFFINITY_SHARED,
+        (true, true) => AFFINITY_NONE,
+        _ if pc == cc => AFFINITY_ROLE,
+        (true, false) | (false, true) => AFFINITY_WEAK,
+        // Same convention for other key columns: `users.uuid -> posts.user_uuid`.
+        (false, false) => strip_key_suffix(&cc, &pc)
+            .and_then(|base| table_name_affinity(base, parent_table))
+            .or_else(|| {
+                strip_key_suffix(&pc, &cc).and_then(|base| table_name_affinity(base, child_table))
+            })
+            .unwrap_or(AFFINITY_WEAK),
+    }
+}
+
+/// `strip_key_suffix("user_uuid", "uuid") == Some("user")`.
+fn strip_key_suffix<'a>(fk_col: &'a str, key_col: &str) -> Option<&'a str> {
+    fk_col.strip_suffix(key_col)?.strip_suffix('_')
+}
+
+/// Whether an FK column's base name (`order` in `order_id`) refers to `table`, either in full or
+/// with leading `_`-separated prefixes removed (`zz_orders`, Django's `app_model`).
+fn table_name_affinity(base: &str, table: &str) -> Option<u8> {
+    let names = |t: &str| {
+        singular_forms(t).iter().any(|form| {
+            base.strip_suffix(form.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('_'))
+        })
+    };
+    if table.is_empty() {
+        return None;
+    }
+    if names(table) {
+        return Some(AFFINITY_EXACT);
+    }
+    table
+        .match_indices('_')
+        .map(|(i, _)| &table[i + 1..])
+        .any(|t| !t.is_empty() && names(t))
+        .then_some(AFFINITY_PREFIXED)
+}
+
+/// Candidate singular spellings of a table name, including the name itself.
+fn singular_forms(table: &str) -> Vec<String> {
+    const IRREGULAR: [(&str, &str); 3] =
+        [("people", "person"), ("children", "child"), ("men", "man")];
+    let mut forms = vec![table.to_owned()];
+    for (plural, singular) in IRREGULAR {
+        if let Some(stem) = table.strip_suffix(plural) {
+            forms.push(format!("{stem}{singular}"));
         }
-        return 0;
     }
-
-    if cc == "id" && !ct_stem.is_empty() && pc.ends_with("_id") {
-        let fk = format!("{ct_stem}_id");
-        let suffix_fk = format!("_{ct_stem}_id");
-        if pc == fk || pc.ends_with(&suffix_fk) {
-            return 4;
+    if let Some(stem) = table.strip_suffix("ies") {
+        forms.push(format!("{stem}y"));
+    }
+    for suffix in ["es", "s"] {
+        if let Some(stem) = table.strip_suffix(suffix).filter(|s| !s.is_empty()) {
+            forms.push(stem.to_owned());
         }
-        return 0;
     }
-
-    if pc == "id" && cc == "id" && !pt_stem.is_empty() && !ct_stem.is_empty() && pt_stem != ct_stem
-    {
-        return 0;
-    }
-
-    if pc.ends_with("_id") && cc.ends_with("_id") {
-        return if pc == cc { 3 } else { 0 };
-    }
-
-    if (pc == "id" && cc.ends_with("_id"))
-        || (cc == "id" && pc.ends_with("_id"))
-        || (pc == cc && pc != "id")
-    {
-        return 2;
-    }
-
-    1
+    forms
 }
 
 #[cfg(test)]
@@ -854,16 +993,164 @@ mod tests {
     }
 
     #[test]
-    fn test_fk_affinity_prevents_cross_entity_id_collisions() {
-        assert_eq!(fk_affinity_tier("orders", "id", "order_items", "order_id"), 4);
-        assert_eq!(fk_affinity_tier("order_items", "product_id", "products", "id"), 4);
-        assert_eq!(fk_affinity_tier("orders", "referrer_user_id", "users", "id"), 4);
-        assert_eq!(fk_affinity_tier("products", "id", "orders", "user_id"), 0);
-        assert_eq!(fk_affinity_tier("order_items", "product_id", "orders", "user_id"), 0);
-        assert_eq!(fk_affinity_tier("order_items", "order_id", "shipping_events", "order_id"), 3);
-        assert_eq!(fk_affinity_tier("shipping_events", "order_id", "products", "id"), 0);
-        assert_eq!(fk_affinity_tier("products", "id", "orders", "id"), 0);
-        assert_eq!(fk_affinity_tier("orders", "legacy_ref", "shipments", "order_code"), 1);
+    fn test_fk_affinity_tiers() {
+        let t = fk_affinity_tier;
+        // Table-named FKs, both directions, with irregular plurals.
+        assert_eq!(t("orders", "id", "order_items", "order_id"), AFFINITY_EXACT);
+        assert_eq!(t("order_items", "product_id", "products", "id"), AFFINITY_EXACT);
+        assert_eq!(t("orders", "referrer_user_id", "users", "id"), AFFINITY_EXACT);
+        assert_eq!(t("categories", "id", "items", "category_id"), AFFINITY_EXACT);
+        assert_eq!(t("people", "id", "addresses", "person_id"), AFFINITY_EXACT);
+        assert_eq!(t("contacts", "address_id", "addresses", "id"), AFFINITY_EXACT);
+        // Prefixed tables (renames, Django `app_model`).
+        assert_eq!(t("zz_orders", "id", "zz_items", "order_id"), AFFINITY_PREFIXED);
+        assert_eq!(t("api_check", "id", "api_flip", "check_id"), AFFINITY_PREFIXED);
+        // Role-named FKs, both directions.
+        for fk in ["owner_id", "author_id", "parent_id", "created_by_id"] {
+            assert_eq!(t("api_check", "id", "api_ping", fk), AFFINITY_ROLE);
+            assert_eq!(t("item", fk, "user", "id"), AFFINITY_ROLE);
+        }
+        assert_eq!(
+            t("order_items", "order_id", "shipping_events", "order_id"),
+            AFFINITY_SHARED
+        );
+        assert_eq!(t("users", "uuid", "posts", "user_uuid"), AFFINITY_EXACT);
+        // Re-reads of a table by its own primary key, aliased or not, and self-referencing trees.
+        assert_eq!(t("accounts_profile", "id", "accounts_profile", "id"), AFFINITY_LOOSE);
+        assert_eq!(t("user", "user_id", "user", "id"), AFFINITY_LOOSE);
+        assert_eq!(t("categories", "id", "categories", "parent_id"), AFFINITY_LOOSE);
+        // FKs without an underscore (camelCase is folded to lower case by the SQL analyzer).
+        assert_eq!(t("User", "id", "Post", "authorid"), AFFINITY_LOOSE);
+        assert_eq!(t("orders", "id", "lines", "orderid"), AFFINITY_EXACT);
+        assert_eq!(t("orders", "customer", "customers", "id"), AFFINITY_EXACT);
+        // Different entities' ids, and columns with no FK shape at all.
+        assert_eq!(t("products", "id", "orders", "id"), AFFINITY_NONE);
+        assert_eq!(t("order_items", "product_id", "orders", "user_id"), AFFINITY_NONE);
+        assert_eq!(t("products", "stock", "orders", "id"), AFFINITY_WEAK);
+        assert_eq!(t("products", "id", "orders", "quantity"), AFFINITY_WEAK);
+        assert_eq!(t("orders", "legacy_ref", "shipments", "order_code"), AFFINITY_WEAK);
+        assert_eq!(
+            t("django_migrations", "app", "django_content_type", "app_label"),
+            AFFINITY_WEAK
+        );
+    }
+
+    fn record_ids(d: &mut WaterfallDetector, table: &str, col: &str, ids: &[i64]) {
+        let rows: Vec<Bytes> = ids
+            .iter()
+            .map(|i| make_1col_row(Some(i.to_string().as_bytes())))
+            .collect();
+        let sql: Arc<str> = Arc::from(format!("SELECT {col} FROM {table}"));
+        d.record_result_rows(&sql, table, &make_int_rd(col), &rows, None);
+    }
+
+    /// Runs one child lookup per key and returns the batches the detector planned.
+    fn child_lookups(
+        d: &mut WaterfallDetector,
+        child_table: &str,
+        child_col: &str,
+        keys: &[i64],
+        is_audit_mode: bool,
+    ) -> Vec<BatchPlan> {
+        let mut buffer = MicroBuffer::default();
+        keys.iter()
+            .filter_map(|&k| {
+                d.evaluate_miss_for_slot(
+                    &MissedSlotQuery {
+                        template_hash: 4242,
+                        slot_id: 0,
+                        child_table,
+                        slot_col_name: child_col,
+                        non_target_params_hash: 0,
+                        result_format_tag: RESULT_FMT_ALL_TEXT,
+                        candidate_keys: &[CompactKey::Int(k)],
+                        has_template_meta: true,
+                        is_audit_mode,
+                    },
+                    &mut buffer,
+                )
+                .0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_real_world_fk_names_are_detected() {
+        for (parent, parent_col, child, child_col) in [
+            ("zz_orders", "id", "zz_items", "order_id"),
+            ("api_check", "id", "api_ping", "owner_id"),
+            ("item", "owner_id", "user", "id"),
+            ("categories", "id", "items", "category_id"),
+            ("people", "id", "phones", "person_id"),
+            ("posts", "id", "comments", "parent_id"),
+            ("categories", "id", "categories", "parent_id"),
+        ] {
+            for audit in [true, false] {
+                let mut d = WaterfallDetector::new();
+                record_ids(&mut d, parent, parent_col, &[11, 12, 13, 14]);
+                let plans = child_lookups(&mut d, child, child_col, &[11, 12], audit);
+                let label = format!("{parent}.{parent_col} -> {child}.{child_col} audit={audit}");
+                assert_eq!(plans.len(), 1, "{label}");
+                assert_eq!(&*plans[0].parent_table, parent, "{label}");
+                assert_eq!(&*plans[0].parent_col_name, parent_col, "{label}");
+                assert_eq!(
+                    plans[0].batch_keys,
+                    [12, 13, 14].map(CompactKey::Int),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_single_row_refetch_is_not_a_chain() {
+        // Django `refresh_from_db()` and SQLAlchemy `session.get()` (primary key aliased).
+        for (table, col) in [("accounts_profile", "id"), ("user", "user_id")] {
+            let mut d = WaterfallDetector::new();
+            record_ids(&mut d, table, col, &[660, 661, 662]);
+            assert!(child_lookups(&mut d, table, "id", &[660, 660, 660, 660], true).is_empty());
+        }
+        // The same row through a genuine FK is still only one parent key.
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "item", "owner_id", &[7, 7, 7]);
+        assert!(child_lookups(&mut d, "user", "id", &[7, 7, 7], true).is_empty());
+    }
+
+    #[test]
+    fn test_incidental_value_overlap_is_not_a_chain() {
+        // No FK shape: ignored by audit even with several distinct matching values.
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "django_migrations", "app", &[1, 2, 3, 4]);
+        assert!(
+            child_lookups(&mut d, "django_content_type", "app_label", &[1, 2, 3], true).is_empty()
+        );
+        // Different entities' primary keys.
+        record_ids(&mut d, "products", "id", &[1, 2, 3, 4]);
+        assert!(child_lookups(&mut d, "orders", "id", &[1, 2, 3], true).is_empty());
+    }
+
+    #[test]
+    fn test_fk_name_resolving_to_a_tracked_table_beats_other_ids() {
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "users", "id", &[1, 2, 3, 4]);
+        record_ids(&mut d, "products", "id", &[1, 2, 3, 4, 5, 6]); // more recent
+        let plans = child_lookups(&mut d, "orders", "user_id", &[1, 2], true);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(&*plans[0].parent_table, "users");
+        // Keys only `products.id` holds are not attributed to it: the column names `users`.
+        assert!(child_lookups(&mut d, "orders", "user_id", &[5, 6], true).is_empty());
+    }
+
+    #[test]
+    fn test_child_rows_do_not_hijack_role_named_parent() {
+        // Fresh test databases reuse small ids everywhere: the child's own rows (ids 1..4) overlap
+        // the parent keys, and are more recent. The real parent must still win.
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "api_check", "id", &[1, 2, 3, 4]);
+        record_ids(&mut d, "api_ping", "id", &[1, 2, 3, 4]);
+        let plans = child_lookups(&mut d, "api_ping", "owner_id", &[1, 2], true);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(&*plans[0].parent_table, "api_check");
     }
 
     #[test]

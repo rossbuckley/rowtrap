@@ -193,6 +193,13 @@ fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
     }
 }
 
+impl ChainReport {
+    /// Batching or eager loading this chain would save at least one round trip.
+    fn is_actionable(&self) -> bool {
+        self.queries_eliminated > 0 && self.amplification > 1.0
+    }
+}
+
 impl AuditReport {
     pub fn build(
         snap: &MetricsSnapshot,
@@ -202,8 +209,24 @@ impl AuditReport {
         assumptions: &CostAssumptions,
     ) -> Self {
         let secs = window_secs.max(0.001);
-        let projected = snap.audit_would_be_backend_queries;
-        let eliminated = snap.frontend_queries_total.saturating_sub(projected);
+        let intercepted = snap.frontend_queries_total;
+        // Audit headline totals are derived from the chains listed in the same report, so the two
+        // always add up.
+        let eliminated = match snap.mode {
+            ProxyMode::Audit => snap.chains.iter().map(|c| c.queries_eliminated).sum(),
+            ProxyMode::Proxy => intercepted.saturating_sub(snap.audit_would_be_backend_queries),
+        };
+        let projected = intercepted.saturating_sub(eliminated);
+        let collapse_ratio = if projected > 0 {
+            intercepted as f64 / projected as f64
+        } else {
+            1.0
+        };
+        let query_reduction_pct = if intercepted > 0 {
+            eliminated as f64 / intercepted as f64 * 100.0
+        } else {
+            0.0
+        };
         Self {
             report_version: 1,
             generated_at_utc: format_utc_now(),
@@ -220,8 +243,8 @@ impl AuditReport {
             actual_upstream_queries: snap.backend_queries_total,
             projected_stride_queries: projected,
             queries_eliminated: eliminated,
-            collapse_ratio: snap.collapse_ratio,
-            query_reduction_pct: snap.query_reduction_pct,
+            collapse_ratio,
+            query_reduction_pct,
             observed_qps: snap.frontend_queries_total as f64 / secs,
             projected_qps: projected as f64 / secs,
             latency_saved_ms: eliminated as f64 * assumptions.est_rtt_ms,
@@ -229,7 +252,7 @@ impl AuditReport {
             fail_closed_total: snap.fail_closed_total,
             mvcc_write_flushes: snap.mvcc_write_flushes,
             assumptions: assumptions.clone(),
-            rds_multi_az: rds_estimate(snap.query_reduction_pct),
+            rds_multi_az: rds_estimate(query_reduction_pct),
             aurora_serverless_v2: aurora_estimate(
                 eliminated,
                 snap.frontend_queries_total,
@@ -288,7 +311,7 @@ impl CiGateReport {
         test_exit_code: Option<i32>,
         stride_listen: String,
     ) -> Self {
-        let chains = audit.chains.len() as u64;
+        let chains = audit.chains.iter().filter(|c| c.is_actionable()).count() as u64;
         let max_amp = audit
             .chains
             .iter()
@@ -322,7 +345,7 @@ impl CiGateReport {
             .chains
             .iter()
             .filter(|c| {
-                chain_rule_failed
+                (chain_rule_failed && c.is_actionable())
                     || policy
                         .max_amplification
                         .is_some_and(|limit| c.amplification > limit)
@@ -519,6 +542,16 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
         failures,
         a.window_secs
     );
+    let _ = writeln!(x, "    <properties>");
+    for (name, value) in [
+        ("intercepted_queries", a.intercepted_queries),
+        ("projected_stride_queries", a.projected_stride_queries),
+        ("queries_eliminated", a.queries_eliminated),
+        ("n1_chains_detected", a.n1_chains_detected as u64),
+    ] {
+        let _ = writeln!(x, r#"      <property name="{name}" value="{value}"/>"#);
+    }
+    let _ = writeln!(x, "    </properties>");
     for (classname, name, failure) in &cases {
         match failure {
             None => {
@@ -1003,6 +1036,119 @@ mod tests {
             "127.0.0.1:1".into(),
         );
         assert_eq!(failing_tests.exit_code, 1);
+    }
+
+    #[test]
+    fn zero_eliminated_chain_does_not_fail_ci() {
+        let idle = ChainReport {
+            rank: 2,
+            observed_child_queries: 8,
+            projected_child_queries: 8,
+            projected_batched_queries: 7,
+            queries_eliminated: 0,
+            amplification: 1.0,
+            ..sample_chain()
+        };
+        let policy = CiPolicy {
+            max_n1_chains: 0,
+            max_eliminated_queries: None,
+            max_amplification: None,
+        };
+        let eval = |chains| {
+            CiGateReport::evaluate(
+                sample_audit(chains),
+                policy.clone(),
+                vec!["pytest".into()],
+                Some(0),
+                "x".into(),
+            )
+        };
+        let only_idle = eval(vec![idle.clone()]);
+        assert_eq!(only_idle.exit_code, 0);
+        assert!(only_idle.violating_chain_ranks.is_empty());
+
+        // Next to a real chain, only the real one is counted and blamed.
+        let mixed = eval(vec![sample_chain(), idle]);
+        assert_eq!(mixed.exit_code, EXIT_POLICY_VIOLATION);
+        assert_eq!(mixed.checks[0].observed, "1");
+        assert_eq!(mixed.violating_chain_ranks, vec![1]);
+    }
+
+    /// Drives real audit telemetry: `batches` recorded, then `hits` prefetched keys requested.
+    fn audit_from_telemetry(batches: u64, hits: u64) -> AuditReport {
+        let t = stride_engine::Telemetry::new(ProxyMode::Audit);
+        let mut key = 0;
+        for _ in 0..batches {
+            key = t.record_chain_batch(&stride_engine::ChainBatchEvent {
+                parent_sql: "SELECT id FROM api_check",
+                parent_table: "api_check",
+                parent_column: "id",
+                child_hash: 9,
+                child_template_sql: "SELECT id FROM api_ping WHERE owner_id = __STRIDE_KEY__",
+                child_sql: "SELECT id FROM api_ping WHERE owner_id = 5",
+                child_table: "api_ping",
+                child_column: "owner_id",
+                batch_keys_len: 8,
+            });
+        }
+        for _ in 0..hits {
+            t.record_prefetch_hit(key, 9);
+        }
+        // A hit for a chain that was never recorded must not inflate the headline.
+        t.record_prefetch_hit(key ^ 1, 9);
+        let total = 1 + 1 + batches + hits;
+        for counter in [&t.frontend_queries_total, &t.backend_queries_total] {
+            counter.store(total, std::sync::atomic::Ordering::Relaxed);
+        }
+        AuditReport::build(
+            &t.snapshot(),
+            1.0,
+            "x",
+            &LicenseStatus::Community,
+            &CostAssumptions::default(),
+        )
+    }
+
+    #[test]
+    fn headline_equals_sum_of_reported_chains_in_every_format() {
+        let audit = audit_from_telemetry(1, 8);
+        assert_eq!(audit.chains.len(), 1);
+        assert_eq!((audit.intercepted_queries, audit.projected_stride_queries), (11, 3));
+        assert_eq!(audit.queries_eliminated, 8);
+        assert_eq!(audit.chains.iter().map(|c| c.queries_eliminated).sum::<u64>(), 8);
+
+        let r = CiGateReport::evaluate(
+            audit,
+            CiPolicy {
+                max_n1_chains: 0,
+                max_eliminated_queries: None,
+                max_amplification: None,
+            },
+            vec!["t".into()],
+            Some(0),
+            "x".into(),
+        );
+        assert_eq!(r.exit_code, EXIT_POLICY_VIOLATION);
+        let md = render_ci_markdown(&r);
+        assert!(md.contains("**11 queries intercepted → 3 with STRIDE** (8 eliminated"), "{md}");
+        assert!(md.contains("8 round trips eliminated"));
+        let xml = render_ci_junit(&r);
+        assert!(xml.contains(r#"<property name="queries_eliminated" value="8"/>"#));
+        assert!(xml.contains("8 eliminated)"));
+        let html = render_audit_html(&r.audit, Some(&r));
+        assert!(html.contains("8 round trips eliminated"));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["audit"]["queries_eliminated"], 8);
+        assert_eq!(json["audit"]["chains"][0]["queries_eliminated"], 8);
+    }
+
+    #[test]
+    fn unproductive_batches_are_not_reported() {
+        let audit = audit_from_telemetry(7, 0);
+        assert!(audit.chains.is_empty());
+        assert_eq!(audit.n1_chains_detected, 0);
+        assert_eq!(audit.queries_eliminated, 0);
+        assert_eq!(audit.projected_stride_queries, audit.intercepted_queries);
     }
 
     #[test]

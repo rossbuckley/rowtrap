@@ -6,6 +6,7 @@ use serde::Serialize;
 use stride_ast::fast_hash64;
 
 use crate::control::ControlPlane;
+use crate::lineage::MatchedParentRef;
 
 /// Max characters of parent/child SQL retained per chain for reports (`--html-out`, `ci-gate`).
 pub const REPORT_SQL_MAX_CHARS: usize = 4000;
@@ -73,6 +74,16 @@ struct ChainRecord {
     collapsed_batches: u64,
     prefetched_keys: u64,
     queries_eliminated: u64,
+    /// Child queries that asked for a key an earlier batch of this chain had already covered.
+    prefetch_hits: u64,
+}
+
+impl ChainRecord {
+    /// A chain is only an N+1 finding if batching it would have saved a round trip. Proxy mode
+    /// saves them for real and does not project savings, so every batched chain counts there.
+    fn is_actionable(&self, mode: ProxyMode) -> bool {
+        mode == ProxyMode::Proxy || (self.prefetch_hits > 0 && self.queries_eliminated > 0)
+    }
 }
 
 /// Identity of one N+1 waterfall chain observed by the engine.
@@ -167,7 +178,6 @@ pub struct Telemetry {
     pub fail_closed_total: AtomicU64,
     pub limit_specialized_batches_total: AtomicU64,
     pub quarantine_skips_total: AtomicU64,
-    pub audit_queries_eliminated: AtomicU64,
     pub stage_frontend_decode_ns: AtomicU64,
     pub stage_ast_analyze_ns: AtomicU64,
     pub stage_buffer_lookup_ns: AtomicU64,
@@ -200,7 +210,6 @@ impl Telemetry {
             fail_closed_total: AtomicU64::new(0),
             limit_specialized_batches_total: AtomicU64::new(0),
             quarantine_skips_total: AtomicU64::new(0),
-            audit_queries_eliminated: AtomicU64::new(0),
             stage_frontend_decode_ns: AtomicU64::new(0),
             stage_ast_analyze_ns: AtomicU64::new(0),
             stage_buffer_lookup_ns: AtomicU64::new(0),
@@ -232,7 +241,6 @@ impl Telemetry {
         self.fail_closed_total.store(0, Ordering::Relaxed);
         self.limit_specialized_batches_total.store(0, Ordering::Relaxed);
         self.quarantine_skips_total.store(0, Ordering::Relaxed);
-        self.audit_queries_eliminated.store(0, Ordering::Relaxed);
         self.stage_frontend_decode_ns.store(0, Ordering::Relaxed);
         self.stage_ast_analyze_ns.store(0, Ordering::Relaxed);
         self.stage_buffer_lookup_ns.store(0, Ordering::Relaxed);
@@ -245,8 +253,7 @@ impl Telemetry {
     }
 
     pub fn record_chain_batch(&self, ev: &ChainBatchEvent<'_>) -> u64 {
-        let receipt_parent = truncate_sql(ev.parent_sql, RECEIPT_SQL_MAX_CHARS);
-        let parent_key = fast_hash64(&receipt_parent);
+        let parent_key = chain_parent_key(ev.parent_sql, ev.parent_column);
         if let Ok(mut guard) = self.chains.lock() {
             let entry = guard
                 .entry((parent_key, ev.child_hash))
@@ -262,6 +269,7 @@ impl Telemetry {
                     collapsed_batches: 0,
                     prefetched_keys: 0,
                     queries_eliminated: 0,
+                    prefetch_hits: 0,
                 });
             entry.observed_child_queries += 1;
             entry.collapsed_batches += 1;
@@ -270,31 +278,60 @@ impl Telemetry {
         parent_key
     }
 
-    #[inline]
-    pub fn record_chain_hit_by_key(&self, parent_key: u64, child_hash: u64) {
-        if self.mode == ProxyMode::Audit {
-            self.audit_queries_eliminated.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut guard) = self.chains.lock() {
-                if let Some(entry) = guard.get_mut(&(parent_key, child_hash)) {
-                    entry.observed_child_queries += 1;
-                    entry.queries_eliminated += 1;
-                }
-            }
-        }
+    /// Audit mode: a child query asked for a key that an earlier batch of this chain covered.
+    pub fn record_prefetch_hit(&self, parent_key: u64, child_hash: u64) {
+        self.with_audit_chain(parent_key, child_hash, |rec| {
+            rec.observed_child_queries += 1;
+            rec.queries_eliminated += 1;
+            rec.prefetch_hits += 1;
+        });
     }
 
-    pub fn record_chain_hit(&self, parent_sql: &str, child_hash: u64) {
-        if self.mode == ProxyMode::Audit {
-            let normalized_parent = truncate_sql(parent_sql, RECEIPT_SQL_MAX_CHARS);
-            let parent_key = fast_hash64(&normalized_parent);
-            self.record_chain_hit_by_key(parent_key, child_hash);
+    /// Audit mode: a child query repeated a key whose rows are still buffered. It adds to an
+    /// existing chain's savings but is not, on its own, evidence of an N+1.
+    pub fn record_repeat_hit(&self, parent: &MatchedParentRef, child_hash: u64) {
+        let parent_key = chain_parent_key(&parent.parent_sql, &parent.parent_col_name);
+        self.with_audit_chain(parent_key, child_hash, |rec| {
+            rec.observed_child_queries += 1;
+            rec.queries_eliminated += 1;
+        });
+    }
+
+    fn with_audit_chain(&self, parent_key: u64, child_hash: u64, f: impl FnOnce(&mut ChainRecord)) {
+        if self.mode != ProxyMode::Audit {
+            return;
+        }
+        if let Ok(mut guard) = self.chains.lock() {
+            if let Some(rec) = guard.get_mut(&(parent_key, child_hash)) {
+                f(rec);
+            }
         }
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         let frontend = self.frontend_queries_total.load(Ordering::Relaxed);
         let backend = self.backend_queries_total.load(Ordering::Relaxed);
-        let eliminated_audit = self.audit_queries_eliminated.load(Ordering::Relaxed);
+
+        let mut chains = Vec::new();
+        if let Ok(guard) = self.chains.lock() {
+            for rec in guard.values().filter(|rec| rec.is_actionable(self.mode)) {
+                chains.push(DetectedChainSummary {
+                    parent_sql: rec.parent_sql.clone(),
+                    parent_table: rec.parent_table.clone(),
+                    parent_column: rec.parent_column.clone(),
+                    child_template_sql: rec.child_template_sql.clone(),
+                    child_sql_example: rec.child_sql_example.clone(),
+                    child_table: rec.child_table.clone(),
+                    child_column: rec.child_column.clone(),
+                    observed_child_queries: rec.observed_child_queries,
+                    collapsed_batches: rec.collapsed_batches,
+                    prefetched_keys: rec.prefetched_keys,
+                    queries_eliminated: rec.queries_eliminated,
+                });
+            }
+        }
+        // The projected saving is exactly the sum of the chains reported alongside it.
+        let eliminated_audit: u64 = chains.iter().map(|c| c.queries_eliminated).sum();
 
         let effective_backend = match self.mode {
             ProxyMode::Proxy => backend,
@@ -312,24 +349,6 @@ impl Telemetry {
             0.0
         };
 
-        let mut chains = Vec::new();
-        if let Ok(guard) = self.chains.lock() {
-            for rec in guard.values() {
-                chains.push(DetectedChainSummary {
-                    parent_sql: rec.parent_sql.clone(),
-                    parent_table: rec.parent_table.clone(),
-                    parent_column: rec.parent_column.clone(),
-                    child_template_sql: rec.child_template_sql.clone(),
-                    child_sql_example: rec.child_sql_example.clone(),
-                    child_table: rec.child_table.clone(),
-                    child_column: rec.child_column.clone(),
-                    observed_child_queries: rec.observed_child_queries,
-                    collapsed_batches: rec.collapsed_batches,
-                    prefetched_keys: rec.prefetched_keys,
-                    queries_eliminated: rec.queries_eliminated,
-                });
-            }
-        }
         chains.sort_by(|a, b| {
             b.queries_eliminated
                 .cmp(&a.queries_eliminated)
@@ -499,6 +518,14 @@ impl Telemetry {
         );
         out
     }
+}
+
+/// Identity of a chain's parent side: the (truncated) parent SQL plus the column supplying keys.
+pub(crate) fn chain_parent_key(parent_sql: &str, parent_column: &str) -> u64 {
+    fast_hash64(&format!(
+        "{}\n{parent_column}",
+        truncate_sql(parent_sql, RECEIPT_SQL_MAX_CHARS)
+    ))
 }
 
 fn truncate_sql(sql: &str, max_chars: usize) -> String {

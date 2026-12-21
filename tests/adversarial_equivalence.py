@@ -1658,6 +1658,20 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     chain = lazy_report["audit"]["chains"][0]
     assert lazy_report["exit_code"] == 2 and lazy_report["audit"]["n1_chains_detected"] >= 1
 
+    # Parent SQL the parser cannot read: the passive gate still sees the N+1 below it, while the
+    # active proxy stays fail-closed (identical rows, zero batches).
+    union = gate([sys.executable, os.path.join(fixtures, "union_parent_n1_test.py")])
+    assert union.returncode == 2, f"N+1 below a UNION parent must exit 2: rc={union.returncode}\n{union.stderr[-1500:]}"
+    union_chains = json.load(open(js))["audit"]["chains"]
+    assert [c["join_key"] for c in union_chains] == ["orders.id -> order_items.order_id"], union_chains
+    sys.path.insert(0, fixtures)
+    from union_parent_n1_test import run as run_union_parent
+
+    reset_metrics()
+    assert run_union_parent(dsn(STRIDE_PORT)) == run_union_parent(dsn(VANILLA_PORT))
+    proxied = get_metrics()
+    assert proxied["batch_queries_total"] == 0, f"active proxy must stay fail-closed: {proxied}"
+
     # A failing test command's own exit code is preserved (distinct from policy exit 2).
     failing = gate([sys.executable, "-c", "import sys; sys.exit(1)"])
     assert failing.returncode == 1, f"test failure exit code must be preserved, got {failing.returncode}"
@@ -1665,7 +1679,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     return (
         f"eager -> exit 0 (0 chains) | lazy N+1 -> exit 2 ({chain['observed_child_queries']} child queries, "
         f"{chain['amplification']:.1f}x amplification, {len(failures)} JUnit failure(s)) | "
-        f"failing tests -> exit 1 | HTML {len(html_text) // 1024} KiB, 0 external refs"
+        f"UNION parent -> exit 2, proxy batches=0 | failing tests -> exit 1 | HTML {len(html_text) // 1024} KiB, 0 external refs"
     )
 
 

@@ -31,7 +31,9 @@ use crate::buffer::{
     BufferKey, MicroBuffer, RESULT_FMT_ALL_TEXT, compute_result_format_tag, hash_non_target_params,
 };
 use crate::lineage::{MAX_LINEAGE_ROWS_PER_SOURCE, MissedSlotQuery, WaterfallDetector};
-use crate::telemetry::{ChainBatchEvent, IsolationPolicy, ProxyMode, Telemetry};
+use crate::telemetry::{
+    ChainBatchEvent, IsolationPolicy, ProxyMode, Telemetry, chain_parent_key,
+};
 
 const INTERNAL_BATCH_PORTAL: &str = "__stride_bp";
 /// Per-connection cap on `LIMIT`-specialized backend batch statements (`__stride_b_*_l<n>`).
@@ -1006,6 +1008,7 @@ impl ConnectionSession {
                 &ctx.slot.column_name,
                 0,
                 &ctx.bkey.key,
+                false,
             );
         }
 
@@ -1152,6 +1155,11 @@ impl ConnectionSession {
     /// - Flushes the entire `LineageRing` whenever `mutates_session_state` (`SELECT set_config(...)`, `SET`, `RESET`)
     ///   or `DISCARD`/`DEALLOCATE ALL` executes, guaranteeing zero cross-tenant key leakage.
     /// - Maintains `prepared_batch_stmts` and client `TrackedStatement.synced_upstream` across `DISCARD` and `DEALLOCATE`.
+    fn audit_can_track_rows(&self, sql: &str, mutates_session_state: bool) -> bool {
+        fail_closed_rows_are_trackable(self.config.mode, sql, mutates_session_state)
+            && self.speculation_permitted()
+    }
+
     fn apply_fail_closed_barriers(
         &mut self,
         invalidate_buffer: bool,
@@ -1356,6 +1364,7 @@ impl ConnectionSession {
                 &slot.column_name,
                 0,
                 &bkey.key,
+                false,
             );
         }
 
@@ -1428,7 +1437,8 @@ impl ConnectionSession {
                     plan_hygiene,
                 );
                 let sql_arc: Arc<str> = Arc::from(sql);
-                self.execute_passthrough_simple(raw_frame, &sql_arc, "", false, None)
+                let capture = self.audit_can_track_rows(sql, *mutates_session_state);
+                self.execute_passthrough_simple(raw_frame, &sql_arc, "", capture, None)
                     .await
             }
             StatementAnalysis::PureReadNoSlot { primary_table, .. } => {
@@ -1512,6 +1522,7 @@ impl ConnectionSession {
                                         &cand.slot.column_name,
                                         0,
                                         key,
+                                        false,
                                     );
                                 }
                                 self.telemetry
@@ -1543,6 +1554,8 @@ impl ConnectionSession {
                                 );
                                 return Ok(());
                             } else {
+                                // A prefetched key belongs to the chain whose batch fetched it.
+                                let batch_chain = hit.batch_parent_chain_key;
                                 let matched_parent = self.detector.observe_buffer_hit(
                                     cand.slot.template_hash,
                                     cand.slot.slot_id,
@@ -1550,10 +1563,16 @@ impl ConnectionSession {
                                     &cand.slot.column_name,
                                     0,
                                     key,
+                                    true,
                                 );
-                                let audit_link = matched_parent.map(|mp| {
+                                if let Some(chain_key) = batch_chain {
                                     self.telemetry
-                                        .record_chain_hit(&mp.parent_sql, cand.slot.template_hash);
+                                        .record_prefetch_hit(chain_key, cand.slot.template_hash);
+                                } else if let Some(mp) = &matched_parent {
+                                    self.telemetry
+                                        .record_repeat_hit(mp, cand.slot.template_hash);
+                                }
+                                let audit_link = matched_parent.map(|mp| {
                                     SingleCacheCtx {
                                         template_hash: cand.slot.template_hash,
                                         parent_source_id: mp.parent_source_id,
@@ -1604,8 +1623,10 @@ impl ConnectionSession {
                         &mut self.micro_buffer,
                     );
                     if let Some(mp) = credit_hit {
-                        self.telemetry
-                            .record_chain_hit(&mp.parent_sql, cand.slot.template_hash);
+                        self.telemetry.record_prefetch_hit(
+                            chain_parent_key(&mp.parent_sql, &mp.parent_col_name),
+                            cand.slot.template_hash,
+                        );
                     }
                     if let Some(m) = matched {
                         chosen_match = Some((cand_idx, plan, m));
@@ -2119,7 +2140,9 @@ impl ConnectionSession {
                     *mutates_session_state,
                     plan_hygiene,
                 );
-                self.passthrough_extended_single_counted(&pipeline, false, None)
+                let capture =
+                    self.audit_can_track_rows(&tracked_stmt.sql_arc, *mutates_session_state);
+                self.passthrough_extended_single_counted(&pipeline, capture, None)
                     .await
             }
             StatementAnalysis::PureReadNoSlot { .. } => {
@@ -2179,6 +2202,7 @@ impl ConnectionSession {
                                         &cand.slot.column_name,
                                         cand.non_target_params_hash,
                                         key,
+                                        false,
                                     );
                                 }
                                 self.telemetry
@@ -2209,6 +2233,8 @@ impl ConnectionSession {
                                 );
                                 return Ok(());
                             } else {
+                                // A prefetched key belongs to the chain whose batch fetched it.
+                                let batch_chain = hit.batch_parent_chain_key;
                                 let matched_parent = self.detector.observe_buffer_hit(
                                     cand.slot.template_hash,
                                     cand.slot.slot_id,
@@ -2216,10 +2242,16 @@ impl ConnectionSession {
                                     &cand.slot.column_name,
                                     cand.non_target_params_hash,
                                     key,
+                                    true,
                                 );
-                                let audit_link = matched_parent.map(|mp| {
+                                if let Some(chain_key) = batch_chain {
                                     self.telemetry
-                                        .record_chain_hit(&mp.parent_sql, cand.slot.template_hash);
+                                        .record_prefetch_hit(chain_key, cand.slot.template_hash);
+                                } else if let Some(mp) = &matched_parent {
+                                    self.telemetry
+                                        .record_repeat_hit(mp, cand.slot.template_hash);
+                                }
+                                let audit_link = matched_parent.map(|mp| {
                                     SingleCacheCtx {
                                         template_hash: cand.slot.template_hash,
                                         parent_source_id: mp.parent_source_id,
@@ -2264,8 +2296,10 @@ impl ConnectionSession {
                         &mut self.micro_buffer,
                     );
                     if let Some(mp) = credit_hit {
-                        self.telemetry
-                            .record_chain_hit(&mp.parent_sql, cand.slot.template_hash);
+                        self.telemetry.record_prefetch_hit(
+                            chain_parent_key(&mp.parent_sql, &mp.parent_col_name),
+                            cand.slot.template_hash,
+                        );
                     }
                     if let Some(m) = matched {
                         chosen_match = Some((cand_idx, plan, m));
@@ -4036,4 +4070,108 @@ struct FastHitReply<'a> {
     bkey: BufferKey,
     backfill_stmt_rd_name: Option<&'a str>,
     sample: bool,
+}
+
+/// A SELECT the purity gate refuses to rewrite (for example because the SQL parser cannot read it)
+/// can still be the parent of an N+1. Audit mode never rewrites queries or serves cached rows, so
+/// it may track that result set. The active proxy stays strictly fail-closed.
+fn fail_closed_rows_are_trackable(mode: ProxyMode, sql: &str, mutates_session_state: bool) -> bool {
+    mode == ProxyMode::Audit
+        && !mutates_session_state
+        && sql
+            .trim_start()
+            .get(..6)
+            .is_some_and(|kw| kw.eq_ignore_ascii_case("select"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::{MicroBuffer, RESULT_FMT_ALL_TEXT};
+    use crate::lineage::{MissedSlotQuery, WaterfallDetector};
+    use bytes::BufMut;
+    use stride_wire::{FieldDescriptor, OID_INT8};
+
+    /// Django's `project_id__in=qs1.union(qs2)`, which the SQL parser cannot read.
+    const UNION_PARENT: &str = r#"SELECT "api_check"."id" FROM "api_check" WHERE "api_check"."project_id" IN ((SELECT "U0"."id" FROM "accounts_project" "U0" WHERE "U0"."owner_id" = 1) UNION (SELECT "U0"."project_id" FROM "accounts_member" "U0" WHERE "U0"."user_id" = 1))"#;
+
+    /// Feeds the unparseable parent's rows to the detector exactly when the session would in
+    /// `mode`, then runs three child lookups. Returns the parents of the planned batches.
+    fn chains_below_union_parent(mode: ProxyMode) -> Vec<(String, String)> {
+        let analysis = analyze_sql_cached(UNION_PARENT);
+        assert!(
+            matches!(analysis.as_ref(), StatementAnalysis::FailClosed { .. }),
+            "parent must be one the purity gate rejects: {analysis:?}"
+        );
+        let mut detector = WaterfallDetector::new();
+        if fail_closed_rows_are_trackable(mode, UNION_PARENT, analysis.mutates_session_state()) {
+            let rows: Vec<Bytes> = ["5", "6", "7"]
+                .iter()
+                .map(|id| {
+                    let mut row = BytesMut::new();
+                    row.put_i16(1);
+                    row.put_i32(id.len() as i32);
+                    row.put_slice(id.as_bytes());
+                    row.freeze()
+                })
+                .collect();
+            let desc = RowDescription::from_fields(vec![FieldDescriptor {
+                name: "id".to_owned(),
+                table_oid: 1,
+                col_attr_num: 1,
+                type_oid: OID_INT8,
+                type_size: 8,
+                type_modifier: -1,
+                format_code: 0,
+            }]);
+            detector.record_result_rows(
+                &Arc::from(UNION_PARENT),
+                analysis.primary_table(),
+                &desc,
+                &rows,
+                None,
+            );
+        }
+        let mut buffer = MicroBuffer::default();
+        [5, 6, 7]
+            .into_iter()
+            .filter_map(|id| {
+                detector
+                    .evaluate_miss_for_slot(
+                        &MissedSlotQuery {
+                            template_hash: 1,
+                            slot_id: 0,
+                            child_table: "api_ping",
+                            slot_col_name: "owner_id",
+                            non_target_params_hash: 0,
+                            result_format_tag: RESULT_FMT_ALL_TEXT,
+                            candidate_keys: &[CompactKey::Int(id)],
+                            has_template_meta: true,
+                            is_audit_mode: mode == ProxyMode::Audit,
+                        },
+                        &mut buffer,
+                    )
+                    .0
+            })
+            .map(|plan| (plan.parent_table.to_string(), plan.parent_col_name.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn unparseable_parent_feeds_audit_but_never_the_active_proxy() {
+        let audit = chains_below_union_parent(ProxyMode::Audit);
+        assert!(!audit.is_empty(), "audit must see the N+1 below the UNION parent");
+        assert!(audit.iter().all(|(t, c)| t == "api_check" && c == "id"), "{audit:?}");
+        assert!(chains_below_union_parent(ProxyMode::Proxy).is_empty());
+    }
+
+    #[test]
+    fn only_plain_selects_are_trackable() {
+        let audit = |sql, mutates| fail_closed_rows_are_trackable(ProxyMode::Audit, sql, mutates);
+        assert!(audit("  select 1", false));
+        assert!(!audit("SELECT set_config('a', 'b', false)", true));
+        for sql in ["", "SEL", "UPDATE t SET a = 1 RETURNING id", "WITH x AS (DELETE FROM t) SELECT 1"] {
+            assert!(!audit(sql, false), "{sql}");
+        }
+    }
 }
