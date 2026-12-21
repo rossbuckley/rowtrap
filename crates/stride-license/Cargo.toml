@@ -1,0 +1,19 @@
+[package]
+name = "stride-license"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline Ed25519 license verification for STRIDE commercial add-ons (zero phone-home)"
+
+[[bin]]
+name = "stride-keygen"
+path = "src/bin/stride-keygen.rs"
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
