@@ -1,45 +1,79 @@
 name: Release
 
-# Tag a release (e.g. v1.0.0) to build the prebuilt Linux binary the
-# composite action downloads, so customer PRs never compile Rust.
+# Tag a release (e.g. v1.1.1) to build the static Linux binary the composite action downloads, so
+# customer PRs never compile Rust. Third-party actions are pinned to commits.
 on:
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TARGET: x86_64-unknown-linux-musl
 
 jobs:
   build-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the provenance attestation
+      attestations: write # store the provenance attestation
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - name: Install build dependencies (aws-lc-sys)
+      - name: Install build dependencies (aws-lc-sys, musl)
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake clang
+          sudo apt-get install -y cmake clang musl-tools
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ env.TARGET }}
 
       - name: Test
         run: RUSTFLAGS="-D warnings" cargo test --workspace --locked
 
-      - name: Build release binaries
-        run: cargo build --release --locked -p stride-cli -p stride-license
+      - name: Build static release binaries
+        run: RUSTFLAGS="-D warnings" cargo build --release --locked --target "${TARGET}" -p stride-cli -p stride-license
 
       - name: Licence bypass regression check
-        run: ./scripts/check_license_bypass.sh target/release
+        run: ./scripts/check_license_bypass.sh "target/${TARGET}/release"
+
+      - name: Check that the binary is static and starts on old and small distributions
+        run: |
+          bin="${PWD}/target/${TARGET}/release/stride"
+          file "${bin}"
+          if [ -n "$(readelf -l "${bin}" | grep INTERP || true)" ]; then
+            echo "::error::stride needs a dynamic loader; expected a static binary"
+            exit 1
+          fi
+          for image in ubuntu:22.04 debian:12-slim alpine:3.20; do
+            version="$(docker run --rm --network none -v "${bin}:/stride:ro" "${image}" /stride --version)"
+            echo "${image}: ${version}"
+            test "${version}" = "stride ${GITHUB_REF_NAME#v}"
+          done
 
       - name: Package
         run: |
           mkdir -p dist
-          cp target/release/stride dist/stride
+          cp "target/${TARGET}/release/stride" dist/stride
           tar -czf stride-linux-x86_64.tar.gz -C dist stride
           sha256sum stride-linux-x86_64.tar.gz > stride-linux-x86_64.tar.gz.sha256
           ls -lh stride-linux-x86_64.tar.gz*
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            stride-linux-x86_64.tar.gz
+            dist/stride
 
       - name: Upload release assets
         env:

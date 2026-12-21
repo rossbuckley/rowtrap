@@ -156,10 +156,16 @@ pub async fn handle_client_connection(
     // 1. Startup negotiation (supports optional frontend TLS upgrade via SSLRequest -> 'S')
     let mut client_stream: Option<PgStream> = Some(PgStream::Plain(client_tcp));
 
+    let mut tls_refused = false;
     let startup_raw = loop {
         let stream_ref = client_stream.as_mut().expect("client_stream active");
         match read_startup_packet(stream_ref).await? {
-            None => return Ok(()),
+            None => {
+                if tls_refused {
+                    telemetry.tls_refused_disconnects.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
             Some(StartupPacket::SslRequest) => {
                 if !stream_ref.is_tls() {
                     if let Some(acceptor) = &config.frontend_tls {
@@ -177,6 +183,7 @@ pub async fn handle_client_connection(
                         continue;
                     }
                 }
+                tls_refused = true;
                 stream_ref.write_all(b"N").await?;
                 stream_ref.flush().await?;
             }

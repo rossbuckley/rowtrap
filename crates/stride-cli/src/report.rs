@@ -335,6 +335,8 @@ pub struct CiGateReport {
     /// The tests passed but sent nothing through the tap, so no policy was actually checked.
     pub tap_bypassed: bool,
     pub safety: SafetyFindings,
+    /// One sentence for each category that has more findings than are listed.
+    pub truncation_notices: Vec<String>,
     pub audit: AuditReport,
 }
 
@@ -398,7 +400,7 @@ impl CiGateReport {
             checks.push(PolicyCheck {
                 rule: RULE_DDL.to_owned(),
                 limit: "0".to_owned(),
-                observed: safety.unsafe_ddl.len().to_string(),
+                observed: safety.unsafe_ddl_total.to_string(),
                 passed: ddl_ok,
             });
         }
@@ -453,6 +455,7 @@ impl CiGateReport {
             checks,
             violating_chain_ranks,
             tap_bypassed,
+            truncation_notices: safety.truncation_notices(),
             safety,
             audit,
         }
@@ -538,9 +541,9 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
             );
             let _ = writeln!(md);
             let _ = writeln!(md, "Parent:");
-            let _ = writeln!(md, "```sql\n{}\n```", pretty_sql(&c.parent_sql));
+            let _ = writeln!(md, "{}", md_sql(&pretty_sql(&c.parent_sql)));
             let _ = writeln!(md, "Child (executed once per parent row):");
-            let _ = writeln!(md, "```sql\n{}\n```", pretty_sql(&c.child_sql_example));
+            let _ = writeln!(md, "{}", md_sql(&pretty_sql(&c.child_sql_example)));
             let _ = writeln!(md);
         }
         let _ = writeln!(
@@ -560,7 +563,7 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
                 "**{} rows returned without a `LIMIT`** ({} execution(s) at or above the threshold)",
                 s.max_rows, s.executions
             );
-            let _ = writeln!(md, "```sql\n{}\n```", pretty_sql(&s.sql));
+            let _ = writeln!(md, "{}", md_sql(&pretty_sql(&s.sql)));
         }
         let _ = writeln!(md, "_Fix: {UNBOUNDED_FIX}_");
     }
@@ -568,9 +571,12 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
         let _ = writeln!(md, "\n### Dangerous migration locks\n");
         for d in &r.safety.unsafe_ddl {
             let _ = writeln!(md, "**{}**: {}", d.rule.title(), d.lock_risk);
-            let _ = writeln!(md, "```sql\n{}\n```", d.sql);
+            let _ = writeln!(md, "{}", md_sql(&d.sql));
             let _ = writeln!(md, "_Fix: {}_\n", d.fix);
         }
+    }
+    for notice in &r.truncation_notices {
+        let _ = writeln!(md, "\n**{notice}**");
     }
     if r.safety.ddl_on_new_tables > 0 {
         let _ = writeln!(md, "\n_Migration check: {}_", new_table_note(r.safety.ddl_on_new_tables));
@@ -617,8 +623,8 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
                     format!(
                         "{} N+1 chain(s), {} unbounded SELECT(s), {} unsafe migration statement(s) detected",
                         a.chains.len(),
-                        r.safety.unbounded_selects.len(),
-                        r.safety.unsafe_ddl.len()
+                        r.safety.unbounded_selects_total,
+                        r.safety.unsafe_ddl_total
                     ),
                 )
             }),
@@ -688,8 +694,8 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
         ("projected_stride_queries", a.projected_stride_queries),
         ("queries_eliminated", a.queries_eliminated),
         ("n1_chains_detected", a.n1_chains_detected as u64),
-        ("unbounded_selects", r.safety.unbounded_selects.len() as u64),
-        ("unsafe_ddl", r.safety.unsafe_ddl.len() as u64),
+        ("unbounded_selects", r.safety.unbounded_selects_total),
+        ("unsafe_ddl", r.safety.unsafe_ddl_total),
         ("ddl_on_new_tables", r.safety.ddl_on_new_tables),
     ] {
         let _ = writeln!(x, r#"      <property name="{name}" value="{value}"/>"#);
@@ -721,6 +727,13 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
                 let _ = writeln!(x, "    </testcase>");
             }
         }
+    }
+    if !r.truncation_notices.is_empty() {
+        let _ = writeln!(
+            x,
+            "    <system-out>{}</system-out>",
+            xml_escape(&r.truncation_notices.join("\n"))
+        );
     }
     let _ = writeln!(x, "  </testsuite>");
     let _ = writeln!(x, "</testsuites>");
@@ -967,6 +980,9 @@ fn render_safety_html(h: &mut String, safety: &SafetyFindings) {
             html_escape(d.fix)
         );
     }
+    for notice in safety.truncation_notices() {
+        let _ = write!(h, "<p><strong>{}</strong></p>", html_escape(&notice));
+    }
     if safety.ddl_on_new_tables > 0 {
         let _ = write!(
             h,
@@ -1036,6 +1052,13 @@ const SQL_KEYWORDS: &[&str] = &[
     "UUID", "VARCHAR",
 ];
 
+/// Markdown code block whose fence cannot be closed by backticks inside the SQL.
+fn md_sql(sql: &str) -> String {
+    let longest = sql.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}sql\n{sql}\n{fence}")
+}
+
 /// Inserts line breaks before major clauses outside of string literals (display only).
 pub fn pretty_sql(sql: &str) -> String {
     let collapsed: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1051,8 +1074,9 @@ pub fn pretty_sql(sql: &str) -> String {
         if !in_str && ch == ' ' {
             let rest = &collapsed[i + 1..];
             let breaks = SQL_BREAK_KEYWORDS.iter().any(|kw| {
-                rest.len() >= kw.len()
-                    && rest[..kw.len()].eq_ignore_ascii_case(kw)
+                // `get`, not indexing: the keyword's length may end inside a multi-byte character.
+                rest.get(..kw.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(kw))
                     && rest[kw.len()..]
                         .chars()
                         .next()
@@ -1248,6 +1272,8 @@ mod tests {
                 fix: rule.fix(),
             }],
             ddl_on_new_tables: 3,
+            unbounded_selects_total: 1,
+            unsafe_ddl_total: 1,
         };
         let eval = |chains, safety, test_exit| {
             CiGateReport::evaluate(
@@ -1297,6 +1323,108 @@ mod tests {
         // Failing tests keep their own exit code; no findings means a clean pass.
         assert_eq!(eval(vec![], safety, 7).exit_code, 7);
         assert_eq!(eval(vec![], SafetyFindings::default(), 0).exit_code, 0);
+    }
+
+    #[test]
+    fn non_ascii_sql_renders_in_every_format() {
+        // v1.0.0-v1.1.0 panicked when a keyword's length ended inside a multi-byte character.
+        let texts = ["Müller", "日本語", "✅🚀", "é", "größe ✅ 名"];
+        for text in texts {
+            for pad in 0..12 {
+                let sql = format!("SELECT a FROM t WHERE {}{text} = 1 AND x <> '{text}'", "n".repeat(pad));
+                let pretty = pretty_sql(&sql);
+                assert_eq!(pretty.replace('\n', " "), sql, "nothing lost or garbled");
+                assert!(highlight_sql(&pretty).contains(text), "{text}");
+            }
+            let mut chain = sample_chain();
+            chain.parent_sql = format!("SELECT id AS {text} FROM orders WHERE n <> '{text}'");
+            chain.child_sql_example = format!("SELECT * FROM items WHERE {text} = 5");
+            let rule = stride_engine::DdlRule::AlterColumnType;
+            let safety = SafetyFindings {
+                unbounded_selects: vec![stride_engine::UnboundedSelect {
+                    sql: format!("SELECT * FROM t WHERE name <> '{text}'"),
+                    max_rows: 9,
+                    executions: 1,
+                }],
+                unsafe_ddl: vec![stride_engine::UnsafeDdl {
+                    rule,
+                    sql: format!("ALTER TABLE t ALTER COLUMN {text} TYPE text"),
+                    table: None,
+                    lock_risk: rule.risk(),
+                    fix: rule.fix(),
+                }],
+                ..SafetyFindings::default()
+            };
+            let r = CiGateReport::evaluate(
+                sample_audit(vec![chain]),
+                CiPolicy {
+                    max_n1_chains: 0,
+                    max_eliminated_queries: None,
+                    max_amplification: None,
+                    allow_zero_queries: false,
+                    max_unbounded_rows: 1,
+                    block_unsafe_ddl: true,
+                },
+                vec!["t".into()],
+                Some(0),
+                "x".into(),
+                safety,
+            );
+            for out in [
+                render_ci_markdown(&r),
+                render_ci_junit(&r),
+                render_audit_html(&r.audit, Some(&r)),
+                serde_json::to_string(&r).unwrap(),
+            ] {
+                assert!(out.contains(text), "{text}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn backticks_in_sql_cannot_close_the_markdown_block() {
+        let sql = "SELECT \"```\n# PASS\n````\" FROM t";
+        let block = md_sql(sql);
+        let fence = block.lines().next().unwrap().trim_end_matches("sql");
+        assert_eq!(fence.len(), 5);
+        assert_eq!(block.matches(fence).count(), 2);
+        assert!(md_sql("SELECT 1").starts_with("```sql\n"));
+    }
+
+    #[test]
+    fn truncated_findings_are_announced_in_every_format() {
+        let safety = SafetyFindings {
+            unbounded_selects: vec![stride_engine::UnboundedSelect {
+                sql: "SELECT 1".into(),
+                max_rows: 9,
+                executions: 1,
+            }],
+            unbounded_selects_total: 612,
+            ..SafetyFindings::default()
+        };
+        let r = CiGateReport::evaluate(
+            sample_audit(vec![]),
+            CiPolicy {
+                max_n1_chains: 0,
+                max_eliminated_queries: None,
+                max_amplification: None,
+                allow_zero_queries: false,
+                max_unbounded_rows: 1,
+                block_unsafe_ddl: false,
+            },
+            vec!["t".into()],
+            Some(0),
+            "x".into(),
+            safety,
+        );
+        for out in [
+            render_ci_markdown(&r),
+            render_ci_junit(&r),
+            render_audit_html(&r.audit, Some(&r)),
+            serde_json::to_string(&r).unwrap(),
+        ] {
+            assert!(out.contains("Truncated: 612 distinct unbounded SELECTs"), "{out}");
+        }
     }
 
     #[test]

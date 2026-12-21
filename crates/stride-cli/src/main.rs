@@ -149,6 +149,11 @@ struct ReportArgs {
     #[arg(long)]
     html_out: Option<PathBuf>,
 
+    /// Show literal values in reported SQL. By default strings become '?' and numbers ?, so
+    /// reports and CI logs carry no data. For local debugging only
+    #[arg(long, default_value_t = false)]
+    show_sql_literals: bool,
+
     /// Write the machine-readable JSON report on exit
     #[arg(long)]
     json_out: Option<PathBuf>,
@@ -492,6 +497,10 @@ struct ServerSettings {
     burst_gap_ms: u64,
     micro_buffer_ttl: Duration,
     safety: Option<Arc<SafetyLog>>,
+    /// Record reported SQL without literal values.
+    redact_literals: bool,
+    /// Serve metrics only: nothing over HTTP may change what the gate records.
+    read_only_http: bool,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     pgbouncer_compat: bool,
@@ -546,7 +555,11 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
     let metrics_listener = TcpListener::bind(s.metrics_listen).await?;
     let listen_addr = listener.local_addr()?;
     let metrics_addr = metrics_listener.local_addr()?;
-    let telemetry = Arc::new(Telemetry::new(mode));
+    let telemetry = Arc::new(if s.redact_literals {
+        Telemetry::redacted(mode)
+    } else {
+        Telemetry::new(mode)
+    });
     let started_at = Instant::now();
 
     let isolation: IsolationPolicy = s.upstream.isolation.into();
@@ -583,6 +596,7 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
         telemetry: telemetry.clone(),
         started_at,
         control_token: s.control_token.filter(|t| !t.is_empty()),
+        read_only: s.read_only_http,
     });
     tokio::spawn(async move {
         loop {
@@ -678,6 +692,9 @@ async fn run_long_lived(
             burst_gap_ms: burst_gap_ms(&args.upstream, DEFAULT_BURST_GAP_MS),
             micro_buffer_ttl: DEFAULT_MICRO_BUFFER_TTL,
             safety: None,
+            // Only `audit` passes report settings; the active proxy's own output is unchanged.
+            redact_literals: report.as_ref().is_some_and(|(r, _)| !r.show_sql_literals),
+            read_only_http: false,
             upstream: args.upstream,
             tls_cert: args.tls_cert,
             tls_key: args.tls_key,
@@ -827,6 +844,7 @@ struct HttpState {
     telemetry: Arc<Telemetry>,
     started_at: Instant,
     control_token: Option<String>,
+    read_only: bool,
 }
 
 struct HttpResponse {
@@ -861,6 +879,14 @@ fn parse_bool_param(query: &str, key: &str) -> Option<bool> {
 
 fn route_http(method: &str, target: &str, auth_ok: bool, st: &HttpState) -> HttpResponse {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let changes_state = method != "GET" || path == "/metrics/reset";
+    if st.read_only && changes_state {
+        return HttpResponse::json(
+            "403 Forbidden",
+            r#"{"error":"read-only: ci-gate cannot be reset or switched off while tests run"}"#
+                .to_owned(),
+        );
+    }
     let tel = &st.telemetry;
     let control = &tel.control;
     match (method, path) {
@@ -1112,6 +1138,30 @@ fn license_satisfies_gate(status: &LicenseStatus, required: bool) -> bool {
     !required || status.has_feature(FEATURE_CI_GATE)
 }
 
+const TLS_HINT: &str = "ci-gate listens for plain connections on this machine, so use sslmode=disable for this step (--upstream-tls still encrypts the hop to a remote server).";
+
+/// The setting that makes a client insist on TLS, if any. The tap offers none, so say so up front
+/// instead of leaving the user with the driver's "server does not support SSL".
+fn tls_requirement(database_url: &str, pgsslmode: &str) -> Option<String> {
+    const STRICT: [&str; 3] = ["require", "verify-ca", "verify-full"];
+    let from_url = database_url
+        .split(|c: char| matches!(c, '?' | '&') || c.is_whitespace())
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, v)| {
+            let v = v.trim_matches('\'').to_ascii_lowercase();
+            match k.to_ascii_lowercase().as_str() {
+                "sslmode" => STRICT.contains(&v.as_str()),
+                "ssl" => v == "true" || STRICT.contains(&v.as_str()),
+                _ => false,
+            }
+        })
+        .map(|(k, v)| format!("DATABASE_URL ({k}={v})"));
+    from_url.or_else(|| {
+        (!database_url.contains("sslmode=") && STRICT.contains(&pgsslmode))
+            .then(|| format!("PGSSLMODE={pgsslmode}"))
+    })
+}
+
 async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     let require_license = effective_require_license(args.report.require_license);
     let license = match resolve_license(args.report.license_key.as_deref(), require_license) {
@@ -1140,6 +1190,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     let safety = SafetyLog::new(SafetyPolicy {
         max_unbounded_rows: args.max_unbounded_rows,
         block_unsafe_ddl: args.block_unsafe_ddl,
+        redact_literals: !args.report.show_sql_literals,
     });
     let server = match start_server(
         ProxyMode::Audit,
@@ -1150,6 +1201,8 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             burst_gap_ms: burst_gap_ms(&args.upstream, CI_GATE_BURST_GAP_MS),
             micro_buffer_ttl: CI_GATE_MICRO_BUFFER_TTL,
             safety: Some(safety.clone()),
+            redact_literals: !args.report.show_sql_literals,
+            read_only_http: true,
             tls_cert: None,
             tls_key: None,
             pgbouncer_compat: false,
@@ -1188,6 +1241,13 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         // it into the child process environment (logs, snapshots, etc.).
         .env_remove("STRIDE_LICENSE_KEY")
         .kill_on_drop(true);
+    let tls_requested = tls_requirement(
+        &std::env::var("DATABASE_URL").unwrap_or_default(),
+        &std::env::var("PGSSLMODE").unwrap_or_default(),
+    );
+    if let Some(setting) = &tls_requested {
+        eprintln!("stride ci-gate: hint: {setting} asks for TLS. {TLS_HINT}");
+    }
     if let Ok(db_url) = std::env::var("DATABASE_URL") {
         if !db_url.trim().is_empty() {
             cmd.env("DATABASE_URL", rewrite_database_url(&db_url, &host, port));
@@ -1242,6 +1302,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         addr.to_string(),
         safety.findings(),
     );
+    let server_telemetry = server.telemetry.clone();
     let _ = server.drain(Duration::from_millis(500)).await;
 
     let mut write_err = None;
@@ -1281,6 +1342,15 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     );
     if report.tap_bypassed {
         eprintln!("  - {TAP_BYPASSED_HELP}");
+    }
+    let tls_refused = server_telemetry
+        .tls_refused_disconnects
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if tls_requested.is_none() && tls_refused > 0 {
+        eprintln!("stride ci-gate: hint: {tls_refused} connection(s) insisted on TLS and gave up. {TLS_HINT}");
+    }
+    for notice in &report.truncation_notices {
+        eprintln!("  - {notice}");
     }
     for c in report.checks.iter().filter(|c| !c.passed) {
         eprintln!("  - {}", c.failure());
@@ -1338,6 +1408,58 @@ mod tests {
     }
 
     #[test]
+    fn gate_http_is_read_only() {
+        let mut st = HttpState {
+            telemetry: Arc::new(Telemetry::new(ProxyMode::Audit)),
+            started_at: Instant::now(),
+            control_token: None,
+            read_only: true,
+        };
+        for (method, path) in [
+            ("GET", "/metrics/reset"),
+            ("POST", "/metrics/reset"),
+            ("POST", "/control/passthrough?enabled=true"),
+            ("POST", "/control/quarantine/reset"),
+        ] {
+            assert_eq!(route_http(method, path, true, &st).status, "403 Forbidden", "{path}");
+        }
+        assert!(!st.telemetry.control.passthrough());
+        for path in ["/metrics", "/healthz", "/readyz", "/receipt"] {
+            assert_eq!(route_http("GET", path, false, &st).status, "200 OK", "{path}");
+        }
+        // The long-lived proxy keeps its controls.
+        st.read_only = false;
+        assert_eq!(
+            route_http("POST", "/control/passthrough?enabled=true", true, &st).status,
+            "200 OK"
+        );
+    }
+
+    #[test]
+    fn tls_requirement_is_recognised() {
+        for url in [
+            "postgresql://u@h/db?sslmode=require",
+            "postgresql://u@h/db?a=1&sslmode=verify-full",
+            "host=h sslmode='verify-ca'",
+            "postgresql+asyncpg://u@h/db?ssl=require",
+            "postgres://u@h/db?ssl=true",
+        ] {
+            assert!(tls_requirement(url, "").is_some(), "{url}");
+        }
+        for url in [
+            "",
+            "postgresql://u@h/db",
+            "postgresql://u@h/db?sslmode=disable",
+            "postgresql://u@h/db?sslmode=prefer&ssl=false",
+            "postgresql://u:sslmode@h/require",
+        ] {
+            assert!(tls_requirement(url, "").is_none(), "{url}");
+        }
+        assert!(tls_requirement("postgresql://u@h/db", "require").is_some());
+        assert!(tls_requirement("postgresql://u@h/db?sslmode=disable", "require").is_none());
+    }
+
+    #[test]
     fn database_url_rewrite_url_form() {
         assert_eq!(
             rewrite_database_url("postgresql://app:s3cr%40t@db.internal:5432/shop?sslmode=disable", "127.0.0.1", 41234),
@@ -1379,6 +1501,7 @@ mod tests {
             telemetry: Arc::new(Telemetry::new(ProxyMode::Proxy)),
             started_at: Instant::now(),
             control_token: Some("t0k".to_owned()),
+            read_only: false,
         };
         assert_eq!(route_http("GET", "/healthz", false, &st).status, "200 OK");
         assert_eq!(route_http("GET", "/readyz", false, &st).status, "200 OK");

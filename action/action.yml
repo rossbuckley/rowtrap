@@ -1,5 +1,5 @@
 name: "STRIDE N+1 Gate"
-description: "Fail the PR on N+1 queries, unbounded SELECTs and dangerous migration locks. A passive PostgreSQL gate: nothing leaves your runner."
+description: "Fail the PR on N+1 queries, unbounded SELECTs and dangerous migration locks. A passive PostgreSQL gate with no outbound network requests."
 author: "STRIDE Authors"
 branding:
   icon: "database"
@@ -41,7 +41,7 @@ inputs:
     required: false
     default: "false"
   version:
-    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.1.0). Empty = the ref this action was used at, else v1.1.0."
+    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.1.1). Empty = the ref this action was used at, else v1.1.1."
     required: false
     default: ""
   stride-bin:
@@ -103,7 +103,7 @@ runs:
         if [ -z "${VERSION}" ]; then
           case "${ACTION_REF}" in
             v*) VERSION="${ACTION_REF}" ;;
-            *)  VERSION="v1.1.0" ;;
+            *)  VERSION="v1.1.1" ;;
           esac
         fi
 
@@ -115,11 +115,18 @@ runs:
         downloaded=""
         if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -n "${ACTION_REPO}" ]; then
           if curl -fsSL --retry 3 -o "${DEST}/${ASSET}" "${BASE}/${ASSET}"; then
-            if curl -fsSL --retry 3 -o "${DEST}/${ASSET}.sha256" "${BASE}/${ASSET}.sha256"; then
-              (cd "${DEST}" && sha256sum -c "${ASSET}.sha256")
-            else
-              echo "::warning::No checksum asset for ${VERSION}; continuing without checksum verification."
+            # Never run a binary that could not be verified.
+            if ! curl -fsSL --retry 3 -o "${DEST}/${ASSET}.sha256" "${BASE}/${ASSET}.sha256"; then
+              echo "::error::Could not download the checksum ${BASE}/${ASSET}.sha256; refusing to run an unverified binary."
+              exit 1
             fi
+            expected="$(awk 'NR == 1 { print $1 }' "${DEST}/${ASSET}.sha256")"
+            actual="$(sha256sum "${DEST}/${ASSET}" | awk '{ print $1 }')"
+            if [ "${#expected}" -ne 64 ] || [ "${expected}" != "${actual}" ]; then
+              echo "::error::Checksum mismatch for ${BASE}/${ASSET} (expected '${expected}', got '${actual}'); refusing to run it."
+              exit 1
+            fi
+            echo "Checksum verified: ${actual}  ${ASSET} (${VERSION})"
             tar -xzf "${DEST}/${ASSET}" -C "${DEST}"
             chmod +x "${DEST}/stride"
             downloaded="${DEST}/stride"

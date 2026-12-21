@@ -14,7 +14,7 @@ STRIDE runs your existing tests and migrations behind a passive PostgreSQL tap a
 | **Unbounded `SELECT`s** | a query with no `LIMIT` that returns 1,000 rows or more | on |
 | **Dangerous migration locks** | `CREATE INDEX` without `CONCURRENTLY`, and other DDL that blocks a live table | opt-in |
 
-Each failure names the exact SQL and says how to fix it. There is no ORM plugin, nothing to change in your code, and no extra queries against your database. It is also **zero-egress**: your SQL, schema and data never leave your runner.
+Each failure shows the SQL, with values hidden, and says how to fix it. There is no ORM plugin, nothing to change in your code, and no extra queries against your database. STRIDE makes **no outbound network requests**: there is no STRIDE server to send anything to.
 
 [Quick start](#quick-start) · [Migrations](#check-your-migrations) · [Example failures](#what-a-failure-looks-like) · [Tested on real suites](#tested-on-real-suites) · [Limits](#limits) · [Pricing](#pricing) · [Security](SECURITY.md)
 
@@ -23,7 +23,7 @@ Each failure names the exact SQL and says how to fix it. There is no ORM plugin,
 Replace your test step with this:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.0
+- uses: rossbuckley/stride@v1.1.1
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -32,7 +32,7 @@ Replace your test step with this:
     license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
 ```
 
-STRIDE points `DATABASE_URL` at the tap, runs your tests, and adds the report to the job summary. On Linux x86-64 runners it downloads a prebuilt, checksummed binary. Other runners build it from source, which needs a Rust toolchain.
+STRIDE points `DATABASE_URL` at the tap, runs your tests, and adds the report to the job summary. On x86-64 Linux it downloads a prebuilt static binary, which also runs on older distributions and Alpine, and stops if the checksum can't be verified. (In a container job the action needs `bash` and `curl`.) Other runners build it from source, which needs a Rust toolchain.
 
 <details>
 <summary><b>Full workflow with a PostgreSQL service</b> (copy, paste, adjust the install step)</summary>
@@ -66,7 +66,7 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements.txt
 
-      - uses: rossbuckley/stride@v1.1.0
+      - uses: rossbuckley/stride@v1.1.1
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
         with:
@@ -82,7 +82,7 @@ jobs:
 If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.0
+- uses: rossbuckley/stride@v1.1.1
   env:
     DB_HOST: "127.0.0.1"
   with:
@@ -96,7 +96,7 @@ If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 Turn on `block-unsafe-ddl` in the step that runs your migrations:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.0
+- uses: rossbuckley/stride@v1.1.1
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -112,14 +112,14 @@ It flags `CREATE INDEX` and `DROP INDEX` without `CONCURRENTLY`, `FOREIGN KEY` a
 
 ## What a failure looks like
 
-These are unedited v1.1.0 reports. Each of these builds exits `2`.
+These are unedited v1.1.1 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
 
 **N+1**, from [`lazy_n1_test.py`](tests/ci_gate_fixtures/lazy_n1_test.py), a test that passes while running 51 queries:
 
 ````markdown
 ## ❌ STRIDE Gate: FAIL: N+1 policy violation
 
-`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.1.0
+`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.1.1
 
 | Policy | Limit | Observed | Result |
 |---|---:|---:|:---:|
@@ -139,7 +139,7 @@ SELECT id
 FROM orders
 WHERE user_id = $1
 ORDER BY id
-LIMIT 50
+LIMIT ?
 ```
 Child (executed once per parent row):
 ```sql
@@ -195,7 +195,7 @@ If an existing export or report legitimately returns many rows, raise `max-unbou
 
 ## Tested on real suites
 
-We ran v1.1.0 against two open-source projects, with the default settings, unmodified and then with N+1s planted in their code:
+We ran v1.1.1 against two open-source projects, with the default settings, unmodified and then with N+1s planted in their code:
 
 | Project | Stack | Tests passing behind STRIDE | False positives | Planted N+1s caught |
 |---|---|---:|---:|---:|
@@ -209,10 +209,14 @@ No test broke and there were no wire errors. The planted N+1s were a role-named 
 - **PostgreSQL only.**
 - **N+1: your tests have to exercise the loop with at least 3 different parent rows.** With one or two rows, batching saves nothing, so STRIDE reports nothing.
 - **N+1: very slow loops need a setting.** A loop is only recognised if the pause between its queries stays under 500 ms. If your tests do slower work on each row, raise `burst-gap-ms`.
+- **N+1: each database connection is tracked separately.** Queries fanned out in parallel across a connection pool, such as `Promise.all` over a Node pool or goroutines in Go, are not matched up with their parent query, so those N+1s are missed or undercounted.
+- **N+1: some query forms are not matched:** `IN (…)` or `= ANY(…)` with a single id, `SELECT EXISTS (…)`, `SELECT … FOR UPDATE`, SQL-level `PREPARE`/`EXECUTE`, and one `INSERT` per row.
 - **N+1: loops that also write are missed.** A write on the same connection between the reads resets detection, because those reads can't safely be batched.
 - **Unbounded `SELECT`: your test data has to reach the threshold.** STRIDE counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
-- **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. DDL inside a `DO` block or a function is not seen. STRIDE can't know how big your production table is, so it also flags changes that would be quick on a small one.
+- **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. STRIDE can't know how big your production table is, so it also flags changes that would be quick on a small one.
 - **Large, query-heavy suites run slower.** The healthchecks suite (about 56,000 queries) took roughly 45% longer behind STRIDE, measured on v1.0.1 on a laptop. The FastAPI suite showed no measurable change.
+- **Plain connections only.** The tap doesn't offer TLS to your tests, so `sslmode=require` in `DATABASE_URL` fails, with a hint. Use `sslmode=disable` for this step.
+- **Reports list at most 500 unbounded `SELECT`s and 500 migration statements.** If there are more, the report says so and gives the total.
 - **Projected savings can shift by a query or two between runs** on a busy machine, so prefer `max-n1-chains` over exact query budgets.
 
 ## Configuration
@@ -228,6 +232,7 @@ No test broke and there were no wire errors. The planted N+1s were a role-named 
 | `max-amplification` | `--max-amplification` | unlimited | child queries issued ÷ child queries needed, per chain |
 | `burst-gap-ms` | `--burst-gap-ms` | `500` | longest pause, in milliseconds, between two queries of the same loop |
 | `allow-zero-queries` | `--allow-zero-queries` | `false` | pass even when no query went through the tap |
+| — | `--show-sql-literals` | off | show real values in reported SQL, for local debugging; deliberately not an action input |
 | `license-key` | `--license-key` | — | required on private repositories |
 | `report-dir` | `--markdown-out`, `--junit-out`, `--json-out`, `--html-out` | `$RUNNER_TEMP/stride-n1` | where reports are written |
 
@@ -248,7 +253,7 @@ Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. 
 Local runs are free and need no key. Download the Linux binary from [Releases](https://github.com/rossbuckley/stride/releases/latest), or build it (Rust, a C toolchain and cmake):
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.1.0 stride-cli
+cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.1.1 stride-cli
 ```
 
 ```bash
@@ -262,16 +267,16 @@ stride ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
 - Your licence key is emailed within 24 hours of purchase. Gumroad's own keys are not used; yours starts with `stride1.`
 - Support is by email at ross.buckley@icloud.com: best effort, **no SLA**. This is a small, sharp tool, priced like one.
 
-Save the key as a repository secret named `STRIDE_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. STRIDE removes the key from your test command's environment.
+Save the key as a repository secret named `STRIDE_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. STRIDE removes the key from your test command's environment, though other processes on the same runner could still read it ([details](SECURITY.md#licence-key)).
 
 **Ask your manager to expense it** (copy and paste for Slack):
 > Can I expense £99/year for STRIDE ci-gate? It fails builds on Postgres problems that pass tests and review, then hurt prod: N+1 queries, unbounded SELECTs and migrations that lock live tables.
-> One flat team price, and it runs entirely in our own CI, so no queries or schemas leave it: https://buckleyross.gumroad.com/l/stride-ci-gate
+> One flat team price, and it runs entirely in our own CI, with no vendor server involved: https://buckleyross.gumroad.com/l/stride-ci-gate
 > It's free on public repos and locally, so we can try it first.
 
 ## Security
 
-STRIDE runs inside your own runner. It has no telemetry and never phones home, and your queries don't leave the machine. See [SECURITY.md](SECURITY.md).
+STRIDE runs inside your own runner, makes no outbound network requests, and hides the values in the SQL it reports. GitHub itself stores your job logs and the job summary, and on a public repository anyone can read them, including table and column names. [SECURITY.md](SECURITY.md) covers this, how to verify the binary, and what STRIDE doesn't protect against.
 
 ## Also in this repo
 

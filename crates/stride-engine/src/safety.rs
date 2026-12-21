@@ -9,10 +9,13 @@ use std::sync::{Arc, Mutex};
 
 use bytes::{Buf, Bytes, BytesMut};
 use serde::Serialize;
+use stride_ast::fast_hash64;
 use stride_wire::{FrontendMsg, RawFrame, WireObserver, parse_error_sqlstate};
 
-/// Distinct findings kept per category; further ones are dropped, never merged.
-const MAX_FINDINGS: usize = 500;
+use crate::redact::redact_sql;
+
+/// Distinct findings listed per category. Further ones are counted, and the reports say so.
+pub const MAX_FINDINGS: usize = 500;
 const MAX_SQL_CHARS: usize = 4000;
 
 /// Relations whose presence marks a query as catalog introspection rather than application SQL.
@@ -59,6 +62,8 @@ pub struct SafetyPolicy {
     /// Flag a `SELECT` without a row limit once it returns this many rows (`0` disables).
     pub max_unbounded_rows: u64,
     pub block_unsafe_ddl: bool,
+    /// Record SQL without its literal values.
+    pub redact_literals: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -145,6 +150,25 @@ pub struct SafetyFindings {
     /// Statements that match a rule but only lock a table created in the same transaction, which
     /// no other session can see yet. Reported so that a clean result is never misread.
     pub ddl_on_new_tables: u64,
+    /// Distinct findings seen, including any beyond [`MAX_FINDINGS`] that are not listed.
+    pub unbounded_selects_total: u64,
+    pub unsafe_ddl_total: u64,
+}
+
+impl SafetyFindings {
+    /// One sentence per category whose list was cut short.
+    pub fn truncation_notices(&self) -> Vec<String> {
+        [
+            (self.unbounded_selects.len(), self.unbounded_selects_total, "unbounded SELECTs"),
+            (self.unsafe_ddl.len(), self.unsafe_ddl_total, "unsafe migration statements"),
+        ]
+        .into_iter()
+        .filter(|(listed, total, _)| *total > *listed as u64)
+        .map(|(listed, total, what)| {
+            format!("Truncated: {total} distinct {what} were found; only the first {listed} are listed.")
+        })
+        .collect()
+    }
 }
 
 /// Findings shared by every connection of one gate run.
@@ -157,8 +181,9 @@ pub struct SafetyLog {
 #[derive(Debug, Default)]
 struct LogState {
     findings: SafetyFindings,
-    select_index: HashMap<String, usize>,
-    ddl_seen: HashSet<(DdlRule, String)>,
+    /// Fingerprint hash -> position in the list (`None` once the list is full).
+    select_index: HashMap<u64, Option<usize>>,
+    ddl_seen: HashSet<(DdlRule, u64)>,
 }
 
 impl SafetyLog {
@@ -180,7 +205,11 @@ impl SafetyLog {
         let mut findings = self
             .state
             .lock()
-            .map(|s| s.findings.clone())
+            .map(|s| SafetyFindings {
+                unbounded_selects_total: s.select_index.len() as u64,
+                unsafe_ddl_total: s.ddl_seen.len() as u64,
+                ..s.findings.clone()
+            })
             .unwrap_or_default();
         findings
             .unbounded_selects
@@ -188,21 +217,35 @@ impl SafetyLog {
         findings
     }
 
+    /// SQL as it may be recorded: without values unless they were explicitly asked for.
+    fn shown(&self, sql: &str) -> String {
+        if self.policy.redact_literals {
+            truncate(&redact_sql(sql))
+        } else {
+            truncate(sql)
+        }
+    }
+
     fn record_select(&self, stmt: &Statement, rows: u64) {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
         let state = &mut *guard;
-        if let Some(&i) = state.select_index.get(&stmt.fingerprint) {
-            let found = &mut state.findings.unbounded_selects[i];
-            found.executions += 1;
-            found.max_rows = found.max_rows.max(rows);
-        } else if state.findings.unbounded_selects.len() < MAX_FINDINGS {
-            state
-                .select_index
-                .insert(stmt.fingerprint.clone(), state.findings.unbounded_selects.len());
+        let key = fast_hash64(&stmt.fingerprint);
+        let next = state.findings.unbounded_selects.len();
+        if let Some(&seen) = state.select_index.get(&key) {
+            if let Some(i) = seen {
+                let found = &mut state.findings.unbounded_selects[i];
+                found.executions += 1;
+                found.max_rows = found.max_rows.max(rows);
+            }
+        } else {
+            state.select_index.insert(key, (next < MAX_FINDINGS).then_some(next));
+            if next >= MAX_FINDINGS {
+                return;
+            }
             state.findings.unbounded_selects.push(UnboundedSelect {
-                sql: truncate(&stmt.sql),
+                sql: self.shown(&stmt.sql),
                 max_rows: rows,
                 executions: 1,
             });
@@ -216,15 +259,16 @@ impl SafetyLog {
     }
 
     fn record_ddl(&self, rule: DdlRule, table: Option<&TableName>, sql: &str) {
+        let shown = self.shown(sql);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if state.findings.unsafe_ddl.len() < MAX_FINDINGS
-            && state.ddl_seen.insert((rule, sql.to_owned()))
+        if state.ddl_seen.insert((rule, fast_hash64(&shown)))
+            && state.findings.unsafe_ddl.len() < MAX_FINDINGS
         {
             state.findings.unsafe_ddl.push(UnsafeDdl {
                 rule,
-                sql: truncate(sql),
+                sql: shown,
                 table: table.map(TableName::display),
                 lock_risk: rule.risk(),
                 fix: rule.fix(),
@@ -299,19 +343,12 @@ fn lex(sql: &str) -> Vec<(&str, Vec<Token>)> {
                 i = end;
             }
             b'$' => {
-                let tag_len = b[i + 1..]
-                    .iter()
-                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
-                    .count();
-                let tag_end = i + 1 + tag_len;
-                let is_dollar_quote = b.get(tag_end) == Some(&b'$')
-                    && !b.get(i + 1).is_some_and(u8::is_ascii_digit);
-                i = if is_dollar_quote {
-                    let tag = &b[i..=tag_end];
-                    find(b, tag_end + 1, tag).map_or(b.len(), |e| e + tag.len())
-                } else {
-                    tag_end
-                };
+                i = dollar_quote_end(b, i).unwrap_or_else(|| {
+                    let word = b[i + 1..]
+                        .iter()
+                        .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_');
+                    i + 1 + word.count()
+                });
                 tokens.push(Token::Value);
             }
             _ if c.is_ascii_digit() => {
@@ -350,14 +387,28 @@ fn lex(sql: &str) -> Vec<(&str, Vec<Token>)> {
     out
 }
 
-fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+/// End of the `$tag$ ... $tag$` string starting at `start`, or `None` if it is a `$1` parameter.
+pub(crate) fn dollar_quote_end(b: &[u8], start: usize) -> Option<usize> {
+    let tag_len = b[start + 1..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || !c.is_ascii())
+        .count();
+    let tag_end = start + 1 + tag_len;
+    if b.get(tag_end) != Some(&b'$') || b.get(start + 1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let tag = &b[start..=tag_end];
+    Some(find(b, tag_end + 1, tag).map_or(b.len(), |e| e + tag.len()))
+}
+
+pub(crate) fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     let hay = b.get(from..)?;
     hay.windows(needle.len())
         .position(|w| w == needle)
         .map(|p| from + p)
 }
 
-fn skip_block_comment(b: &[u8], start: usize) -> usize {
+pub(crate) fn skip_block_comment(b: &[u8], start: usize) -> usize {
     let (mut i, mut depth) = (start, 0usize);
     while i < b.len() {
         if b[i..].starts_with(b"/*") {
@@ -376,7 +427,7 @@ fn skip_block_comment(b: &[u8], start: usize) -> usize {
     b.len()
 }
 
-fn skip_quoted(b: &[u8], start: usize, quote: u8, backslash_escapes: bool) -> usize {
+pub(crate) fn skip_quoted(b: &[u8], start: usize, quote: u8, backslash_escapes: bool) -> usize {
     let mut i = start + 1;
     while i < b.len() {
         if backslash_escapes && b[i] == b'\\' {
@@ -1071,6 +1122,7 @@ mod tests {
             let log = SafetyLog::new(SafetyPolicy {
                 max_unbounded_rows,
                 block_unsafe_ddl,
+                redact_literals: false,
             });
             let tap = log.observer().expect("a check is enabled");
             Self { log, tap, chunk }
@@ -1239,10 +1291,44 @@ mod tests {
     }
 
     #[test]
+    fn findings_beyond_the_cap_are_counted_and_announced() {
+        let mut w = Wire::new(1, true, 4096);
+        for i in 0..MAX_FINDINGS + 7 {
+            // Twice each: the total counts distinct queries, not executions.
+            w.query(&format!("SELECT c{i} FROM t"), 1, b'I');
+            w.query(&format!("SELECT c{i} FROM t"), 1, b'I');
+            w.query(&format!("CREATE INDEX i{i} ON t (a)"), 0, b'I');
+        }
+        let f = w.log.findings();
+        assert_eq!((f.unbounded_selects.len(), f.unbounded_selects_total), (500, 507));
+        assert_eq!((f.unsafe_ddl.len(), f.unsafe_ddl_total), (500, 507));
+        let notices = f.truncation_notices();
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].contains("507 distinct unbounded SELECTs"), "{notices:?}");
+        assert!(SafetyFindings::default().truncation_notices().is_empty());
+    }
+
+    #[test]
+    fn recorded_sql_is_redacted_when_asked() {
+        let mut w = Wire::new(1, true, 9);
+        let log = SafetyLog::new(SafetyPolicy {
+            redact_literals: true,
+            ..w.log.policy
+        });
+        w.tap = log.observer().unwrap();
+        w.query("SELECT * FROM users WHERE name <> 'Müller 日本 ✅' AND id > 7", 2, b'I');
+        w.query("ALTER TABLE t ADD CHECK (key <> 'sk_live_1')", 0, b'I');
+        let f = log.findings();
+        assert_eq!(f.unbounded_selects[0].sql, "SELECT * FROM users WHERE name <> '?' AND id > ?");
+        assert_eq!(f.unsafe_ddl[0].sql, "ALTER TABLE t ADD CHECK (key <> '?')");
+    }
+
+    #[test]
     fn checks_are_independent_and_fully_optional() {
         let policy = |max_unbounded_rows, block_unsafe_ddl| SafetyPolicy {
             max_unbounded_rows,
             block_unsafe_ddl,
+            redact_literals: true,
         };
         assert!(SafetyLog::new(policy(0, false)).observer().is_none());
         let mut w = Wire::new(5, false, 64);

@@ -7,6 +7,7 @@ use stride_ast::fast_hash64;
 
 use crate::control::ControlPlane;
 use crate::lineage::MatchedParentRef;
+use crate::redact::redact_sql;
 
 /// Max characters of parent/child SQL retained per chain for reports (`--html-out`, `ci-gate`).
 pub const REPORT_SQL_MAX_CHARS: usize = 4000;
@@ -161,6 +162,9 @@ pub struct MetricsSnapshot {
 
 pub struct Telemetry {
     mode: ProxyMode,
+    redact_literals: bool,
+    /// Clients that asked for TLS, were told it is not offered, and hung up.
+    pub tls_refused_disconnects: AtomicU64,
     pub active_connections: AtomicU64,
     pub total_connections: AtomicU64,
     pub frontend_queries_total: AtomicU64,
@@ -190,9 +194,19 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
+    /// Telemetry that records chain SQL without its literal values.
+    pub fn redacted(mode: ProxyMode) -> Self {
+        Self {
+            redact_literals: true,
+            ..Self::new(mode)
+        }
+    }
+
     pub fn new(mode: ProxyMode) -> Self {
         Self {
             mode,
+            redact_literals: false,
+            tls_refused_disconnects: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
             total_connections: AtomicU64::new(0),
             frontend_queries_total: AtomicU64::new(0),
@@ -254,15 +268,22 @@ impl Telemetry {
 
     pub fn record_chain_batch(&self, ev: &ChainBatchEvent<'_>) -> u64 {
         let parent_key = chain_parent_key(ev.parent_sql, ev.parent_column);
+        let shown = |sql: &str| {
+            if self.redact_literals {
+                truncate_sql(&redact_sql(sql), REPORT_SQL_MAX_CHARS)
+            } else {
+                truncate_sql(sql, REPORT_SQL_MAX_CHARS)
+            }
+        };
         if let Ok(mut guard) = self.chains.lock() {
             let entry = guard
                 .entry((parent_key, ev.child_hash))
                 .or_insert_with(|| ChainRecord {
-                    parent_sql: truncate_sql(ev.parent_sql, REPORT_SQL_MAX_CHARS),
+                    parent_sql: shown(ev.parent_sql),
                     parent_table: ev.parent_table.to_owned(),
                     parent_column: ev.parent_column.to_owned(),
-                    child_template_sql: truncate_sql(ev.child_template_sql, REPORT_SQL_MAX_CHARS),
-                    child_sql_example: truncate_sql(ev.child_sql, REPORT_SQL_MAX_CHARS),
+                    child_template_sql: shown(ev.child_template_sql),
+                    child_sql_example: shown(ev.child_sql),
                     child_table: ev.child_table.to_owned(),
                     child_column: ev.child_column.to_owned(),
                     observed_child_queries: 1,

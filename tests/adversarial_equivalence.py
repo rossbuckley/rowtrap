@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -1601,6 +1602,9 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     env["DATABASE_URL"] = f"postgresql://{PG_USER}@{PG_HOST}:{VANILLA_PORT}/{PG_DB}"
     env.pop("STRIDE_LICENSE_KEY", None)
 
+    def action_text() -> str:
+        return open(os.path.join(os.path.dirname(fixtures), "..", "action.yml")).read()
+
     def gate(script: list[str], *flags: str) -> subprocess.CompletedProcess[str]:
         for f in (md, xml_path, html, js):
             if os.path.exists(f):
@@ -1723,9 +1727,92 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     assert safe.returncode == 0, f"safe DDL must pass: rc={safe.returncode}\n{safe.stderr[-1500:]}"
     assert json.load(open(js))["safety"]["ddl_on_new_tables"] == 1 and "1 statement(s) were not counted" in safe.stderr
 
+    # Red team: values inside flagged SQL must not reach any output, whatever the characters.
+    secret_script = os.path.join(fixtures, "secrets_in_sql_test.py")
+    planted = ["sk_live_51_PLANTED", "alice.private@corp.example", "4111222233334444", "Müller", "日本語", "✅"]
+    red = gate([sys.executable, secret_script], "--block-unsafe-ddl", "--max-unbounded-rows", "100")
+    assert red.returncode == 2, f"flagged SQL must exit 2: rc={red.returncode}\n{red.stderr[-1500:]}"
+    red_report = json.load(open(js))
+    assert red_report["audit"]["chains"] and red_report["safety"]["unbounded_selects"] and red_report["safety"]["unsafe_ddl"]
+    outputs = {"stdout": red.stdout, "stderr": red.stderr, **{f: open(f).read() for f in (md, xml_path, html, js)}}
+    for where, text in outputs.items():
+        for value in planted:
+            assert value not in text and json.dumps(value)[1:-1] not in text, f"{value!r} leaked into {where}"
+    ET.parse(xml_path)
+    shown = gate([sys.executable, secret_script], "--block-unsafe-ddl", "--max-unbounded-rows", "100", "--show-sql-literals")
+    assert shown.returncode == 2 and all(v in open(md).read() for v in planted), "--show-sql-literals must show values"
+
+    # Test code cannot reset the gate or switch it off through its metrics port.
+    switch_off = (
+        "import os,urllib.request as u,urllib.error\n"
+        "b=os.environ['STRIDE_METRICS_URL']\n"
+        "def hit(m,p):\n"
+        "    try: return u.urlopen(u.Request(b+p,method=m)).status\n"
+        "    except urllib.error.HTTPError as e: return e.code\n"
+        "print([hit(*x) for x in (('POST','/control/passthrough?enabled=true'),('GET','/metrics/reset'),('POST','/metrics/reset'),('GET','/metrics'))])\n"
+    )
+    lazy_path = os.path.join(fixtures, "lazy_n1_test.py")
+    attack = f"{switch_off}import runpy\ntry: runpy.run_path({lazy_path!r}, run_name='__main__')\nexcept SystemExit: pass\n{switch_off}"
+    locked = gate([sys.executable, "-c", attack])
+    assert locked.returncode == 2 and locked.stdout.count("[403, 403, 403, 200]") == 2, (locked.returncode, locked.stdout, locked.stderr[-800:])
+
+    # A URL that insists on TLS gets a one-line explanation.
+    tls_env = {**env, "DATABASE_URL": env["DATABASE_URL"] + "?sslmode=require"}
+    tls = subprocess.run([STRIDE_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, lazy_path], env=tls_env, capture_output=True, text=True, timeout=60)
+    assert tls.returncode == 1 and "hint: DATABASE_URL (sslmode=require) asks for TLS" in tls.stderr, tls.stderr[-800:]
+    hidden = subprocess.run([STRIDE_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, "-c", "import os,psycopg; psycopg.connect(os.environ['DATABASE_URL'], sslmode='require')"], env=env, capture_output=True, text=True, timeout=60)
+    assert "insisted on TLS and gave up" in hidden.stderr, hidden.stderr[-800:]
+
+    # The action refuses a binary it cannot verify. `curl` and `uname` are stubbed: no network.
+    download_step = action_text()
+    download_script = textwrap.dedent(download_step[download_step.index("- name: Get stride binary"):].split("run: |\n", 1)[1].split("\n    - name:", 1)[0])
+
+    def run_download(checksum: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = os.path.join(tmp, "stubs")
+            os.makedirs(stubs)
+            files = {
+                "uname": '#!/bin/sh\n[ "$1" = -s ] && echo Linux || echo x86_64\n',
+                "sha256sum": '#!/bin/sh\nexec shasum -a 256 "$@"\n',
+                "curl": f"""#!/bin/bash
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; url="$1"; shift; done
+case "$url" in
+  *.sha256) {checksum};;
+  *) mkdir -p "{tmp}/p" && echo 'echo fake' > "{tmp}/p/stride" && tar -czf "$out" -C "{tmp}/p" stride;;
+esac
+""",
+            }
+            for name, body in files.items():
+                if name == "sha256sum" and shutil.which("sha256sum"):
+                    continue
+                path = os.path.join(stubs, name)
+                open(path, "w").write(body)
+                os.chmod(path, 0o755)
+            script, output = os.path.join(tmp, "step.sh"), os.path.join(tmp, "output")
+            open(script, "w").write(download_script)
+            step = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script],
+                env={**env, "PATH": f"{stubs}:{env['PATH']}", "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": output, "STRIDE_BIN_INPUT": "", "STRIDE_VERSION_INPUT": "", "ACTION_PATH": tmp, "ACTION_REPO": "x/y", "ACTION_REF": "v9.9.9"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            step.stderr += open(output).read() if os.path.exists(output) else ""
+            return step
+
+    good = run_download('d=$(dirname "$out"); (cd "$d" && shasum -a 256 stride-linux-x86_64.tar.gz) > "$out"')
+    assert good.returncode == 0 and "path=" in good.stderr, (good.stdout, good.stderr)
+    for label, checksum, message in (
+        ("missing", "exit 22", "Could not download the checksum"),
+        ("wrong", 'echo "$(printf 0%.0s {1..64})  stride-linux-x86_64.tar.gz" > "$out"', "Checksum mismatch"),
+        ("empty", ': > "$out"', "Checksum mismatch"),
+    ):
+        bad = run_download(checksum)
+        assert bad.returncode == 1 and message in bad.stdout and "path=" not in bad.stderr, (label, bad.returncode, bad.stdout, bad.stderr)
+
     # The GitHub Action must publish its outputs and job summary on a blocked build too. Run its
     # script with the shell flags GitHub uses, `-e` included.
-    action = open(os.path.join(os.path.dirname(fixtures), "..", "action.yml")).read()
+    action = action_text()
     gate_step = action[action.index("- name: Run tests behind the STRIDE gate"):]
     action_script = textwrap.dedent(gate_step.split("run: |\n", 1)[1])
 
@@ -1782,7 +1869,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     return (
         f"eager -> exit 0 (0 chains) | lazy N+1 -> exit 2 ({chain['observed_child_queries']} child queries, "
         f"{chain['amplification']:.1f}x amplification, {len(failures)} JUnit failure(s)) | "
-        f"UNION parent -> exit 2, proxy batches=0 | 30 ms/row -> exit 2 | 0 queries -> exit 4 | unbounded SELECT -> exit 2 | unsafe DDL -> exit 2 (5 rules), safe DDL -> exit 0 | action outputs on failure OK | failing tests -> exit 1 | HTML {len(html_text) // 1024} KiB, 0 external refs"
+        f"UNION parent -> exit 2, proxy batches=0 | 30 ms/row -> exit 2 | 0 queries -> exit 4 | unbounded SELECT -> exit 2 | unsafe DDL -> exit 2 (5 rules), safe DDL -> exit 0 | planted secrets: 0 leaks in 6 outputs | control port locked | bad checksum refused | action outputs on failure OK | failing tests -> exit 1 | HTML {len(html_text) // 1024} KiB, 0 external refs"
     )
 
 
