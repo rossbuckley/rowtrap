@@ -1,0 +1,7 @@
+target
+.venv
+.git
+.secrets
+**/__pycache__
+tests/drivers/node/node_modules
+tests/drivers/go/driver_check
