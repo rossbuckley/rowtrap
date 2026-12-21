@@ -1,0 +1,160 @@
+name: "STRIDE N+1 Gate"
+description: "Run your test suite behind a passive STRIDE audit tap and fail the PR on N+1 query waterfalls."
+author: "STRIDE Authors"
+branding:
+  icon: "database"
+  color: "blue"
+
+inputs:
+  upstream:
+    description: "PostgreSQL host:port the tests normally use (e.g. 127.0.0.1:5432 or a services: container)."
+    required: true
+  test-command:
+    description: "Test command to run. DATABASE_URL (if set) is rewritten to the STRIDE tap; STRIDE_HOST/STRIDE_PORT/STRIDE_ADDR are injected."
+    required: true
+  max-n1-chains:
+    description: "Maximum distinct N+1 waterfall chains allowed."
+    required: false
+    default: "0"
+  max-eliminated-queries:
+    description: "Maximum redundant (eliminable) queries allowed. Empty = unlimited."
+    required: false
+    default: ""
+  max-amplification:
+    description: "Maximum per-chain amplification (child queries per needed query). Empty = unlimited."
+    required: false
+    default: ""
+  version:
+    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.0.0). Empty = the ref this action was used at, else v1.0.0."
+    required: false
+    default: ""
+  stride-bin:
+    description: "Path to a prebuilt stride binary. Empty = download the release binary (falling back to building from source if the download is unavailable)."
+    required: false
+    default: ""
+  license-key:
+    description: "STRIDE licence key. Free on public repos; required on private repos (pass secrets.STRIDE_LICENSE_KEY). Verified offline, never sent anywhere."
+    required: false
+    default: ""
+  report-dir:
+    description: "Directory for n1-report.{md,xml,json,html}. Empty = $RUNNER_TEMP/stride-n1."
+    required: false
+    default: ""
+
+outputs:
+  exit-code:
+    description: "ci-gate exit code: 0 pass, 2 N+1 policy violation, otherwise the test command's own code (3 license, 4 internal)."
+    value: ${{ steps.gate.outputs.exit-code }}
+  markdown-report:
+    value: ${{ steps.gate.outputs.markdown }}
+    description: "Path to the Markdown report."
+  junit-report:
+    value: ${{ steps.gate.outputs.junit }}
+    description: "Path to the JUnit XML report."
+  json-report:
+    value: ${{ steps.gate.outputs.json }}
+    description: "Path to the JSON report."
+  html-report:
+    value: ${{ steps.gate.outputs.html }}
+    description: "Path to the self-contained HTML report."
+
+runs:
+  using: "composite"
+  steps:
+    - name: Get stride binary
+      id: bin
+      shell: bash
+      env:
+        STRIDE_BIN_INPUT: ${{ inputs.stride-bin }}
+        STRIDE_VERSION_INPUT: ${{ inputs.version }}
+        ACTION_PATH: ${{ github.action_path }}
+        ACTION_REPO: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        # Works from repo root (Marketplace) and from action/ (legacy path).
+        ACTION_ROOT="${ACTION_PATH}"
+        if [ ! -f "${ACTION_ROOT}/Cargo.toml" ] && [ -f "${ACTION_ROOT}/../Cargo.toml" ]; then
+          ACTION_ROOT="${ACTION_ROOT}/.."
+        fi
+
+        if [ -n "${STRIDE_BIN_INPUT}" ]; then
+          echo "path=${STRIDE_BIN_INPUT}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        VERSION="${STRIDE_VERSION_INPUT}"
+        if [ -z "${VERSION}" ]; then
+          case "${ACTION_REF}" in
+            v*) VERSION="${ACTION_REF}" ;;
+            *)  VERSION="v1.0.0" ;;
+          esac
+        fi
+
+        DEST="${RUNNER_TEMP:-/tmp}/stride-bin"
+        mkdir -p "${DEST}"
+        ASSET="stride-linux-x86_64.tar.gz"
+        BASE="https://github.com/${ACTION_REPO}/releases/download/${VERSION}"
+
+        downloaded=""
+        if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -n "${ACTION_REPO}" ]; then
+          if curl -fsSL --retry 3 -o "${DEST}/${ASSET}" "${BASE}/${ASSET}"; then
+            if curl -fsSL --retry 3 -o "${DEST}/${ASSET}.sha256" "${BASE}/${ASSET}.sha256"; then
+              (cd "${DEST}" && sha256sum -c "${ASSET}.sha256")
+            else
+              echo "::warning::No checksum asset for ${VERSION}; continuing without checksum verification."
+            fi
+            tar -xzf "${DEST}/${ASSET}" -C "${DEST}"
+            chmod +x "${DEST}/stride"
+            downloaded="${DEST}/stride"
+          else
+            echo "::warning::Could not download ${BASE}/${ASSET}; falling back to building from source."
+          fi
+        fi
+
+        if [ -n "${downloaded}" ]; then
+          echo "path=${downloaded}" >> "${GITHUB_OUTPUT}"
+        else
+          cargo build --release --locked -p stride-cli --manifest-path "${ACTION_ROOT}/Cargo.toml"
+          echo "path=${ACTION_ROOT}/target/release/stride" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Run tests behind the STRIDE N+1 gate
+      id: gate
+      shell: bash
+      env:
+        STRIDE: ${{ steps.bin.outputs.path }}
+        STRIDE_UPSTREAM: ${{ inputs.upstream }}
+        STRIDE_TEST_COMMAND: ${{ inputs.test-command }}
+        STRIDE_MAX_CHAINS: ${{ inputs.max-n1-chains }}
+        STRIDE_MAX_ELIMINATED: ${{ inputs.max-eliminated-queries }}
+        STRIDE_MAX_AMP: ${{ inputs.max-amplification }}
+        STRIDE_LICENSE_KEY: ${{ inputs.license-key }}
+        # Free on public repos, paid on private repos. The binary also
+        # auto-detects this from the event payload; passing it explicitly
+        # keeps the gate correct even if the payload shape changes.
+        STRIDE_REPO_PRIVATE: ${{ github.event.repository.private }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+      run: |
+        set -uo pipefail
+        REPORT_DIR="${REPORT_DIR:-${RUNNER_TEMP:-/tmp}/stride-n1}"
+        mkdir -p "${REPORT_DIR}"
+        args=(ci-gate --upstream "${STRIDE_UPSTREAM}" --max-n1-chains "${STRIDE_MAX_CHAINS}"
+              --markdown-out "${REPORT_DIR}/n1-report.md" --junit-out "${REPORT_DIR}/n1-junit.xml"
+              --json-out "${REPORT_DIR}/n1-report.json" --html-out "${REPORT_DIR}/n1-report.html")
+        if [ -n "${STRIDE_MAX_ELIMINATED}" ]; then args+=(--max-eliminated-queries "${STRIDE_MAX_ELIMINATED}"); fi
+        if [ -n "${STRIDE_MAX_AMP}" ]; then args+=(--max-amplification "${STRIDE_MAX_AMP}"); fi
+        if [ "${STRIDE_REPO_PRIVATE}" = "true" ]; then args+=(--require-license); fi
+        "${STRIDE}" "${args[@]}" -- bash -c "${STRIDE_TEST_COMMAND}"
+        rc=$?
+        {
+          echo "exit-code=${rc}"
+          echo "markdown=${REPORT_DIR}/n1-report.md"
+          echo "junit=${REPORT_DIR}/n1-junit.xml"
+          echo "json=${REPORT_DIR}/n1-report.json"
+          echo "html=${REPORT_DIR}/n1-report.html"
+        } >> "${GITHUB_OUTPUT}"
+        if [ -f "${REPORT_DIR}/n1-report.md" ]; then
+          cat "${REPORT_DIR}/n1-report.md" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+        exit "${rc}"
