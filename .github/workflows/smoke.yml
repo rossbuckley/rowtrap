@@ -1,7 +1,7 @@
 name: smoke
 
-# Runs the *published* action the way a customer does: a known N+1 must fail the gate and an
-# eager-loaded version of the same endpoint must pass it.
+# Runs the *published* action the way a customer does: a known N+1, an unbounded SELECT and an
+# unsafe migration must each fail the gate, and a clean test must pass it.
 on:
   push:
     branches: [main]
@@ -41,7 +41,7 @@ jobs:
       - name: N+1 test (the gate is expected to fail this step)
         id: lazy
         continue-on-error: true
-        uses: rossbuckley/stride@v1.0.3
+        uses: rossbuckley/stride@v1.1.0
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
         with:
@@ -74,9 +74,43 @@ jobs:
             and [.audit.chains[].join_key] == ["orders.id -> order_items.order_id"]
           ' "${report}"
 
+      - name: Unbounded SELECT (the gate is expected to fail this step)
+        id: unbounded
+        continue-on-error: true
+        uses: rossbuckley/stride@v1.1.0
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+        with:
+          upstream: "127.0.0.1:5432"
+          test-command: "python tests/ci_gate_fixtures/unbounded_select_test.py"
+          report-dir: ${{ runner.temp }}/unbounded
+
+      - name: Unsafe migration (the gate is expected to fail this step)
+        id: migration
+        continue-on-error: true
+        uses: rossbuckley/stride@v1.1.0
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+        with:
+          upstream: "127.0.0.1:5432"
+          test-command: "python tests/ci_gate_fixtures/migration_test.py unsafe"
+          block-unsafe-ddl: "true"
+          report-dir: ${{ runner.temp }}/migration
+
+      - name: Assert both safety checks failed with exit code 2
+        env:
+          UNBOUNDED: ${{ steps.unbounded.outcome }} ${{ steps.unbounded.outputs.exit-code }}
+          MIGRATION: ${{ steps.migration.outcome }} ${{ steps.migration.outputs.exit-code }}
+        run: |
+          echo "unbounded: ${UNBOUNDED} | migration: ${MIGRATION}"
+          test "${UNBOUNDED}" = "failure 2"
+          test "${MIGRATION}" = "failure 2"
+          jq -e '[.safety.unbounded_selects[].max_rows] == [1050]' "${RUNNER_TEMP}/unbounded/n1-report.json"
+          jq -e '.safety.unsafe_ddl | length == 5' "${RUNNER_TEMP}/migration/n1-report.json"
+
       - name: Eager-loaded test (must pass)
         id: eager
-        uses: rossbuckley/stride@v1.0.3
+        uses: rossbuckley/stride@v1.1.0
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
         with:
@@ -90,4 +124,4 @@ jobs:
         run: |
           test "${EXIT_CODE}" = "0"
           jq -e '.exit_code == 0 and .audit.chains == []' "${RUNNER_TEMP}/eager/n1-report.json"
-          "${RUNNER_TEMP}/stride-bin/stride" --version | grep -Fx "stride 1.0.3"
+          "${RUNNER_TEMP}/stride-bin/stride" --version | grep -Fx "stride 1.1.0"
