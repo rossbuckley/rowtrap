@@ -1,0 +1,1255 @@
+//! Passive production-safety checks for `stride ci-gate`.
+//!
+//! An inspector watches one client connection's bytes in both directions and pairs each result
+//! with the SQL that produced it. It never sends, delays or changes a message, issues no queries of
+//! its own, and is only attached when the gate asks for it: the active proxy never creates one.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use bytes::{Buf, Bytes, BytesMut};
+use serde::Serialize;
+use stride_wire::{FrontendMsg, RawFrame, WireObserver, parse_error_sqlstate};
+
+/// Distinct findings kept per category; further ones are dropped, never merged.
+const MAX_FINDINGS: usize = 500;
+const MAX_SQL_CHARS: usize = 4000;
+
+/// Relations whose presence marks a query as catalog introspection rather than application SQL.
+const CATALOG_NAMES: [&str; 22] = [
+    "pg_catalog",
+    "information_schema",
+    "pg_class",
+    "pg_type",
+    "pg_attribute",
+    "pg_namespace",
+    "pg_attrdef",
+    "pg_index",
+    "pg_indexes",
+    "pg_constraint",
+    "pg_proc",
+    "pg_enum",
+    "pg_range",
+    "pg_description",
+    "pg_collation",
+    "pg_extension",
+    "pg_roles",
+    "pg_database",
+    "pg_tables",
+    "pg_views",
+    "pg_settings",
+    "pg_operator",
+];
+
+/// Bookkeeping tables that migration tools read in full on every run.
+const MIGRATION_TABLES: [&str; 9] = [
+    "django_migrations",
+    "alembic_version",
+    "schema_migrations",
+    "_prisma_migrations",
+    "__drizzle_migrations",
+    "knex_migrations",
+    "flyway_schema_history",
+    "databasechangelog",
+    "goose_db_version",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafetyPolicy {
+    /// Flag a `SELECT` without a row limit once it returns this many rows (`0` disables).
+    pub max_unbounded_rows: u64,
+    pub block_unsafe_ddl: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnboundedSelect {
+    pub sql: String,
+    /// Most rows one execution returned.
+    pub max_rows: u64,
+    /// Executions that reached the threshold (literal values are ignored when grouping).
+    pub executions: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DdlRule {
+    CreateIndexWithoutConcurrently,
+    DropIndexWithoutConcurrently,
+    ForeignKeyWithoutNotValid,
+    CheckWithoutNotValid,
+    AlterColumnType,
+}
+
+impl DdlRule {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::CreateIndexWithoutConcurrently => "CREATE INDEX without CONCURRENTLY",
+            Self::DropIndexWithoutConcurrently => "DROP INDEX without CONCURRENTLY",
+            Self::ForeignKeyWithoutNotValid => "FOREIGN KEY added without NOT VALID",
+            Self::CheckWithoutNotValid => "CHECK constraint added without NOT VALID",
+            Self::AlterColumnType => "ALTER COLUMN ... TYPE",
+        }
+    }
+
+    pub fn risk(self) -> &'static str {
+        match self {
+            Self::CreateIndexWithoutConcurrently => {
+                "Takes a SHARE lock: every write to the table waits until the index is built."
+            }
+            Self::DropIndexWithoutConcurrently => {
+                "Takes an ACCESS EXCLUSIVE lock: reads and writes on the table wait, and queue behind any long-running query."
+            }
+            Self::ForeignKeyWithoutNotValid => {
+                "Takes a SHARE ROW EXCLUSIVE lock on both tables: writes wait while every existing row is checked."
+            }
+            Self::CheckWithoutNotValid => {
+                "Takes an ACCESS EXCLUSIVE lock: reads and writes wait while every existing row is checked."
+            }
+            Self::AlterColumnType => {
+                "Takes an ACCESS EXCLUSIVE lock: reads and writes wait, and most type changes rewrite the whole table."
+            }
+        }
+    }
+
+    pub fn fix(self) -> &'static str {
+        match self {
+            Self::CreateIndexWithoutConcurrently => {
+                "Use CREATE INDEX CONCURRENTLY, outside a transaction."
+            }
+            Self::DropIndexWithoutConcurrently => {
+                "Use DROP INDEX CONCURRENTLY, outside a transaction."
+            }
+            Self::ForeignKeyWithoutNotValid | Self::CheckWithoutNotValid => {
+                "Add the constraint with NOT VALID, then run VALIDATE CONSTRAINT in a later transaction."
+            }
+            Self::AlterColumnType => {
+                "Add a new column, backfill it in batches, then switch over."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnsafeDdl {
+    pub rule: DdlRule,
+    pub sql: String,
+    pub table: Option<String>,
+    pub lock_risk: &'static str,
+    pub fix: &'static str,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SafetyFindings {
+    pub unbounded_selects: Vec<UnboundedSelect>,
+    pub unsafe_ddl: Vec<UnsafeDdl>,
+    /// Statements that match a rule but only lock a table created in the same transaction, which
+    /// no other session can see yet. Reported so that a clean result is never misread.
+    pub ddl_on_new_tables: u64,
+}
+
+/// Findings shared by every connection of one gate run.
+#[derive(Debug)]
+pub struct SafetyLog {
+    policy: SafetyPolicy,
+    state: Mutex<LogState>,
+}
+
+#[derive(Debug, Default)]
+struct LogState {
+    findings: SafetyFindings,
+    select_index: HashMap<String, usize>,
+    ddl_seen: HashSet<(DdlRule, String)>,
+}
+
+impl SafetyLog {
+    pub fn new(policy: SafetyPolicy) -> Arc<Self> {
+        Arc::new(Self {
+            policy,
+            state: Mutex::default(),
+        })
+    }
+
+    /// `None` when both checks are off, so nothing is attached at all.
+    pub fn observer(self: &Arc<Self>) -> Option<Box<dyn WireObserver>> {
+        (self.policy.max_unbounded_rows > 0 || self.policy.block_unsafe_ddl)
+            .then(|| Box::new(SafetyInspector::new(self.clone())) as Box<dyn WireObserver>)
+    }
+
+    /// Findings so far: largest result sets first, DDL in execution order.
+    pub fn findings(&self) -> SafetyFindings {
+        let mut findings = self
+            .state
+            .lock()
+            .map(|s| s.findings.clone())
+            .unwrap_or_default();
+        findings
+            .unbounded_selects
+            .sort_by(|a, b| b.max_rows.cmp(&a.max_rows).then_with(|| a.sql.cmp(&b.sql)));
+        findings
+    }
+
+    fn record_select(&self, stmt: &Statement, rows: u64) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        let state = &mut *guard;
+        if let Some(&i) = state.select_index.get(&stmt.fingerprint) {
+            let found = &mut state.findings.unbounded_selects[i];
+            found.executions += 1;
+            found.max_rows = found.max_rows.max(rows);
+        } else if state.findings.unbounded_selects.len() < MAX_FINDINGS {
+            state
+                .select_index
+                .insert(stmt.fingerprint.clone(), state.findings.unbounded_selects.len());
+            state.findings.unbounded_selects.push(UnboundedSelect {
+                sql: truncate(&stmt.sql),
+                max_rows: rows,
+                executions: 1,
+            });
+        }
+    }
+
+    fn record_ddl_on_new_table(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.findings.ddl_on_new_tables += 1;
+        }
+    }
+
+    fn record_ddl(&self, rule: DdlRule, table: Option<&TableName>, sql: &str) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.findings.unsafe_ddl.len() < MAX_FINDINGS
+            && state.ddl_seen.insert((rule, sql.to_owned()))
+        {
+            state.findings.unsafe_ddl.push(UnsafeDdl {
+                rule,
+                sql: truncate(sql),
+                table: table.map(TableName::display),
+                lock_risk: rule.risk(),
+                fix: rule.fix(),
+            });
+        }
+    }
+}
+
+fn truncate(sql: &str) -> String {
+    match sql.char_indices().nth(MAX_SQL_CHARS) {
+        Some((i, _)) => format!("{}...", &sql[..i]),
+        None => sql.to_owned(),
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// SQL classification
+// -------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    /// Unquoted identifier or keyword, lower-cased.
+    Word(String),
+    /// Quoted identifier: never a keyword.
+    Quoted(String),
+    /// String, number or parameter.
+    Value,
+    Punct(char),
+}
+
+impl Token {
+    fn is(&self, keyword: &str) -> bool {
+        matches!(self, Self::Word(w) if w == keyword)
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Word(s) | Self::Quoted(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// Splits SQL into `;`-separated statements, each with its source text and tokens. Comments,
+/// strings, quoted identifiers and dollar-quoted bodies can never be mistaken for keywords.
+fn lex(sql: &str) -> Vec<(&str, Vec<Token>)> {
+    let b = sql.as_bytes();
+    let (mut out, mut tokens) = (Vec::new(), Vec::new());
+    let (mut i, mut start) = (0, 0);
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            _ if c.is_ascii_whitespace() => i += 1,
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                i = find(b, i, b"\n").map_or(b.len(), |e| e + 1);
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => i = skip_block_comment(b, i),
+            b'\'' => {
+                let escapes = matches!(tokens.last(), Some(Token::Word(w)) if w == "e")
+                    && i > 0
+                    && b[i - 1].eq_ignore_ascii_case(&b'e');
+                if escapes {
+                    tokens.pop();
+                }
+                i = skip_quoted(b, i, b'\'', escapes);
+                tokens.push(Token::Value);
+            }
+            b'"' => {
+                let end = skip_quoted(b, i, b'"', false);
+                let inner = sql.get(i + 1..end.saturating_sub(1)).unwrap_or("");
+                tokens.push(Token::Quoted(inner.replace("\"\"", "\"")));
+                i = end;
+            }
+            b'$' => {
+                let tag_len = b[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                    .count();
+                let tag_end = i + 1 + tag_len;
+                let is_dollar_quote = b.get(tag_end) == Some(&b'$')
+                    && !b.get(i + 1).is_some_and(u8::is_ascii_digit);
+                i = if is_dollar_quote {
+                    let tag = &b[i..=tag_end];
+                    find(b, tag_end + 1, tag).map_or(b.len(), |e| e + tag.len())
+                } else {
+                    tag_end
+                };
+                tokens.push(Token::Value);
+            }
+            _ if c.is_ascii_digit() => {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
+                    i += 1;
+                }
+                tokens.push(Token::Value);
+            }
+            _ if c.is_ascii_alphabetic() || c == b'_' || !c.is_ascii() => {
+                let s = i;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric()
+                        || matches!(b[i], b'_' | b'$')
+                        || !b[i].is_ascii())
+                {
+                    i += 1;
+                }
+                tokens.push(Token::Word(sql[s..i].to_lowercase()));
+            }
+            b';' => {
+                if !tokens.is_empty() {
+                    out.push((sql[start..i].trim(), std::mem::take(&mut tokens)));
+                }
+                i += 1;
+                start = i;
+            }
+            _ => {
+                tokens.push(Token::Punct(c as char));
+                i += 1;
+            }
+        }
+    }
+    if !tokens.is_empty() {
+        out.push((sql[start..].trim(), tokens));
+    }
+    out
+}
+
+fn find(b: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    let hay = b.get(from..)?;
+    hay.windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| from + p)
+}
+
+fn skip_block_comment(b: &[u8], start: usize) -> usize {
+    let (mut i, mut depth) = (start, 0usize);
+    while i < b.len() {
+        if b[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if b[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
+fn skip_quoted(b: &[u8], start: usize, quote: u8, backslash_escapes: bool) -> usize {
+    let mut i = start + 1;
+    while i < b.len() {
+        if backslash_escapes && b[i] == b'\\' {
+            i += 2;
+        } else if b[i] == quote {
+            if b.get(i + 1) == Some(&quote) {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
+/// Tokens outside any parentheses.
+fn top_level(tokens: &[Token]) -> Vec<&Token> {
+    let mut depth = 0usize;
+    tokens
+        .iter()
+        .filter(|t| match t {
+            Token::Punct('(') => {
+                depth += 1;
+                false
+            }
+            Token::Punct(')') => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect()
+}
+
+/// A row-returning `SELECT` with no limit of its own. A `LIMIT` inside a subquery or CTE does not
+/// bound the outer result.
+fn is_unbounded_select(tokens: &[Token]) -> bool {
+    let parenthesized = tokens.first() == Some(&Token::Punct('('));
+    // `(SELECT ... LIMIT 5) UNION (...)`: there is no outer level to inspect, so look everywhere.
+    let scope: Vec<&Token> = if parenthesized {
+        tokens.iter().collect()
+    } else {
+        top_level(tokens)
+    };
+    let main_verb = scope.iter().find(|t| {
+        ["select", "insert", "update", "delete", "merge", "values"]
+            .iter()
+            .any(|k| t.is(k))
+    });
+    let starts_query =
+        parenthesized || tokens.first().is_some_and(|t| t.is("select") || t.is("with"));
+    if !starts_query || !main_verb.is_some_and(|t| t.is("select")) {
+        return false;
+    }
+    let bounded = scope.iter().enumerate().any(|(i, t)| {
+        let next = scope.get(i + 1);
+        (t.is("limit") && !next.is_some_and(|n| n.is("all") || n.is("null")))
+            || (t.is("fetch") && next.is_some_and(|n| n.is("first") || n.is("next")))
+    });
+    let introspection = tokens
+        .iter()
+        .filter_map(Token::name)
+        .any(|n| CATALOG_NAMES.contains(&n) || MIGRATION_TABLES.contains(&n));
+    !bounded && !introspection
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TableName {
+    schema: Option<String>,
+    name: String,
+}
+
+impl TableName {
+    fn display(&self) -> String {
+        match &self.schema {
+            Some(s) => format!("{s}.{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        self.name == other.name
+            && match (&self.schema, &other.schema) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
+/// Forward-only view over one statement's tokens.
+struct Cursor<'a> {
+    rest: &'a [Token],
+}
+
+impl Cursor<'_> {
+    fn eat(&mut self, keyword: &str) -> bool {
+        let hit = self.rest.first().is_some_and(|t| t.is(keyword));
+        if hit {
+            self.rest = &self.rest[1..];
+        }
+        hit
+    }
+
+    fn eat_all(&mut self, keywords: &[&str]) -> bool {
+        let hit = keywords.len() <= self.rest.len()
+            && keywords.iter().zip(self.rest).all(|(k, t)| t.is(k));
+        if hit {
+            self.rest = &self.rest[keywords.len()..];
+        }
+        hit
+    }
+
+    fn table(&mut self) -> Option<TableName> {
+        let mut parts = vec![self.rest.first()?.name()?.to_owned()];
+        self.rest = &self.rest[1..];
+        while let [Token::Punct('.'), next, ..] = self.rest {
+            parts.push(next.name()?.to_owned());
+            self.rest = &self.rest[2..];
+        }
+        let name = parts.pop()?;
+        Some(TableName {
+            schema: parts.pop(),
+            name,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Ddl {
+    rules: Vec<DdlRule>,
+    table: Option<TableName>,
+    creates: Option<TableName>,
+    temporary: bool,
+    /// `IF [NOT] EXISTS` can turn the whole statement into a no-op, announced by a notice.
+    skippable: bool,
+}
+
+fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
+    let mut c = Cursor { rest: tokens };
+    if c.eat("create") {
+        c.eat("unique");
+        if c.eat("index") {
+            let concurrently = c.eat("concurrently");
+            let skippable = c.eat_all(&["if", "not", "exists"]);
+            let on = c.rest.iter().position(|t| t.is("on"))?;
+            c.rest = &c.rest[on + 1..];
+            c.eat("only");
+            return Some(Ddl {
+                rules: if concurrently {
+                    vec![]
+                } else {
+                    vec![DdlRule::CreateIndexWithoutConcurrently]
+                },
+                table: c.table(),
+                skippable,
+                ..Ddl::default()
+            });
+        }
+        let _ = c.eat("global") || c.eat("local");
+        let temporary = c.eat("temp") || c.eat("temporary");
+        c.eat("unlogged");
+        if c.eat("table") || c.eat_all(&["materialized", "view"]) {
+            let skippable = c.eat_all(&["if", "not", "exists"]);
+            return Some(Ddl {
+                creates: c.table(),
+                temporary,
+                skippable,
+                ..Ddl::default()
+            });
+        }
+        return None;
+    }
+    if c.eat_all(&["drop", "index"]) {
+        let concurrently = c.eat("concurrently");
+        return Some(Ddl {
+            rules: if concurrently {
+                vec![]
+            } else {
+                vec![DdlRule::DropIndexWithoutConcurrently]
+            },
+            skippable: c.eat_all(&["if", "exists"]),
+            ..Ddl::default()
+        });
+    }
+    if c.eat_all(&["alter", "table"]) {
+        c.eat_all(&["if", "exists"]);
+        c.eat("only");
+        let table = c.table();
+        let mut rules: Vec<DdlRule> = Vec::new();
+        for action in split_actions(c.rest) {
+            if let Some(rule) = alter_action_rule(&action) {
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
+            }
+        }
+        return Some(Ddl {
+            rules,
+            table,
+            ..Ddl::default()
+        });
+    }
+    None
+}
+
+/// `ALTER TABLE` actions: the comma-separated parts outside parentheses, without the nested tokens.
+fn split_actions(tokens: &[Token]) -> Vec<Vec<&Token>> {
+    top_level(tokens)
+        .split(|t| **t == Token::Punct(','))
+        .map(<[&Token]>::to_vec)
+        .collect()
+}
+
+fn alter_action_rule(action: &[&Token]) -> Option<DdlRule> {
+    let word = |i: usize, k: &str| action.get(i).is_some_and(|t| t.is(k));
+    if word(0, "add") {
+        // `ADD CONSTRAINT name FOREIGN KEY ...` or the unnamed `ADD FOREIGN KEY ...`.
+        let at = if word(1, "constraint") { 3 } else { 1 };
+        let not_valid = action
+            .windows(2)
+            .any(|w| w[0].is("not") && w[1].is("valid"));
+        if not_valid {
+            return None;
+        }
+        if word(at, "foreign") && word(at + 1, "key") {
+            return Some(DdlRule::ForeignKeyWithoutNotValid);
+        }
+        return word(at, "check").then_some(DdlRule::CheckWithoutNotValid);
+    }
+    if word(0, "alter") {
+        // `ALTER [COLUMN] name [SET DATA] TYPE ...`
+        let at = if word(1, "column") { 3 } else { 2 };
+        let is_type = word(at, "type")
+            || (word(at, "set") && word(at + 1, "data") && word(at + 2, "type"));
+        return is_type.then_some(DdlRule::AlterColumnType);
+    }
+    None
+}
+
+#[derive(Debug)]
+struct Statement {
+    sql: String,
+    /// Token text with literals removed, so one query with different values is one finding.
+    fingerprint: String,
+    unbounded_select: bool,
+    ddl: Option<Ddl>,
+}
+
+fn classify(sql: &str) -> Vec<Arc<Statement>> {
+    lex(sql)
+        .into_iter()
+        .map(|(text, tokens)| {
+            let unbounded_select = is_unbounded_select(&tokens);
+            Arc::new(Statement {
+                sql: text.to_owned(),
+                fingerprint: if unbounded_select {
+                    fingerprint(&tokens)
+                } else {
+                    String::new()
+                },
+                unbounded_select,
+                ddl: classify_ddl(&tokens),
+            })
+        })
+        .collect()
+}
+
+fn fingerprint(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for t in tokens {
+        match t {
+            Token::Word(w) => out.push_str(w),
+            Token::Quoted(q) => {
+                out.push('"');
+                out.push_str(q);
+            }
+            // `IN (1, 2, 3)` and `IN (1)` are the same query.
+            Token::Value if out.ends_with("? , ") => {
+                out.truncate(out.len() - 2);
+                continue;
+            }
+            Token::Value => out.push('?'),
+            Token::Punct(p) => out.push(*p),
+        }
+        out.push(' ');
+    }
+    out
+}
+
+// -------------------------------------------------------------------------------------------
+// Wire tracking
+// -------------------------------------------------------------------------------------------
+
+/// Reassembles tagged frames from arbitrary byte chunks. Payloads the caller does not want (above
+/// all `DataRow` contents) are skipped without being buffered.
+#[derive(Default)]
+struct FrameReader {
+    partial: BytesMut,
+    skip: usize,
+}
+
+impl FrameReader {
+    fn feed(&mut self, mut chunk: &[u8], wanted: fn(u8) -> bool, mut on: impl FnMut(u8, Bytes)) {
+        while !chunk.is_empty() {
+            if self.skip > 0 {
+                let n = self.skip.min(chunk.len());
+                chunk = &chunk[n..];
+                self.skip -= n;
+                continue;
+            }
+            let need = if self.partial.len() < 5 {
+                5
+            } else {
+                1 + frame_len(&self.partial)
+            };
+            let n = need.saturating_sub(self.partial.len()).min(chunk.len());
+            self.partial.extend_from_slice(&chunk[..n]);
+            chunk = &chunk[n..];
+            if self.partial.len() < 5 {
+                continue;
+            }
+            let (tag, total) = (self.partial[0], 1 + frame_len(&self.partial));
+            if !wanted(tag) {
+                self.skip = total - self.partial.len();
+                self.partial.clear();
+                on(tag, Bytes::new());
+            } else if self.partial.len() == total {
+                let mut frame = self.partial.split().freeze();
+                frame.advance(5);
+                on(tag, frame);
+            }
+        }
+    }
+}
+
+/// Length field of a frame header (it counts itself, so it is never below 4).
+fn frame_len(header: &[u8]) -> usize {
+    (u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize).max(4)
+}
+
+enum Pending {
+    Simple(VecDeque<Arc<Statement>>),
+    Execute(Option<Arc<Statement>>),
+    Sync,
+}
+
+struct SafetyInspector {
+    log: Arc<SafetyLog>,
+    from_client: FrameReader,
+    to_client: FrameReader,
+    statements: HashMap<String, Arc<Statement>>,
+    portals: HashMap<String, Arc<Statement>>,
+    pending: VecDeque<Pending>,
+    rows: u64,
+    /// The server announced that the current `IF [NOT] EXISTS` statement did nothing.
+    skipped: bool,
+    /// Tables created in the open transaction: no other session can see or wait on them.
+    new_tables: Vec<TableName>,
+    temp_tables: Vec<TableName>,
+}
+
+impl SafetyInspector {
+    fn new(log: Arc<SafetyLog>) -> Self {
+        Self {
+            log,
+            from_client: FrameReader::default(),
+            to_client: FrameReader::default(),
+            statements: HashMap::new(),
+            portals: HashMap::new(),
+            pending: VecDeque::new(),
+            rows: 0,
+            skipped: false,
+            new_tables: Vec::new(),
+            temp_tables: Vec::new(),
+        }
+    }
+
+    fn client_frame(&mut self, tag: u8, payload: Bytes) {
+        let Ok(msg) = FrontendMsg::parse(&RawFrame { tag, payload }) else {
+            return;
+        };
+        match msg {
+            FrontendMsg::Query { sql } => {
+                self.pending.push_back(Pending::Simple(classify(&sql).into()));
+            }
+            FrontendMsg::Parse {
+                stmt_name, query, ..
+            } => match classify(&query).into_iter().next() {
+                Some(stmt) => {
+                    self.statements.insert(stmt_name, stmt);
+                }
+                None => {
+                    self.statements.remove(&stmt_name);
+                }
+            },
+            FrontendMsg::Bind {
+                portal_name,
+                stmt_name,
+                ..
+            } => match self.statements.get(&stmt_name) {
+                Some(stmt) => {
+                    self.portals.insert(portal_name, stmt.clone());
+                }
+                None => {
+                    self.portals.remove(&portal_name);
+                }
+            },
+            FrontendMsg::Execute {
+                portal_name,
+                max_rows,
+            } => {
+                let stmt = self.portals.get(&portal_name).cloned();
+                // A client-side row cap (cursor paging) bounds the result like a LIMIT does.
+                let paged = max_rows > 0 && stmt.as_ref().is_some_and(|s| s.unbounded_select);
+                self.pending
+                    .push_back(Pending::Execute(stmt.filter(|_| !paged)));
+            }
+            FrontendMsg::Close { kind: b'S', name } => {
+                self.statements.remove(&name);
+            }
+            FrontendMsg::Close { name, .. } => {
+                self.portals.remove(&name);
+            }
+            FrontendMsg::Sync | FrontendMsg::Other { tag: b'F' } => {
+                self.pending.push_back(Pending::Sync);
+            }
+            _ => {}
+        }
+    }
+
+    fn server_frame(&mut self, tag: u8, payload: &Bytes) {
+        match tag {
+            b'D' => self.rows += 1,
+            // CommandComplete, EmptyQueryResponse, PortalSuspended: one statement is finished.
+            b'C' | b'I' | b's' => {
+                let done = match self.pending.front_mut() {
+                    Some(Pending::Simple(stmts)) => stmts.pop_front(),
+                    Some(Pending::Execute(_)) => match self.pending.pop_front() {
+                        Some(Pending::Execute(stmt)) => stmt,
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(stmt) = done {
+                    self.completed(&stmt);
+                }
+                self.rows = 0;
+                self.skipped = false;
+            }
+            b'N' => {
+                // duplicate_table (also used for indexes), undefined_object, undefined_table
+                self.skipped |= parse_error_sqlstate(payload)
+                    .is_some_and(|s| matches!(&s, b"42P07" | b"42704" | b"42P01"));
+            }
+            b'E' => {
+                // Nothing after a failed statement runs until the next synchronization point.
+                while matches!(self.pending.front(), Some(Pending::Execute(_))) {
+                    self.pending.pop_front();
+                }
+                if let Some(Pending::Simple(stmts)) = self.pending.front_mut() {
+                    stmts.clear();
+                }
+                self.rows = 0;
+                self.skipped = false;
+            }
+            b'Z' => {
+                while let Some(p) = self.pending.pop_front() {
+                    if !matches!(p, Pending::Execute(_)) {
+                        break;
+                    }
+                }
+                if payload.first() == Some(&b'I') {
+                    self.new_tables.clear();
+                }
+                self.rows = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn completed(&mut self, stmt: &Statement) {
+        let policy = self.log.policy;
+        if stmt.unbounded_select
+            && policy.max_unbounded_rows > 0
+            && self.rows >= policy.max_unbounded_rows
+        {
+            self.log.record_select(stmt, self.rows);
+        }
+        let Some(ddl) = &stmt.ddl else {
+            return;
+        };
+        if !policy.block_unsafe_ddl || (ddl.skippable && self.skipped) {
+            return;
+        }
+        if let Some(table) = &ddl.creates {
+            if ddl.temporary {
+                self.temp_tables.push(table.clone());
+            } else {
+                self.new_tables.push(table.clone());
+            }
+        }
+        let private = ddl.table.as_ref().is_some_and(|t| {
+            self.new_tables
+                .iter()
+                .chain(&self.temp_tables)
+                .any(|n| n.same_as(t))
+        });
+        for &rule in &ddl.rules {
+            if private {
+                self.log.record_ddl_on_new_table();
+            } else {
+                self.log.record_ddl(rule, ddl.table.as_ref(), &stmt.sql);
+            }
+        }
+    }
+}
+
+impl WireObserver for SafetyInspector {
+    fn on_read(&mut self, bytes: &[u8]) {
+        let mut reader = std::mem::take(&mut self.from_client);
+        reader.feed(
+            bytes,
+            |tag| matches!(tag, b'Q' | b'P' | b'B' | b'E' | b'C' | b'S' | b'F'),
+            |tag, payload| self.client_frame(tag, payload),
+        );
+        self.from_client = reader;
+    }
+
+    fn on_write(&mut self, bytes: &[u8]) {
+        let mut reader = std::mem::take(&mut self.to_client);
+        reader.feed(
+            bytes,
+            |tag| matches!(tag, b'N' | b'Z'),
+            |tag, payload| self.server_frame(tag, &payload),
+        );
+        self.to_client = reader;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use DdlRule::*;
+    use bytes::BufMut;
+
+    fn unbounded(sql: &str) -> bool {
+        let stmts = classify(sql);
+        assert_eq!(stmts.len(), 1, "{sql}");
+        stmts[0].unbounded_select
+    }
+
+    fn rules(sql: &str) -> Vec<DdlRule> {
+        classify(sql)
+            .iter()
+            .filter_map(|s| s.ddl.as_ref())
+            .flat_map(|d| d.rules.clone())
+            .collect()
+    }
+
+    #[test]
+    fn unbounded_selects_are_recognised() {
+        for sql in [
+            "SELECT * FROM users",
+            "select id from users where org_id = $1 order by id",
+            "WITH a AS (SELECT 1) SELECT * FROM users, a",
+            // A limit that does not apply to the outer result.
+            "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders LIMIT 5)",
+            "WITH a AS (SELECT * FROM t LIMIT 5) SELECT * FROM users JOIN a USING (id)",
+            "SELECT * FROM users LIMIT ALL",
+            // The word appears, but not as a clause.
+            "SELECT 'no limit 5' FROM users",
+            "SELECT \"limit\" FROM users -- LIMIT 5",
+            "SELECT /* fetch first */ * FROM users",
+            "SELECT $q$ limit 5 $q$ FROM users",
+            "(SELECT * FROM a) UNION ALL (SELECT * FROM b)",
+        ] {
+            assert!(unbounded(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn bounded_catalog_and_non_select_statements_are_ignored() {
+        for sql in [
+            "SELECT * FROM users LIMIT 100",
+            "SELECT * FROM users LIMIT $1 OFFSET $2",
+            "SELECT * FROM users ORDER BY id FETCH FIRST 10 ROWS ONLY",
+            "SELECT * FROM users OFFSET 5 FETCH NEXT ROW ONLY",
+            "(SELECT * FROM a LIMIT 5) UNION (SELECT * FROM b LIMIT 5)",
+            "SELECT c.relname FROM pg_catalog.pg_class c",
+            "SELECT * FROM \"information_schema\".\"columns\"",
+            "SELECT t.oid FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace",
+            "SELECT attname FROM pg_attribute",
+            "SELECT \"django_migrations\".\"id\" FROM \"django_migrations\"",
+            "INSERT INTO t SELECT * FROM users RETURNING id",
+            "WITH d AS (SELECT 1) DELETE FROM users RETURNING id",
+            "DECLARE c CURSOR FOR SELECT * FROM users",
+            "COPY users TO STDOUT",
+            "EXPLAIN SELECT * FROM users",
+        ] {
+            assert!(!unbounded(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn unsafe_ddl_is_recognised() {
+        for (sql, want) in [
+            ("CREATE INDEX i ON t (a)", CreateIndexWithoutConcurrently),
+            (
+                "create unique index if not exists i on only public.t using btree (a)",
+                CreateIndexWithoutConcurrently,
+            ),
+            ("CREATE INDEX ON t (a)", CreateIndexWithoutConcurrently),
+            ("DROP INDEX IF EXISTS i", DropIndexWithoutConcurrently),
+            (
+                "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES u (id)",
+                ForeignKeyWithoutNotValid,
+            ),
+            (
+                "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u",
+                ForeignKeyWithoutNotValid,
+            ),
+            (
+                "ALTER TABLE ONLY \"t\" ADD CONSTRAINT \"c\" CHECK (a > 0)",
+                CheckWithoutNotValid,
+            ),
+            ("ALTER TABLE t ALTER COLUMN a TYPE bigint", AlterColumnType),
+            (
+                "ALTER TABLE t ALTER a SET DATA TYPE bigint USING a::bigint",
+                AlterColumnType,
+            ),
+            // The risky action is not the first one.
+            (
+                "ALTER TABLE t ADD COLUMN b numeric(10, 2), ALTER COLUMN a TYPE text",
+                AlterColumnType,
+            ),
+        ] {
+            assert_eq!(rules(sql), vec![want], "{sql}");
+        }
+        assert_eq!(rules("DROP INDEX a; CREATE INDEX b ON t (c);").len(), 2);
+    }
+
+    #[test]
+    fn safe_ddl_is_ignored() {
+        for sql in [
+            "CREATE INDEX CONCURRENTLY i ON t (a)",
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a)",
+            "DROP INDEX CONCURRENTLY IF EXISTS i",
+            "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES u (id) NOT VALID",
+            "ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0) NOT VALID",
+            "ALTER TABLE t VALIDATE CONSTRAINT fk",
+            "ALTER TABLE t ADD COLUMN type text",
+            "ALTER TABLE t ALTER COLUMN type SET DEFAULT 'x'",
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL",
+            "SELECT 'CREATE INDEX i ON t (a)'",
+            "-- CREATE INDEX i ON t (a)\nSELECT 1",
+        ] {
+            assert_eq!(rules(sql), vec![], "{sql}");
+        }
+    }
+
+    #[test]
+    fn malformed_sql_never_panics() {
+        for sql in [
+            "", ";", "'", "\"", "$", "$$", "$a$ x", "/*", "/* /* */", "E'\\", "CREATE INDEX",
+            "ALTER TABLE", "ALTER TABLE t ADD", "ALTER TABLE t ALTER", "é'ü", "SELECT 1 LIMIT",
+            "CREATE INDEX i ON", "CREATE TABLE a.", "(", ")))", "--",
+        ] {
+            let _ = classify(sql);
+        }
+    }
+
+    // --- wire level ---------------------------------------------------------------------------
+
+    fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.put_u8(tag);
+        b.put_i32(4 + payload.len() as i32);
+        b.put_slice(payload);
+        b
+    }
+
+    struct Wire {
+        log: Arc<SafetyLog>,
+        tap: Box<dyn WireObserver>,
+        chunk: usize,
+    }
+
+    impl Wire {
+        fn new(max_unbounded_rows: u64, block_unsafe_ddl: bool, chunk: usize) -> Self {
+            let log = SafetyLog::new(SafetyPolicy {
+                max_unbounded_rows,
+                block_unsafe_ddl,
+            });
+            let tap = log.observer().expect("a check is enabled");
+            Self { log, tap, chunk }
+        }
+
+        fn client(&mut self, tag: u8, payload: &[u8]) {
+            for c in frame(tag, payload).chunks(self.chunk) {
+                self.tap.on_read(c);
+            }
+        }
+
+        fn server(&mut self, tag: u8, payload: &[u8]) {
+            for c in frame(tag, payload).chunks(self.chunk) {
+                self.tap.on_write(c);
+            }
+        }
+
+        fn rows(&mut self, n: usize) {
+            for _ in 0..n {
+                self.server(b'D', b"\0\x01\0\0\0\x01x");
+            }
+        }
+
+        /// One simple-protocol query of a single statement, answered with `rows` rows.
+        fn query(&mut self, sql: &str, rows: usize, status: u8) {
+            self.client(b'Q', format!("{sql}\0").as_bytes());
+            self.server(b'T', b"\0\0");
+            self.rows(rows);
+            self.server(b'C', b"OK\0");
+            self.server(b'Z', &[status]);
+        }
+
+        fn execute(&mut self, max_rows: i32) {
+            self.client(b'B', b"\0s1\0\0\0\0\0\0\0");
+            self.client(b'E', &[&b"\0"[..], &max_rows.to_be_bytes()].concat());
+            self.client(b'S', b"");
+        }
+
+        fn ddl(&self) -> Vec<DdlRule> {
+            self.log.findings().unsafe_ddl.iter().map(|d| d.rule).collect()
+        }
+    }
+
+    #[test]
+    fn counts_rows_per_statement_in_any_chunking() {
+        for chunk in [1, 3, 7, 4096] {
+            let mut w = Wire::new(10, false, chunk);
+            w.query("SELECT * FROM a WHERE x = 1", 9, b'I');
+            w.query("SELECT * FROM a LIMIT 50", 50, b'I');
+            w.query("SELECT relname FROM pg_class", 50, b'I');
+            assert!(w.log.findings().unbounded_selects.is_empty(), "chunk={chunk}");
+
+            w.query("SELECT * FROM a WHERE x = 1", 10, b'I');
+            w.query("SELECT * FROM a WHERE x = 2", 25, b'I');
+            let found = w.log.findings().unbounded_selects;
+            assert_eq!(found.len(), 1, "same query, different value: {found:?}");
+            assert_eq!((found[0].max_rows, found[0].executions), (25, 2));
+            assert_eq!(found[0].sql, "SELECT * FROM a WHERE x = 1");
+        }
+    }
+
+    #[test]
+    fn extended_protocol_pipelines_errors_and_paging() {
+        let mut w = Wire::new(10, false, 5);
+        w.client(b'P', b"s1\0SELECT * FROM big WHERE a = $1\0\0\0");
+        w.client(b'P', b"s2\0SELECT 1\0\0\0");
+
+        // Paged by the client (`Execute` with a row cap): bounded, like a cursor.
+        w.execute(20);
+        w.server(b'2', b"");
+        w.rows(20);
+        w.server(b's', b"");
+        w.server(b'Z', b"T");
+        // Fails half way: not a completed result.
+        w.execute(0);
+        w.rows(15);
+        w.server(b'E', b"SERROR\0C57014\0\0");
+        w.server(b'Z', b"I");
+        assert!(w.log.findings().unbounded_selects.is_empty());
+
+        // Two pipelined turns: rows go to the statement that produced them.
+        w.execute(0);
+        w.execute(0);
+        w.rows(3);
+        w.server(b'C', b"SELECT 3\0");
+        w.server(b'Z', b"I");
+        w.rows(12);
+        w.server(b'C', b"SELECT 12\0");
+        w.server(b'Z', b"I");
+        let found = w.log.findings().unbounded_selects;
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].max_rows, found[0].executions), (12, 1));
+    }
+
+    #[test]
+    fn multi_statement_queries_and_copy_are_attributed_correctly() {
+        let mut w = Wire::new(5, false, 4096);
+        w.client(b'Q', b"SELECT * FROM a LIMIT 9; SELECT * FROM b\0");
+        w.rows(9);
+        w.server(b'C', b"SELECT 9\0");
+        w.rows(6);
+        w.server(b'C', b"SELECT 6\0");
+        w.server(b'Z', b"I");
+        let found = w.log.findings().unbounded_selects;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sql, "SELECT * FROM b");
+
+        w.client(b'Q', b"COPY a TO STDOUT\0");
+        w.server(b'H', b"\0\0\0");
+        for _ in 0..50 {
+            w.server(b'd', b"row\n");
+        }
+        w.server(b'c', b"");
+        w.server(b'C', b"COPY 50\0");
+        w.server(b'Z', b"I");
+        assert_eq!(w.log.findings().unbounded_selects.len(), 1);
+    }
+
+    #[test]
+    fn index_on_a_table_created_in_the_same_transaction_is_safe() {
+        let mut w = Wire::new(0, true, 4096);
+        w.query("BEGIN", 0, b'T');
+        w.query("CREATE TABLE \"public\".\"n\" (id int)", 0, b'T');
+        w.query("CREATE INDEX i ON \"n\" (id)", 0, b'T');
+        w.query("ALTER TABLE n ADD CONSTRAINT c CHECK (id > 0)", 0, b'T');
+        assert_eq!(w.ddl(), vec![]);
+        assert_eq!(w.log.findings().ddl_on_new_tables, 2);
+        // An existing table in the same transaction is still flagged.
+        w.query("CREATE INDEX j ON old (id)", 0, b'T');
+        assert_eq!(w.ddl(), vec![CreateIndexWithoutConcurrently]);
+        w.query("COMMIT", 0, b'I');
+        // Once committed, others can see the table.
+        w.query("CREATE INDEX k ON n (id)", 0, b'I');
+        assert_eq!(w.ddl().len(), 2);
+        let last = w.log.findings().unsafe_ddl.pop().unwrap();
+        assert_eq!(last.sql, "CREATE INDEX k ON n (id)");
+        assert_eq!(last.table.as_deref(), Some("n"));
+        assert!(last.lock_risk.contains("SHARE lock"));
+    }
+
+    #[test]
+    fn skipped_failed_and_temporary_ddl_is_not_flagged() {
+        let exists = b"SNOTICE\0C42P07\0Malready exists\0\0";
+        let mut w = Wire::new(0, true, 4096);
+        // Nothing happened: the index was already there.
+        w.client(b'Q', b"CREATE INDEX IF NOT EXISTS i ON t (a)\0");
+        w.server(b'N', exists);
+        w.server(b'C', b"CREATE INDEX\0");
+        w.server(b'Z', b"I");
+        // Rejected by the server.
+        w.client(b'Q', b"CREATE INDEX i ON missing (a)\0");
+        w.server(b'E', b"SERROR\0C42P01\0\0");
+        w.server(b'Z', b"I");
+        // Private to this session.
+        w.query("CREATE TEMP TABLE tmp (a int)", 0, b'I');
+        w.query("CREATE INDEX ON tmp (a)", 0, b'I');
+        assert_eq!(w.ddl(), vec![]);
+        // `CREATE TABLE IF NOT EXISTS` on an existing table does not make that table new.
+        w.query("BEGIN", 0, b'T');
+        w.client(b'Q', b"CREATE TABLE IF NOT EXISTS t (a int)\0");
+        w.server(b'N', exists);
+        w.server(b'C', b"CREATE TABLE\0");
+        w.server(b'Z', b"T");
+        w.query("CREATE INDEX i ON t (a)", 0, b'T');
+        assert_eq!(w.ddl(), vec![CreateIndexWithoutConcurrently]);
+    }
+
+    #[test]
+    fn checks_are_independent_and_fully_optional() {
+        let policy = |max_unbounded_rows, block_unsafe_ddl| SafetyPolicy {
+            max_unbounded_rows,
+            block_unsafe_ddl,
+        };
+        assert!(SafetyLog::new(policy(0, false)).observer().is_none());
+        let mut w = Wire::new(5, false, 64);
+        w.query("CREATE INDEX i ON t (a)", 0, b'I');
+        assert_eq!(w.ddl(), vec![]);
+        let mut w = Wire::new(0, true, 64);
+        w.query("SELECT * FROM t", 5000, b'I');
+        assert!(w.log.findings().unbounded_selects.is_empty());
+    }
+}

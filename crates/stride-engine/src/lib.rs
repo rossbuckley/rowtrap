@@ -1,11 +1,15 @@
 pub mod buffer;
 pub mod control;
 pub mod lineage;
+pub mod safety;
 pub mod session;
 pub mod telemetry;
 
 pub use buffer::{BufferKey, DEFAULT_MAX_BUFFER_BYTES, DEFAULT_MICRO_BUFFER_TTL, MicroBuffer};
 pub use lineage::{SLOW_START_WINDOWS, WaterfallDetector};
+pub use safety::{
+    DdlRule, SafetyFindings, SafetyLog, SafetyPolicy, UnboundedSelect, UnsafeDdl,
+};
 pub use session::{EngineConfig, handle_client_connection};
 pub use control::{ControlPlane, DEFAULT_QUARANTINE_THRESHOLD};
 pub use telemetry::{

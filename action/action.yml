@@ -1,5 +1,5 @@
 name: "STRIDE N+1 Gate"
-description: "Run your test suite behind a passive STRIDE audit tap and fail the PR on N+1 query waterfalls."
+description: "Fail the PR on N+1 queries, unbounded SELECTs and dangerous migration locks. A passive PostgreSQL gate: nothing leaves your runner."
 author: "STRIDE Authors"
 branding:
   icon: "database"
@@ -24,6 +24,14 @@ inputs:
     description: "Maximum per-chain amplification (child queries per needed query). Empty = unlimited."
     required: false
     default: ""
+  max-unbounded-rows:
+    description: "Fail if a SELECT without LIMIT or FETCH FIRST returns at least this many rows. 0 turns the check off."
+    required: false
+    default: "1000"
+  block-unsafe-ddl:
+    description: "Set to true in your migration job: fail on statements that take dangerous locks (CREATE/DROP INDEX without CONCURRENTLY, FOREIGN KEY/CHECK without NOT VALID, ALTER COLUMN TYPE)."
+    required: false
+    default: "false"
   burst-gap-ms:
     description: "Longest pause in milliseconds between two queries of the same N+1 loop. Raise it if your tests do slow work per row. Empty = STRIDE's default (500)."
     required: false
@@ -33,7 +41,7 @@ inputs:
     required: false
     default: "false"
   version:
-    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.0.3). Empty = the ref this action was used at, else v1.0.3."
+    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.1.0). Empty = the ref this action was used at, else v1.1.0."
     required: false
     default: ""
   stride-bin:
@@ -51,7 +59,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: "ci-gate exit code: 0 pass, 2 N+1 policy violation, otherwise the test command's own code (3 license, 4 internal error or no queries intercepted)."
+    description: "ci-gate exit code: 0 pass, 2 policy violation (N+1, unbounded SELECT or migration lock), otherwise the test command's own code (3 license, 4 internal error or no queries intercepted)."
     value: ${{ steps.gate.outputs.exit-code }}
   markdown-report:
     value: ${{ steps.gate.outputs.markdown }}
@@ -95,7 +103,7 @@ runs:
         if [ -z "${VERSION}" ]; then
           case "${ACTION_REF}" in
             v*) VERSION="${ACTION_REF}" ;;
-            *)  VERSION="v1.0.3" ;;
+            *)  VERSION="v1.1.0" ;;
           esac
         fi
 
@@ -127,7 +135,7 @@ runs:
           echo "path=${ACTION_ROOT}/target/release/stride" >> "${GITHUB_OUTPUT}"
         fi
 
-    - name: Run tests behind the STRIDE N+1 gate
+    - name: Run tests behind the STRIDE gate
       id: gate
       shell: bash
       env:
@@ -137,6 +145,8 @@ runs:
         STRIDE_MAX_CHAINS: ${{ inputs.max-n1-chains }}
         STRIDE_MAX_ELIMINATED: ${{ inputs.max-eliminated-queries }}
         STRIDE_MAX_AMP: ${{ inputs.max-amplification }}
+        STRIDE_MAX_UNBOUNDED: ${{ inputs.max-unbounded-rows }}
+        STRIDE_BLOCK_DDL: ${{ inputs.block-unsafe-ddl }}
         STRIDE_BURST_GAP_MS_INPUT: ${{ inputs.burst-gap-ms }}
         STRIDE_ALLOW_ZERO: ${{ inputs.allow-zero-queries }}
         STRIDE_LICENSE_KEY: ${{ inputs.license-key }}
@@ -154,6 +164,8 @@ runs:
               --json-out "${REPORT_DIR}/n1-report.json" --html-out "${REPORT_DIR}/n1-report.html")
         if [ -n "${STRIDE_MAX_ELIMINATED}" ]; then args+=(--max-eliminated-queries "${STRIDE_MAX_ELIMINATED}"); fi
         if [ -n "${STRIDE_MAX_AMP}" ]; then args+=(--max-amplification "${STRIDE_MAX_AMP}"); fi
+        if [ -n "${STRIDE_MAX_UNBOUNDED}" ]; then args+=(--max-unbounded-rows "${STRIDE_MAX_UNBOUNDED}"); fi
+        if [ "${STRIDE_BLOCK_DDL}" = "true" ]; then args+=(--block-unsafe-ddl); fi
         if [ -n "${STRIDE_BURST_GAP_MS_INPUT}" ]; then args+=(--burst-gap-ms "${STRIDE_BURST_GAP_MS_INPUT}"); fi
         if [ "${STRIDE_ALLOW_ZERO}" = "true" ]; then args+=(--allow-zero-queries); fi
         if [ "${STRIDE_REPO_PRIVATE}" = "true" ]; then args+=(--require-license); fi

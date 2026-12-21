@@ -31,6 +31,7 @@ use crate::buffer::{
     BufferKey, DEFAULT_MAX_BUFFER_BYTES, MicroBuffer, RESULT_FMT_ALL_TEXT, compute_result_format_tag, hash_non_target_params,
 };
 use crate::lineage::{MAX_LINEAGE_ROWS_PER_SOURCE, MissedSlotQuery, WaterfallDetector};
+use crate::safety::SafetyLog;
 use crate::telemetry::{
     ChainBatchEvent, IsolationPolicy, ProxyMode, Telemetry, chain_parent_key,
 };
@@ -60,6 +61,8 @@ pub struct EngineConfig {
     /// Largest `LIMIT $N` value inlined into specialized batch statements (`0` disables;
     /// capped at `stride_ast::MAX_INLINE_LIMIT`).
     pub inline_limit_max: i64,
+    /// Passive production-safety checks (`ci-gate` only).
+    pub safety: Option<Arc<SafetyLog>>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +223,10 @@ pub async fn handle_client_connection(
     let Some(tx_status) = initial_tx_status else {
         return Ok(());
     };
+
+    if let Some(observer) = config.safety.as_ref().and_then(SafetyLog::observer) {
+        client = client.observed(observer, &client_buf);
+    }
 
     let micro_buffer = MicroBuffer::new(config.micro_buffer_ttl, DEFAULT_MAX_BUFFER_BYTES);
     let mut session = ConnectionSession {

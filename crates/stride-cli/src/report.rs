@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use serde::Serialize;
-use stride_engine::{DetectedChainSummary, MetricsSnapshot, ProxyMode};
+use stride_engine::{SafetyFindings, DetectedChainSummary, MetricsSnapshot, ProxyMode};
 use stride_license::{LicenseStatus, format_unix_date};
 
 /// Hours in an average month (365.25 * 24 / 12 rounded, AWS billing convention).
@@ -279,6 +279,9 @@ pub struct CiPolicy {
     pub max_eliminated_queries: Option<u64>,
     pub max_amplification: Option<f64>,
     pub allow_zero_queries: bool,
+    /// `0` = check off.
+    pub max_unbounded_rows: u64,
+    pub block_unsafe_ddl: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -288,6 +291,36 @@ pub struct PolicyCheck {
     pub observed: String,
     pub passed: bool,
 }
+
+impl PolicyCheck {
+    /// One line saying why this check failed.
+    pub fn failure(&self) -> String {
+        match self.rule.as_str() {
+            RULE_UNBOUNDED => format!(
+                "{RULE_UNBOUNDED} reached: a SELECT without LIMIT returned {} rows (threshold {})",
+                self.observed, self.limit
+            ),
+            RULE_DDL => format!(
+                "{RULE_DDL}: {} migration statement(s) take a dangerous lock",
+                self.observed
+            ),
+            _ => format!(
+                "{} exceeded: observed {} > limit {}",
+                self.rule, self.observed, self.limit
+            ),
+        }
+    }
+}
+
+const RULE_UNBOUNDED: &str = "max-unbounded-rows";
+const RULE_DDL: &str = "block-unsafe-ddl";
+/// Explains statements the migration check deliberately let through.
+pub fn new_table_note(n: u64) -> String {
+    format!(
+        "{n} statement(s) were not counted because their table was created in the same transaction, where the lock cannot block anyone. If you are replaying old migrations on an empty database, apply those first and gate only the new ones."
+    )
+}
+const UNBOUNDED_FIX: &str = "Add a LIMIT and paginate, or stream the rows with a cursor. The result grows with the table, so production returns far more than the test data does.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CiGateReport {
@@ -301,6 +334,7 @@ pub struct CiGateReport {
     pub violating_chain_ranks: Vec<usize>,
     /// The tests passed but sent nothing through the tap, so no policy was actually checked.
     pub tap_bypassed: bool,
+    pub safety: SafetyFindings,
     pub audit: AuditReport,
 }
 
@@ -316,6 +350,7 @@ impl CiGateReport {
         test_command: Vec<String>,
         test_exit_code: Option<i32>,
         stride_listen: String,
+        safety: SafetyFindings,
     ) -> Self {
         let chains = audit.chains.iter().filter(|c| c.is_actionable()).count() as u64;
         let max_amp = audit
@@ -345,6 +380,28 @@ impl CiGateReport {
                 passed: max_amp <= limit,
             });
         }
+        let n1_ok = checks.iter().all(|c| c.passed);
+        let unbounded_ok = safety.unbounded_selects.is_empty();
+        let ddl_ok = safety.unsafe_ddl.is_empty();
+        if policy.max_unbounded_rows > 0 {
+            checks.push(PolicyCheck {
+                rule: RULE_UNBOUNDED.to_owned(),
+                limit: policy.max_unbounded_rows.to_string(),
+                observed: safety
+                    .unbounded_selects
+                    .first()
+                    .map_or_else(|| "none".to_owned(), |s| s.max_rows.to_string()),
+                passed: unbounded_ok,
+            });
+        }
+        if policy.block_unsafe_ddl {
+            checks.push(PolicyCheck {
+                rule: RULE_DDL.to_owned(),
+                limit: "0".to_owned(),
+                observed: safety.unsafe_ddl.len().to_string(),
+                passed: ddl_ok,
+            });
+        }
 
         let chain_rule_failed = chains > policy.max_n1_chains;
         let violating_chain_ranks = audit
@@ -369,7 +426,20 @@ impl CiGateReport {
                 EXIT_TAP_BYPASSED,
             ),
             Some(0) if policy_ok => ("PASS".to_owned(), 0),
-            Some(0) => ("FAIL: N+1 policy violation".to_owned(), EXIT_POLICY_VIOLATION),
+            Some(0) => {
+                let failed: Vec<&str> = [
+                    (n1_ok, "N+1"),
+                    (unbounded_ok, "unbounded SELECT"),
+                    (ddl_ok, "migration lock"),
+                ]
+                .into_iter()
+                .filter_map(|(ok, name)| (!ok).then_some(name))
+                .collect();
+                (
+                    format!("FAIL: {} policy violation", failed.join(" + ")),
+                    EXIT_POLICY_VIOLATION,
+                )
+            }
             Some(code) => (format!("FAIL: test command exited with {code}"), code),
             None => ("FAIL: test command terminated by signal".to_owned(), 1),
         };
@@ -383,6 +453,7 @@ impl CiGateReport {
             checks,
             violating_chain_ranks,
             tap_bypassed,
+            safety,
             audit,
         }
     }
@@ -400,7 +471,7 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
     let a = &r.audit;
     let mut md = String::new();
     let icon = if r.exit_code == 0 { "✅" } else { "❌" };
-    let _ = writeln!(md, "## {icon} STRIDE N+1 Gate: {}", r.verdict);
+    let _ = writeln!(md, "## {icon} STRIDE Gate: {}", r.verdict);
     let _ = writeln!(md);
     let _ = writeln!(
         md,
@@ -481,6 +552,29 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
                 .unwrap_or("fk")
         );
     }
+    if !r.safety.unbounded_selects.is_empty() {
+        let _ = writeln!(md, "\n### Unbounded SELECTs\n");
+        for s in &r.safety.unbounded_selects {
+            let _ = writeln!(
+                md,
+                "**{} rows returned without a `LIMIT`** ({} execution(s) at or above the threshold)",
+                s.max_rows, s.executions
+            );
+            let _ = writeln!(md, "```sql\n{}\n```", pretty_sql(&s.sql));
+        }
+        let _ = writeln!(md, "_Fix: {UNBOUNDED_FIX}_");
+    }
+    if !r.safety.unsafe_ddl.is_empty() {
+        let _ = writeln!(md, "\n### Dangerous migration locks\n");
+        for d in &r.safety.unsafe_ddl {
+            let _ = writeln!(md, "**{}**: {}", d.rule.title(), d.lock_risk);
+            let _ = writeln!(md, "```sql\n{}\n```", d.sql);
+            let _ = writeln!(md, "_Fix: {}_\n", d.fix);
+        }
+    }
+    if r.safety.ddl_on_new_tables > 0 {
+        let _ = writeln!(md, "\n_Migration check: {}_", new_table_note(r.safety.ddl_on_new_tables));
+    }
     md
 }
 
@@ -519,11 +613,13 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
             format!("{} (limit {})", c.rule, c.limit),
             (!c.passed).then(|| {
                 (
+                    c.failure(),
                     format!(
-                        "{} exceeded: observed {} > limit {}",
-                        c.rule, c.observed, c.limit
+                        "{} N+1 chain(s), {} unbounded SELECT(s), {} unsafe migration statement(s) detected",
+                        a.chains.len(),
+                        r.safety.unbounded_selects.len(),
+                        r.safety.unsafe_ddl.len()
                     ),
-                    format!("{} N+1 chain(s) detected", a.chains.len()),
                 )
             }),
         ));
@@ -550,6 +646,26 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
             }),
         ));
     }
+    for (i, s) in r.safety.unbounded_selects.iter().enumerate() {
+        cases.push((
+            "stride.ci_gate.unbounded_select".to_owned(),
+            format!("unbounded SELECT {}", i + 1),
+            Some((
+                format!("SELECT without LIMIT returned {} rows", s.max_rows),
+                format!("query: {}\nfix: {UNBOUNDED_FIX}", s.sql),
+            )),
+        ));
+    }
+    for (i, d) in r.safety.unsafe_ddl.iter().enumerate() {
+        cases.push((
+            "stride.ci_gate.unsafe_ddl".to_owned(),
+            format!("migration statement {}: {}", i + 1, d.rule.title()),
+            Some((
+                format!("{}: {}", d.rule.title(), d.lock_risk),
+                format!("statement: {}\nfix: {}", d.sql, d.fix),
+            )),
+        ));
+    }
     let failures = cases.iter().filter(|c| c.2.is_some()).count();
     let mut x = String::new();
     let _ = writeln!(x, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
@@ -572,6 +688,9 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
         ("projected_stride_queries", a.projected_stride_queries),
         ("queries_eliminated", a.queries_eliminated),
         ("n1_chains_detected", a.n1_chains_detected as u64),
+        ("unbounded_selects", r.safety.unbounded_selects.len() as u64),
+        ("unsafe_ddl", r.safety.unsafe_ddl.len() as u64),
+        ("ddl_on_new_tables", r.safety.ddl_on_new_tables),
     ] {
         let _ = writeln!(x, r#"      <property name="{name}" value="{value}"/>"#);
     }
@@ -664,7 +783,7 @@ footer{margin-top:36px;color:var(--muted);font-size:12px;border-top:1px solid va
 pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
     let mut h = String::with_capacity(32 * 1024);
     let title = if ci.is_some() {
-        "STRIDE CI N+1 Gate Report"
+        "STRIDE CI Gate Report"
     } else {
         "STRIDE Executive N+1 Audit Report"
     };
@@ -809,6 +928,9 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
             highlight_sql(&pretty_sql(&c.child_sql_example))
         );
     }
+    if let Some(r) = ci {
+        render_safety_html(&mut h, &r.safety);
+    }
     let _ = write!(
         h,
         "<h2>Safety</h2><table><tr><td>Fail-closed (non-rewritten) statements</td><td class=\"n\">{}</td></tr><tr><td>MVCC write-barrier buffer flushes</td><td class=\"n\">{}</td></tr><tr><td>Actual upstream queries during audit (zero rewrite)</td><td class=\"n\">{}</td></tr></table>",
@@ -816,6 +938,42 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
     );
     h.push_str("<footer>Produced by STRIDE in passive wire-tap audit mode: queries were forwarded unmodified; projections show what active collapsing would issue. Self-contained document: no scripts, fonts or external resources.</footer>\n</main>\n</body>\n</html>\n");
     h
+}
+
+fn render_safety_html(h: &mut String, safety: &SafetyFindings) {
+    if !safety.unbounded_selects.is_empty() {
+        h.push_str("<h2>Unbounded SELECTs</h2>");
+    }
+    for s in &safety.unbounded_selects {
+        let _ = write!(
+            h,
+            "<div class=\"chain bad\"><h3>{} rows without a LIMIT</h3><div class=\"stats\">{} execution(s) at or above the threshold</div><pre>{}</pre><p>{}</p></div>\n",
+            s.max_rows,
+            s.executions,
+            highlight_sql(&pretty_sql(&s.sql)),
+            html_escape(UNBOUNDED_FIX)
+        );
+    }
+    if !safety.unsafe_ddl.is_empty() {
+        h.push_str("<h2>Dangerous migration locks</h2>");
+    }
+    for d in &safety.unsafe_ddl {
+        let _ = write!(
+            h,
+            "<div class=\"chain bad\"><h3>{}</h3><div class=\"stats\">{}</div><pre>{}</pre><p>{}</p></div>\n",
+            html_escape(d.rule.title()),
+            html_escape(d.lock_risk),
+            highlight_sql(&d.sql),
+            html_escape(d.fix)
+        );
+    }
+    if safety.ddl_on_new_tables > 0 {
+        let _ = write!(
+            h,
+            "<p class=\"note\">Migration check: {}</p>",
+            html_escape(&new_table_note(safety.ddl_on_new_tables))
+        );
+    }
 }
 
 fn kpi(h: &mut String, value: &str, label: &str) {
@@ -1038,6 +1196,8 @@ mod tests {
             max_eliminated_queries: None,
             max_amplification: None,
             allow_zero_queries: false,
+            max_unbounded_rows: 0,
+            block_unsafe_ddl: false,
         };
         let clean = CiGateReport::evaluate(
             sample_audit(vec![]),
@@ -1045,6 +1205,7 @@ mod tests {
             vec!["pytest".into()],
             Some(0),
             "127.0.0.1:1".into(),
+            SafetyFindings::default(),
         );
         assert_eq!(clean.exit_code, 0);
         let violating = CiGateReport::evaluate(
@@ -1053,6 +1214,7 @@ mod tests {
             vec!["pytest".into()],
             Some(0),
             "127.0.0.1:1".into(),
+            SafetyFindings::default(),
         );
         assert_eq!(violating.exit_code, EXIT_POLICY_VIOLATION);
         assert_eq!(violating.violating_chain_ranks, vec![1]);
@@ -1062,8 +1224,79 @@ mod tests {
             vec!["pytest".into()],
             Some(1),
             "127.0.0.1:1".into(),
+            SafetyFindings::default(),
         );
         assert_eq!(failing_tests.exit_code, 1);
+    }
+
+    #[test]
+    fn safety_findings_fail_ci_and_appear_in_every_format() {
+        use stride_engine::{DdlRule, UnboundedSelect, UnsafeDdl};
+        let rule = DdlRule::CreateIndexWithoutConcurrently;
+        let index_sql = "CREATE INDEX i ON orders (note)";
+        let safety = SafetyFindings {
+            unbounded_selects: vec![UnboundedSelect {
+                sql: "SELECT * FROM users WHERE name = '<b>'".into(),
+                max_rows: 1050,
+                executions: 2,
+            }],
+            unsafe_ddl: vec![UnsafeDdl {
+                rule,
+                sql: index_sql.into(),
+                table: Some("orders".into()),
+                lock_risk: rule.risk(),
+                fix: rule.fix(),
+            }],
+            ddl_on_new_tables: 3,
+        };
+        let eval = |chains, safety, test_exit| {
+            CiGateReport::evaluate(
+                sample_audit(chains),
+                CiPolicy {
+                    max_n1_chains: 0,
+                    max_eliminated_queries: None,
+                    max_amplification: None,
+                    allow_zero_queries: false,
+                    max_unbounded_rows: 1000,
+                    block_unsafe_ddl: true,
+                },
+                vec!["t".into()],
+                Some(test_exit),
+                "x".into(),
+                safety,
+            )
+        };
+        let r = eval(vec![], safety.clone(), 0);
+        assert_eq!(r.exit_code, EXIT_POLICY_VIOLATION);
+        assert_eq!(r.verdict, "FAIL: unbounded SELECT + migration lock policy violation");
+        assert!(r.violating_chain_ranks.is_empty());
+
+        let (md, xml) = (render_ci_markdown(&r), render_ci_junit(&r));
+        let html = render_audit_html(&r.audit, Some(&r));
+        for out in [&md, &xml, &html] {
+            assert!(out.contains("1050 rows"), "{out}");
+            assert!(out.contains("CREATE INDEX without CONCURRENTLY"), "{out}");
+            assert!(out.contains("SHARE lock"), "{out}");
+        }
+        for out in [&md, &html] {
+            assert!(out.contains("3 statement(s) were not counted"), "{out}");
+        }
+        assert!(md.contains(index_sql) && xml.contains(index_sql));
+        assert!(xml.contains("&lt;b&gt;") && !html.contains("'<b>'"));
+        assert!(!html.contains("http://") && !html.contains("https://") && !html.contains("<script"));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["safety"]["unbounded_selects"][0]["max_rows"], 1050);
+        assert_eq!(
+            json["safety"]["unsafe_ddl"][0]["rule"],
+            "create-index-without-concurrently"
+        );
+        assert_eq!(json["safety"]["unsafe_ddl"][0]["sql"], index_sql);
+
+        let all = eval(vec![sample_chain()], safety.clone(), 0);
+        assert_eq!(all.verdict, "FAIL: N+1 + unbounded SELECT + migration lock policy violation");
+        // Failing tests keep their own exit code; no findings means a clean pass.
+        assert_eq!(eval(vec![], safety, 7).exit_code, 7);
+        assert_eq!(eval(vec![], SafetyFindings::default(), 0).exit_code, 0);
     }
 
     #[test]
@@ -1078,10 +1311,13 @@ mod tests {
                     max_eliminated_queries: None,
                     max_amplification: None,
                     allow_zero_queries,
+                    max_unbounded_rows: 0,
+                    block_unsafe_ddl: false,
                 },
                 vec!["pytest".into()],
                 Some(test_exit),
                 "x".into(),
+                SafetyFindings::default(),
             )
         };
         let bypassed = eval(false, 0);
@@ -1118,6 +1354,8 @@ mod tests {
             max_eliminated_queries: None,
             max_amplification: None,
             allow_zero_queries: false,
+            max_unbounded_rows: 0,
+            block_unsafe_ddl: false,
         };
         let eval = |chains| {
             CiGateReport::evaluate(
@@ -1126,6 +1364,7 @@ mod tests {
                 vec!["pytest".into()],
                 Some(0),
                 "x".into(),
+                SafetyFindings::default(),
             )
         };
         let only_idle = eval(vec![idle.clone()]);
@@ -1189,10 +1428,13 @@ mod tests {
                 max_eliminated_queries: None,
                 max_amplification: None,
                 allow_zero_queries: false,
+                max_unbounded_rows: 0,
+                block_unsafe_ddl: false,
             },
             vec!["t".into()],
             Some(0),
             "x".into(),
+            SafetyFindings::default(),
         );
         assert_eq!(r.exit_code, EXIT_POLICY_VIOLATION);
         let md = render_ci_markdown(&r);
@@ -1224,6 +1466,8 @@ mod tests {
             max_eliminated_queries: Some(100),
             max_amplification: Some(5.0),
             allow_zero_queries: false,
+            max_unbounded_rows: 0,
+            block_unsafe_ddl: false,
         };
         let r = CiGateReport::evaluate(
             sample_audit(vec![sample_chain()]),
@@ -1231,6 +1475,7 @@ mod tests {
             vec!["t".into()],
             Some(0),
             "x".into(),
+            SafetyFindings::default(),
         );
         assert_eq!(r.exit_code, EXIT_POLICY_VIOLATION);
         let amp = r.checks.iter().find(|c| c.rule == "max-amplification").unwrap();
@@ -1248,10 +1493,13 @@ mod tests {
                 max_eliminated_queries: None,
                 max_amplification: None,
                 allow_zero_queries: false,
+                max_unbounded_rows: 0,
+                block_unsafe_ddl: false,
             },
             vec!["t".into()],
             Some(0),
             "x".into(),
+            SafetyFindings::default(),
         );
         let xml = render_ci_junit(&r);
         assert!(xml.contains("<failure "));
@@ -1279,10 +1527,13 @@ mod tests {
                 max_eliminated_queries: None,
                 max_amplification: None,
                 allow_zero_queries: false,
+                max_unbounded_rows: 0,
+                block_unsafe_ddl: false,
             },
             vec!["pytest".into()],
             Some(0),
             "x".into(),
+            SafetyFindings::default(),
         );
         let md = render_ci_markdown(&r);
         assert!(md.contains("FROM orders"));

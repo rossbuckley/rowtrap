@@ -1691,13 +1691,45 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     assert "DB_PORT=$STRIDE_PORT" in bypassed.stderr and "0 queries intercepted" in open(md).read()
     assert gate(no_queries, "--allow-zero-queries").returncode == 0
 
+    # Unbounded SELECT: on by default at 1,000 rows, off with 0, silent when a LIMIT is present.
+    export = [sys.executable, os.path.join(fixtures, "unbounded_select_test.py")]
+    unbounded = gate(export)
+    assert unbounded.returncode == 2, f"unbounded SELECT must exit 2: rc={unbounded.returncode}\n{unbounded.stderr[-1500:]}"
+    found = json.load(open(js))["safety"]["unbounded_selects"]
+    assert [(f["max_rows"], f["executions"]) for f in found] == [(1050, 1)] and "FROM users" in found[0]["sql"], found
+    for report in (md, xml_path, html):
+        assert "1050 rows" in open(report).read(), report
+    assert gate(export + ["--limit"]).returncode == 0
+    assert gate(export, "--max-unbounded-rows", "0").returncode == 0
+    assert gate(export, "--max-unbounded-rows", "1051").returncode == 0
+
+    # Migration locks: opt-in, one finding per dangerous statement, silent on the safe equivalents.
+    migration = [sys.executable, os.path.join(fixtures, "migration_test.py")]
+    unsafe = gate([*migration, "unsafe"], "--block-unsafe-ddl")
+    assert unsafe.returncode == 2, f"unsafe DDL must exit 2: rc={unsafe.returncode}\n{unsafe.stderr[-1500:]}"
+    locks = json.load(open(js))["safety"]["unsafe_ddl"]
+    assert [d["rule"] for d in locks] == [
+        "create-index-without-concurrently",
+        "foreign-key-without-not-valid",
+        "check-without-not-valid",
+        "alter-column-type",
+        "drop-index-without-concurrently",
+    ], locks
+    assert locks[0]["sql"] == "CREATE INDEX idx_t_ref ON stride_gate_fixture.t (ref)", locks[0]
+    for report in (md, xml_path):
+        assert locks[0]["sql"] in open(report).read(), report
+    assert gate([*migration, "unsafe"]).returncode == 0, "the migration check must be opt-in"
+    safe = gate([*migration, "safe"], "--block-unsafe-ddl")
+    assert safe.returncode == 0, f"safe DDL must pass: rc={safe.returncode}\n{safe.stderr[-1500:]}"
+    assert json.load(open(js))["safety"]["ddl_on_new_tables"] == 1 and "1 statement(s) were not counted" in safe.stderr
+
     # The GitHub Action must publish its outputs and job summary on a blocked build too. Run its
     # script with the shell flags GitHub uses, `-e` included.
     action = open(os.path.join(os.path.dirname(fixtures), "..", "action.yml")).read()
-    gate_step = action[action.index("- name: Run tests behind the STRIDE N+1 gate"):]
+    gate_step = action[action.index("- name: Run tests behind the STRIDE gate"):]
     action_script = textwrap.dedent(gate_step.split("run: |\n", 1)[1])
 
-    def run_action(test_command: str) -> tuple[int, dict[str, str], str]:
+    def run_action(test_command: str, block_ddl: str = "false") -> tuple[int, dict[str, str], str]:
         with tempfile.TemporaryDirectory() as tmp:
             script, output, summary = (os.path.join(tmp, n) for n in ("step.sh", "output", "summary"))
             open(script, "w").write(action_script)
@@ -1711,6 +1743,8 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
                     "STRIDE_MAX_CHAINS": "0",
                     "STRIDE_MAX_ELIMINATED": "",
                     "STRIDE_MAX_AMP": "",
+                    "STRIDE_MAX_UNBOUNDED": "1000",
+                    "STRIDE_BLOCK_DDL": block_ddl,
                     "STRIDE_BURST_GAP_MS_INPUT": "",
                     "STRIDE_ALLOW_ZERO": "false",
                     "STRIDE_LICENSE_KEY": "",
@@ -1731,7 +1765,13 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     for fixture, want in (("lazy_n1_test.py", 2), ("eager_test.py", 0)):
         rc, outputs, summary = run_action(f"{sys.executable} {os.path.join(fixtures, fixture)}")
         assert (rc, outputs["exit-code"]) == (want, str(want)), (fixture, rc, outputs)
-        assert "STRIDE N+1 Gate" in summary, "the job summary must carry the report"
+        assert "STRIDE Gate" in summary, "the job summary must carry the report"
+    for command, ddl, text in (
+        (" ".join(export), "false", "Unbounded SELECTs"),
+        (" ".join([*migration, "unsafe"]), "true", "Dangerous migration locks"),
+    ):
+        rc, outputs, summary = run_action(command, ddl)
+        assert (rc, outputs["exit-code"]) == (2, "2") and text in summary, (command, rc, outputs)
     rc, outputs, _ = run_action("true")
     assert (rc, outputs["exit-code"]) == (4, "4"), (rc, outputs)
 
@@ -1742,7 +1782,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     return (
         f"eager -> exit 0 (0 chains) | lazy N+1 -> exit 2 ({chain['observed_child_queries']} child queries, "
         f"{chain['amplification']:.1f}x amplification, {len(failures)} JUnit failure(s)) | "
-        f"UNION parent -> exit 2, proxy batches=0 | 30 ms/row -> exit 2 | 0 queries -> exit 4 | action outputs on failure OK | failing tests -> exit 1 | HTML {len(html_text) // 1024} KiB, 0 external refs"
+        f"UNION parent -> exit 2, proxy batches=0 | 30 ms/row -> exit 2 | 0 queries -> exit 4 | unbounded SELECT -> exit 2 | unsafe DDL -> exit 2 (5 rules), safe DDL -> exit 0 | action outputs on failure OK | failing tests -> exit 1 | HTML {len(html_text) // 1024} KiB, 0 external refs"
     )
 
 

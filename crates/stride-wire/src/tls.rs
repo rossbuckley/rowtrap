@@ -16,17 +16,46 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::frame::{SSL_REQUEST_CODE, WireError};
 
-/// Zero-dynamic-dispatch unified PostgreSQL transport stream.
+/// Sees a copy of the bytes crossing a [`PgStream`]. It cannot change, delay or add to them.
+pub trait WireObserver: Send + Sync {
+    /// Bytes received from the peer.
+    fn on_read(&mut self, bytes: &[u8]);
+    /// Bytes delivered to the peer.
+    fn on_write(&mut self, bytes: &[u8]);
+}
+
+/// A stream with a passive observer attached (`stride ci-gate` only).
+pub struct ObservedStream {
+    inner: PgStream,
+    observer: Box<dyn WireObserver>,
+}
+
+/// Unified PostgreSQL transport stream, without dynamic dispatch unless it is observed.
 pub enum PgStream {
     Plain(TcpStream),
     ClientTls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     ServerTls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    Observed(Box<ObservedStream>),
 }
 
 impl PgStream {
     #[inline]
     pub fn is_tls(&self) -> bool {
-        !matches!(self, Self::Plain(_))
+        match self {
+            Self::Plain(_) => false,
+            Self::ClientTls(_) | Self::ServerTls(_) => true,
+            Self::Observed(s) => s.inner.is_tls(),
+        }
+    }
+
+    /// Attaches `observer` to every byte from here on. `already_read` holds bytes that were taken
+    /// off this stream earlier but not processed yet.
+    pub fn observed(self, mut observer: Box<dyn WireObserver>, already_read: &[u8]) -> Self {
+        observer.on_read(already_read);
+        Self::Observed(Box::new(ObservedStream {
+            inner: self,
+            observer,
+        }))
     }
 }
 
@@ -41,6 +70,14 @@ impl AsyncRead for PgStream {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Self::ClientTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
             Self::ServerTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Observed(s) => {
+                let start = buf.filled().len();
+                let res = Pin::new(&mut s.inner).poll_read(cx, buf);
+                if matches!(res, Poll::Ready(Ok(()))) {
+                    s.observer.on_read(&buf.filled()[start..]);
+                }
+                res
+            }
         }
     }
 }
@@ -56,6 +93,13 @@ impl AsyncWrite for PgStream {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Self::ClientTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
             Self::ServerTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Observed(s) => {
+                let res = Pin::new(&mut s.inner).poll_write(cx, buf);
+                if let Poll::Ready(Ok(n)) = res {
+                    s.observer.on_write(&buf[..n]);
+                }
+                res
+            }
         }
     }
 
@@ -65,6 +109,7 @@ impl AsyncWrite for PgStream {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
             Self::ClientTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
             Self::ServerTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Observed(s) => Pin::new(&mut s.inner).poll_flush(cx),
         }
     }
 
@@ -74,6 +119,7 @@ impl AsyncWrite for PgStream {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::ClientTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
             Self::ServerTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Observed(s) => Pin::new(&mut s.inner).poll_shutdown(cx),
         }
     }
 }

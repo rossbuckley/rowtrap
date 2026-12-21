@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use stride_ast::{StatementAnalysis, analyze_sql};
 use stride_engine::{
-    DEFAULT_MICRO_BUFFER_TTL, EngineConfig, IsolationPolicy, ProxyMode, Telemetry, handle_client_connection,
+    DEFAULT_MICRO_BUFFER_TTL, EngineConfig, IsolationPolicy, ProxyMode, SafetyLog, SafetyPolicy,
+    Telemetry, handle_client_connection,
 };
 use stride_license::{FEATURE_CI_GATE, LicenseStatus, resolve_license};
 use stride_wire::{
@@ -22,7 +23,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::report::{
-    AuditReport, CiGateReport, CiPolicy, CostAssumptions, TAP_BYPASSED_HELP, render_audit_html,
+    AuditReport, CiGateReport, CiPolicy, CostAssumptions, TAP_BYPASSED_HELP, new_table_note, render_audit_html,
     render_ci_junit, render_ci_markdown,
 };
 
@@ -312,6 +313,15 @@ struct CiGateArgs {
     #[arg(long, default_value_t = false)]
     allow_zero_queries: bool,
 
+    /// Fail if a SELECT without LIMIT or FETCH FIRST returns at least this many rows (0 disables)
+    #[arg(long, default_value_t = 1000)]
+    max_unbounded_rows: u64,
+
+    /// Fail on migration statements that take dangerous locks: CREATE/DROP INDEX without
+    /// CONCURRENTLY, FOREIGN KEY/CHECK without NOT VALID, ALTER COLUMN ... TYPE
+    #[arg(long, default_value_t = false)]
+    block_unsafe_ddl: bool,
+
     /// Write GitHub-flavored Markdown report (e.g. for $GITHUB_STEP_SUMMARY)
     #[arg(long)]
     markdown_out: Option<PathBuf>,
@@ -481,6 +491,7 @@ struct ServerSettings {
     upstream: UpstreamArgs,
     burst_gap_ms: u64,
     micro_buffer_ttl: Duration,
+    safety: Option<Arc<SafetyLog>>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     pgbouncer_compat: bool,
@@ -550,6 +561,7 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
         frontend_tls: frontend_tls.clone(),
         pgbouncer_compat: s.pgbouncer_compat,
         inline_limit_max: s.upstream.inline_limit_max,
+        safety: s.safety,
     };
 
     info!(
@@ -665,6 +677,7 @@ async fn run_long_lived(
             metrics_listen: args.metrics_listen,
             burst_gap_ms: burst_gap_ms(&args.upstream, DEFAULT_BURST_GAP_MS),
             micro_buffer_ttl: DEFAULT_MICRO_BUFFER_TTL,
+            safety: None,
             upstream: args.upstream,
             tls_cert: args.tls_cert,
             tls_key: args.tls_key,
@@ -1124,6 +1137,10 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     eprintln!("stride ci-gate: license tier {}", license.summary());
 
     let upstream_label = args.upstream.upstream.clone();
+    let safety = SafetyLog::new(SafetyPolicy {
+        max_unbounded_rows: args.max_unbounded_rows,
+        block_unsafe_ddl: args.block_unsafe_ddl,
+    });
     let server = match start_server(
         ProxyMode::Audit,
         ServerSettings {
@@ -1132,6 +1149,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             upstream: args.upstream.clone(),
             burst_gap_ms: burst_gap_ms(&args.upstream, CI_GATE_BURST_GAP_MS),
             micro_buffer_ttl: CI_GATE_MICRO_BUFFER_TTL,
+            safety: Some(safety.clone()),
             tls_cert: None,
             tls_key: None,
             pgbouncer_compat: false,
@@ -1216,10 +1234,13 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             max_eliminated_queries: args.max_eliminated_queries,
             max_amplification: args.max_amplification,
             allow_zero_queries: args.allow_zero_queries,
+            max_unbounded_rows: args.max_unbounded_rows,
+            block_unsafe_ddl: args.block_unsafe_ddl,
         },
         args.command.clone(),
         test_exit_code,
         addr.to_string(),
+        safety.findings(),
     );
     let _ = server.drain(Duration::from_millis(500)).await;
 
@@ -1262,16 +1283,22 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         eprintln!("  - {TAP_BYPASSED_HELP}");
     }
     for c in report.checks.iter().filter(|c| !c.passed) {
-        eprintln!(
-            "  - {} exceeded: observed {} > limit {}",
-            c.rule, c.observed, c.limit
-        );
+        eprintln!("  - {}", c.failure());
     }
     for c in a.chains.iter().take(5) {
         eprintln!(
             "  - chain {}: {} ({} child queries, {:.1}x amplification)",
             c.rank, c.join_key, c.observed_child_queries, c.amplification
         );
+    }
+    for s in report.safety.unbounded_selects.iter().take(5) {
+        eprintln!("  - unbounded SELECT: {} rows: {}", s.max_rows, s.sql);
+    }
+    if report.safety.ddl_on_new_tables > 0 {
+        eprintln!("  - migration check: {}", new_table_note(report.safety.ddl_on_new_tables));
+    }
+    for d in report.safety.unsafe_ddl.iter().take(5) {
+        eprintln!("  - {}: {} ({})", d.rule.title(), d.sql, d.lock_risk);
     }
     ExitCode::from(u8::try_from(report.exit_code.clamp(0, 255)).unwrap_or(1))
 }
@@ -1291,6 +1318,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(gate(&["stride", "ci-gate", "--", "true"]), (500, false));
+        let Commands::CiGate(defaults) = parse(&["stride", "ci-gate", "--", "true"]) else {
+            panic!("ci-gate");
+        };
+        assert_eq!((defaults.max_unbounded_rows, defaults.block_unsafe_ddl), (1000, false));
         assert_eq!(
             gate(&["stride", "ci-gate", "--burst-gap-ms", "40", "--allow-zero-queries", "--", "t"]),
             (40, true)
