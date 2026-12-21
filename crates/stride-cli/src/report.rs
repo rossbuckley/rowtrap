@@ -1,0 +1,1097 @@
+//! Report builders for `stride audit --html-out/--json-out` and `stride ci-gate`.
+//!
+//! Every HTML document produced here is a single self-contained file: inline CSS only, no
+//! scripts, no fonts, no images and no external URLs, so it renders identically air-gapped and
+//! prints cleanly.
+
+use std::fmt::Write as _;
+
+use serde::Serialize;
+use stride_engine::{DetectedChainSummary, MetricsSnapshot, ProxyMode};
+use stride_license::{LicenseStatus, format_unix_date};
+
+/// Hours in an average month (365.25 * 24 / 12 rounded, AWS billing convention).
+pub const HOURS_PER_MONTH: f64 = 730.0;
+
+/// Explicit, overridable inputs for the savings model. Every value is printed in the report.
+#[derive(Debug, Clone, Serialize)]
+pub struct CostAssumptions {
+    /// Client <-> database round-trip time used to project latency saved.
+    pub est_rtt_ms: f64,
+    /// Average Aurora storage I/O operations billed per eliminated backend query.
+    pub aurora_io_per_query: f64,
+    /// Aurora I/O price per 1M requests (USD).
+    pub aurora_io_usd_per_million: f64,
+    /// Aurora Serverless v2 ACU-seconds consumed per eliminated backend query.
+    pub aurora_acu_seconds_per_query: f64,
+    /// Aurora Serverless v2 price per ACU-hour (USD).
+    pub aurora_acu_hour_usd: f64,
+    /// Optional sustained production QPS to project monthly savings against
+    /// (defaults to the QPS observed during the audit window).
+    pub production_qps: Option<f64>,
+}
+
+impl Default for CostAssumptions {
+    fn default() -> Self {
+        Self {
+            est_rtt_ms: 2.0,
+            aurora_io_per_query: 1.0,
+            aurora_io_usd_per_million: 0.20,
+            aurora_acu_seconds_per_query: 0.0005,
+            aurora_acu_hour_usd: 0.12,
+            production_qps: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RdsEstimate {
+    pub model: &'static str,
+    pub from_instance: &'static str,
+    pub to_instance: &'static str,
+    pub monthly_usd: f64,
+    pub annual_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuroraEstimate {
+    pub model: &'static str,
+    pub monthly_eliminated_queries: f64,
+    pub monthly_io_usd: f64,
+    pub monthly_acu_usd: f64,
+    pub monthly_usd: f64,
+    pub annual_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChainReport {
+    pub rank: usize,
+    pub parent_sql: String,
+    pub parent_table: String,
+    pub parent_column: String,
+    pub child_table: String,
+    pub child_column: String,
+    pub child_template_sql: String,
+    pub child_sql_example: String,
+    pub join_key: String,
+    pub observed_child_queries: u64,
+    /// Child queries STRIDE would still issue (cold miss + batched round trips).
+    pub projected_child_queries: u64,
+    pub projected_batched_queries: u64,
+    pub queries_eliminated: u64,
+    pub amplification: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditReport {
+    pub report_version: u32,
+    pub generated_at_utc: String,
+    pub stride_version: &'static str,
+    pub mode: String,
+    pub upstream: String,
+    pub window_secs: f64,
+    pub license_tier: String,
+    pub license_summary: String,
+    pub intercepted_queries: u64,
+    pub actual_upstream_queries: u64,
+    pub projected_stride_queries: u64,
+    pub queries_eliminated: u64,
+    pub collapse_ratio: f64,
+    pub query_reduction_pct: f64,
+    pub observed_qps: f64,
+    pub projected_qps: f64,
+    pub latency_saved_ms: f64,
+    pub n1_chains_detected: usize,
+    pub fail_closed_total: u64,
+    pub mvcc_write_flushes: u64,
+    pub assumptions: CostAssumptions,
+    pub rds_multi_az: RdsEstimate,
+    pub aurora_serverless_v2: AuroraEstimate,
+    pub chains: Vec<ChainReport>,
+}
+
+fn rds_estimate(reduction_pct: f64) -> RdsEstimate {
+    // Same instance-class downsize heuristic as the terminal ROI receipt
+    // (us-east-1 on-demand Multi-AZ Graviton list prices at the time of writing).
+    let (from_instance, to_instance, monthly) = if reduction_pct >= 80.0 {
+        ("db.r6g.2xlarge (Multi-AZ)", "db.r6g.large (Multi-AZ)", 1432.0)
+    } else if reduction_pct >= 50.0 {
+        ("db.r6g.xlarge (Multi-AZ)", "db.r6g.large (Multi-AZ)", 477.0)
+    } else {
+        ("db.r6g.large (Multi-AZ)", "db.r6g.large (Multi-AZ, added headroom)", 0.0)
+    };
+    RdsEstimate {
+        model: "instance-class downsize heuristic keyed on backend QPS reduction",
+        from_instance,
+        to_instance,
+        monthly_usd: monthly,
+        annual_usd: monthly * 12.0,
+    }
+}
+
+fn aurora_estimate(
+    eliminated: u64,
+    intercepted: u64,
+    window_secs: f64,
+    a: &CostAssumptions,
+) -> AuroraEstimate {
+    let secs = window_secs.max(0.001);
+    let eliminated_fraction = if intercepted > 0 {
+        eliminated as f64 / intercepted as f64
+    } else {
+        0.0
+    };
+    let eliminated_qps = match a.production_qps {
+        Some(qps) => qps.max(0.0) * eliminated_fraction,
+        None => eliminated as f64 / secs,
+    };
+    let monthly_eliminated = eliminated_qps * HOURS_PER_MONTH * 3600.0;
+    let monthly_io_usd =
+        monthly_eliminated * a.aurora_io_per_query / 1_000_000.0 * a.aurora_io_usd_per_million;
+    let monthly_acu_usd =
+        monthly_eliminated * a.aurora_acu_seconds_per_query / 3600.0 * a.aurora_acu_hour_usd;
+    let monthly = monthly_io_usd + monthly_acu_usd;
+    AuroraEstimate {
+        model: "eliminated queries/month x (I/Os per query x I/O price + ACU-seconds per query x ACU-hour price)",
+        monthly_eliminated_queries: monthly_eliminated,
+        monthly_io_usd,
+        monthly_acu_usd,
+        monthly_usd: monthly,
+        annual_usd: monthly * 12.0,
+    }
+}
+
+fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
+    let side = |table: &str, fallback: &str| {
+        if table.is_empty() {
+            fallback.to_owned()
+        } else {
+            table.to_owned()
+        }
+    };
+    ChainReport {
+        rank,
+        parent_sql: c.parent_sql.clone(),
+        parent_table: c.parent_table.clone(),
+        parent_column: c.parent_column.clone(),
+        child_table: c.child_table.clone(),
+        child_column: c.child_column.clone(),
+        child_template_sql: c.child_template_sql.clone(),
+        child_sql_example: c.child_sql_example.clone(),
+        join_key: format!(
+            "{}.{} -> {}.{}",
+            side(&c.parent_table, "parent"),
+            c.parent_column,
+            side(&c.child_table, "child"),
+            c.child_column
+        ),
+        observed_child_queries: c.observed_child_queries,
+        projected_child_queries: c.projected_child_queries(),
+        projected_batched_queries: c.collapsed_batches,
+        queries_eliminated: c.queries_eliminated,
+        amplification: c.amplification(),
+    }
+}
+
+impl AuditReport {
+    pub fn build(
+        snap: &MetricsSnapshot,
+        window_secs: f64,
+        upstream: &str,
+        license: &LicenseStatus,
+        assumptions: &CostAssumptions,
+    ) -> Self {
+        let secs = window_secs.max(0.001);
+        let projected = snap.audit_would_be_backend_queries;
+        let eliminated = snap.frontend_queries_total.saturating_sub(projected);
+        Self {
+            report_version: 1,
+            generated_at_utc: format_utc_now(),
+            stride_version: env!("CARGO_PKG_VERSION"),
+            mode: match snap.mode {
+                ProxyMode::Proxy => "proxy".to_owned(),
+                ProxyMode::Audit => "audit".to_owned(),
+            },
+            upstream: upstream.to_owned(),
+            window_secs: secs,
+            license_tier: license.tier_label().to_owned(),
+            license_summary: license.summary(),
+            intercepted_queries: snap.frontend_queries_total,
+            actual_upstream_queries: snap.backend_queries_total,
+            projected_stride_queries: projected,
+            queries_eliminated: eliminated,
+            collapse_ratio: snap.collapse_ratio,
+            query_reduction_pct: snap.query_reduction_pct,
+            observed_qps: snap.frontend_queries_total as f64 / secs,
+            projected_qps: projected as f64 / secs,
+            latency_saved_ms: eliminated as f64 * assumptions.est_rtt_ms,
+            n1_chains_detected: snap.chains.len(),
+            fail_closed_total: snap.fail_closed_total,
+            mvcc_write_flushes: snap.mvcc_write_flushes,
+            assumptions: assumptions.clone(),
+            rds_multi_az: rds_estimate(snap.query_reduction_pct),
+            aurora_serverless_v2: aurora_estimate(
+                eliminated,
+                snap.frontend_queries_total,
+                secs,
+                assumptions,
+            ),
+            chains: snap
+                .chains
+                .iter()
+                .enumerate()
+                .map(|(i, c)| chain_report(i + 1, c))
+                .collect(),
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// ci-gate policy
+// -------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CiPolicy {
+    pub max_n1_chains: u64,
+    pub max_eliminated_queries: Option<u64>,
+    pub max_amplification: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicyCheck {
+    pub rule: String,
+    pub limit: String,
+    pub observed: String,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CiGateReport {
+    pub verdict: String,
+    pub exit_code: i32,
+    pub test_command: Vec<String>,
+    pub test_exit_code: Option<i32>,
+    pub stride_listen: String,
+    pub policy: CiPolicy,
+    pub checks: Vec<PolicyCheck>,
+    pub violating_chain_ranks: Vec<usize>,
+    pub audit: AuditReport,
+}
+
+pub const EXIT_POLICY_VIOLATION: i32 = 2;
+
+impl CiGateReport {
+    pub fn evaluate(
+        audit: AuditReport,
+        policy: CiPolicy,
+        test_command: Vec<String>,
+        test_exit_code: Option<i32>,
+        stride_listen: String,
+    ) -> Self {
+        let chains = audit.chains.len() as u64;
+        let max_amp = audit
+            .chains
+            .iter()
+            .map(|c| c.amplification)
+            .fold(0.0_f64, f64::max);
+        let mut checks = vec![PolicyCheck {
+            rule: "max-n1-chains".to_owned(),
+            limit: policy.max_n1_chains.to_string(),
+            observed: chains.to_string(),
+            passed: chains <= policy.max_n1_chains,
+        }];
+        if let Some(limit) = policy.max_eliminated_queries {
+            checks.push(PolicyCheck {
+                rule: "max-eliminated-queries".to_owned(),
+                limit: limit.to_string(),
+                observed: audit.queries_eliminated.to_string(),
+                passed: audit.queries_eliminated <= limit,
+            });
+        }
+        if let Some(limit) = policy.max_amplification {
+            checks.push(PolicyCheck {
+                rule: "max-amplification".to_owned(),
+                limit: format!("{limit:.2}x"),
+                observed: format!("{max_amp:.2}x"),
+                passed: max_amp <= limit,
+            });
+        }
+
+        let chain_rule_failed = chains > policy.max_n1_chains;
+        let violating_chain_ranks = audit
+            .chains
+            .iter()
+            .filter(|c| {
+                chain_rule_failed
+                    || policy
+                        .max_amplification
+                        .is_some_and(|limit| c.amplification > limit)
+            })
+            .map(|c| c.rank)
+            .collect();
+
+        let policy_ok = checks.iter().all(|c| c.passed);
+        let (verdict, exit_code) = match test_exit_code {
+            Some(0) if policy_ok => ("PASS".to_owned(), 0),
+            Some(0) => ("FAIL: N+1 policy violation".to_owned(), EXIT_POLICY_VIOLATION),
+            Some(code) => (format!("FAIL: test command exited with {code}"), code),
+            None => ("FAIL: test command terminated by signal".to_owned(), 1),
+        };
+        Self {
+            verdict,
+            exit_code,
+            test_command,
+            test_exit_code,
+            stride_listen,
+            policy,
+            checks,
+            violating_chain_ranks,
+            audit,
+        }
+    }
+
+    pub fn policy_passed(&self) -> bool {
+        self.checks.iter().all(|c| c.passed)
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// Markdown (GitHub PR / $GITHUB_STEP_SUMMARY)
+// -------------------------------------------------------------------------------------------
+
+pub fn render_ci_markdown(r: &CiGateReport) -> String {
+    let a = &r.audit;
+    let mut md = String::new();
+    let icon = if r.exit_code == 0 { "✅" } else { "❌" };
+    let _ = writeln!(md, "## {icon} STRIDE N+1 Gate: {}", r.verdict);
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "`{}` | license: **{}** | STRIDE {}",
+        md_inline(&r.test_command.join(" ")),
+        a.license_tier,
+        a.stride_version
+    );
+    let _ = writeln!(md);
+    let _ = writeln!(md, "| Policy | Limit | Observed | Result |");
+    let _ = writeln!(md, "|---|---:|---:|:---:|");
+    for c in &r.checks {
+        let _ = writeln!(
+            md,
+            "| `{}` | {} | {} | {} |",
+            c.rule,
+            c.limit,
+            c.observed,
+            if c.passed { "pass" } else { "**FAIL**" }
+        );
+    }
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "**{} queries intercepted → {} with STRIDE** ({} eliminated, {:.2}x collapse, {:.1}% fewer backend round trips; ~{:.1} ms saved at {:.1} ms RTT).",
+        a.intercepted_queries,
+        a.projected_stride_queries,
+        a.queries_eliminated,
+        a.collapse_ratio,
+        a.query_reduction_pct,
+        a.latency_saved_ms,
+        a.assumptions.est_rtt_ms
+    );
+    let _ = writeln!(md);
+    if a.chains.is_empty() {
+        let _ = writeln!(md, "No N+1 waterfall chains detected.");
+    } else {
+        let _ = writeln!(md, "### Detected N+1 waterfall chains");
+        let _ = writeln!(md);
+        for c in &a.chains {
+            let flag = if r.violating_chain_ranks.contains(&c.rank) {
+                " — **violates policy**"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                md,
+                "#### Chain {}: `{}`{}",
+                c.rank,
+                md_inline(&c.join_key),
+                flag
+            );
+            let _ = writeln!(
+                md,
+                "{} child queries for one parent result → {} with STRIDE ({} batched) — **{:.1}x amplification**, {} round trips eliminated",
+                c.observed_child_queries,
+                c.projected_child_queries,
+                c.projected_batched_queries,
+                c.amplification,
+                c.queries_eliminated
+            );
+            let _ = writeln!(md);
+            let _ = writeln!(md, "Parent:");
+            let _ = writeln!(md, "```sql\n{}\n```", pretty_sql(&c.parent_sql));
+            let _ = writeln!(md, "Child (executed once per parent row):");
+            let _ = writeln!(md, "```sql\n{}\n```", pretty_sql(&c.child_sql_example));
+            let _ = writeln!(md);
+        }
+        let _ = writeln!(
+            md,
+            "_Fix: eager-load the child relation (e.g. `selectinload` / `includes` / `Preload`) or fetch children with `WHERE {} = ANY($1)` once per parent result._",
+            a.chains
+                .first()
+                .map(|c| c.child_column.as_str())
+                .unwrap_or("fk")
+        );
+    }
+    md
+}
+
+fn md_inline(s: &str) -> String {
+    s.replace('`', "'").replace('|', "\\|")
+}
+
+// -------------------------------------------------------------------------------------------
+// JUnit XML
+// -------------------------------------------------------------------------------------------
+
+pub fn render_ci_junit(r: &CiGateReport) -> String {
+    let a = &r.audit;
+    let mut cases: Vec<(String, String, Option<(String, String)>)> = Vec::new();
+    let test_ok = r.test_exit_code == Some(0);
+    cases.push((
+        "stride.ci_gate".to_owned(),
+        "test command exit status".to_owned(),
+        (!test_ok).then(|| {
+            (
+                format!("test command exited with {:?}", r.test_exit_code),
+                r.test_command.join(" "),
+            )
+        }),
+    ));
+    for c in &r.checks {
+        cases.push((
+            "stride.ci_gate.policy".to_owned(),
+            format!("{} (limit {})", c.rule, c.limit),
+            (!c.passed).then(|| {
+                (
+                    format!(
+                        "{} exceeded: observed {} > limit {}",
+                        c.rule, c.observed, c.limit
+                    ),
+                    format!("{} N+1 chain(s) detected", a.chains.len()),
+                )
+            }),
+        ));
+    }
+    for c in &a.chains {
+        let violating = r.violating_chain_ranks.contains(&c.rank);
+        cases.push((
+            "stride.ci_gate.n1_chain".to_owned(),
+            format!("chain {}: {}", c.rank, c.join_key),
+            violating.then(|| {
+                (
+                    format!(
+                        "N+1 waterfall: {} child queries -> {} with STRIDE ({:.1}x amplification, {} eliminated)",
+                        c.observed_child_queries,
+                        c.projected_child_queries,
+                        c.amplification,
+                        c.queries_eliminated
+                    ),
+                    format!(
+                        "parent: {}\nchild: {}\njoin key: {}",
+                        c.parent_sql, c.child_sql_example, c.join_key
+                    ),
+                )
+            }),
+        ));
+    }
+    let failures = cases.iter().filter(|c| c.2.is_some()).count();
+    let mut x = String::new();
+    let _ = writeln!(x, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+    let _ = writeln!(
+        x,
+        r#"<testsuites name="stride-ci-gate" tests="{}" failures="{}" errors="0">"#,
+        cases.len(),
+        failures
+    );
+    let _ = writeln!(
+        x,
+        r#"  <testsuite name="stride N+1 gate" tests="{}" failures="{}" errors="0" skipped="0" time="{:.3}">"#,
+        cases.len(),
+        failures,
+        a.window_secs
+    );
+    for (classname, name, failure) in &cases {
+        match failure {
+            None => {
+                let _ = writeln!(
+                    x,
+                    r#"    <testcase classname="{}" name="{}"/>"#,
+                    xml_escape(classname),
+                    xml_escape(name)
+                );
+            }
+            Some((msg, body)) => {
+                let _ = writeln!(
+                    x,
+                    r#"    <testcase classname="{}" name="{}">"#,
+                    xml_escape(classname),
+                    xml_escape(name)
+                );
+                let _ = writeln!(
+                    x,
+                    r#"      <failure message="{}" type="N1Regression">{}</failure>"#,
+                    xml_escape(msg),
+                    xml_escape(body)
+                );
+                let _ = writeln!(x, "    </testcase>");
+            }
+        }
+    }
+    let _ = writeln!(x, "  </testsuite>");
+    let _ = writeln!(x, "</testsuites>");
+    x
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if (c as u32) < 0x20 && c != '\n' && c != '\t' && c != '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------------------------------------
+// Self-contained HTML
+// -------------------------------------------------------------------------------------------
+
+const HTML_CSS: &str = r#"
+:root{--ink:#1d2430;--muted:#5b6575;--line:#d9dee7;--bg:#f6f7f9;--card:#fff;--accent:#1f5fbf;--good:#177245;--bad:#b42318;--kw:#7a2e9a;--str:#a15c00;--num:#0b6e6e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+main{max-width:1080px;margin:0 auto;padding:32px 28px 48px}
+header{border-bottom:2px solid var(--ink);padding-bottom:14px;margin-bottom:22px}
+h1{font-size:24px;margin:0 0 4px}
+h2{font-size:17px;margin:30px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+h3{font-size:15px;margin:0 0 6px}
+.meta{color:var(--muted);font-size:12.5px}
+.verdict{display:inline-block;margin-top:10px;padding:5px 12px;border-radius:4px;font-weight:600;color:#fff}
+.verdict.pass{background:var(--good);color:#fff} .verdict.fail{background:var(--bad);color:#fff}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px 14px}
+.kpi .v{font-size:22px;font-weight:650;font-variant-numeric:tabular-nums}
+.kpi .l{color:var(--muted);font-size:12px}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:6px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--muted);font-weight:600;background:#fafbfc}
+td.n,th.n{text-align:right}
+.pass{color:var(--good);font-weight:600} .fail{color:var(--bad);font-weight:600}
+.chain{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:6px;padding:14px 16px;margin:0 0 14px;page-break-inside:avoid}
+.chain.violation{border-left-color:var(--bad)}
+.chain .stats{color:var(--muted);font-size:12.5px;margin-bottom:8px}
+.label{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:8px 0 3px}
+pre{margin:0;background:#f3f5f8;border:1px solid var(--line);border-radius:4px;padding:9px 11px;overflow-x:auto;font:12.5px/1.45 "SF Mono",Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+.kw{color:var(--kw);font-weight:600} .st{color:var(--str)} .nu{color:var(--num)}
+.note{color:var(--muted);font-size:12px;margin-top:6px}
+footer{margin-top:36px;color:var(--muted);font-size:12px;border-top:1px solid var(--line);padding-top:10px}
+@media print{body{background:#fff}main{padding:0}.kpi,.chain,table{border-color:#bbb}h2{page-break-after:avoid}}
+@media (max-width:760px){.kpis{grid-template-columns:repeat(2,1fr)}}
+"#;
+
+pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
+    let mut h = String::with_capacity(32 * 1024);
+    let title = if ci.is_some() {
+        "STRIDE CI N+1 Gate Report"
+    } else {
+        "STRIDE Executive N+1 Audit Report"
+    };
+    let _ = write!(
+        h,
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<style>{HTML_CSS}</style>\n</head>\n<body>\n<main>\n"
+    );
+    let _ = write!(
+        h,
+        "<header><h1>{title}</h1><div class=\"meta\">Generated {} UTC &middot; STRIDE {} &middot; mode: {} &middot; upstream: {} &middot; window: {:.2}s &middot; license: {}</div>",
+        html_escape(&a.generated_at_utc),
+        html_escape(a.stride_version),
+        html_escape(&a.mode),
+        html_escape(&a.upstream),
+        a.window_secs,
+        html_escape(&a.license_summary)
+    );
+    if let Some(r) = ci {
+        let cls = if r.exit_code == 0 { "pass" } else { "fail" };
+        let _ = write!(
+            h,
+            "<div class=\"verdict {cls}\">{}</div>",
+            html_escape(&r.verdict)
+        );
+    }
+    h.push_str("</header>\n");
+
+    // KPIs
+    h.push_str("<section class=\"kpis\">");
+    kpi(&mut h, &a.intercepted_queries.to_string(), "Intercepted queries");
+    kpi(
+        &mut h,
+        &a.projected_stride_queries.to_string(),
+        "Projected STRIDE queries",
+    );
+    kpi(&mut h, &format!("{:.2}x", a.collapse_ratio), "Collapse ratio");
+    kpi(
+        &mut h,
+        &format!("{:.1}%", a.query_reduction_pct),
+        "Backend QPS reduction",
+    );
+    kpi(&mut h, &a.queries_eliminated.to_string(), "Round trips eliminated");
+    kpi(
+        &mut h,
+        &format!("{:.1} &rarr; {:.1}", a.observed_qps, a.projected_qps),
+        "QPS observed &rarr; projected",
+    );
+    kpi(
+        &mut h,
+        &format!("{:.1} ms", a.latency_saved_ms),
+        &format!("Latency saved @ {:.1} ms RTT", a.assumptions.est_rtt_ms),
+    );
+    kpi(&mut h, &a.n1_chains_detected.to_string(), "N+1 chains detected");
+    h.push_str("</section>\n");
+
+    if let Some(r) = ci {
+        h.push_str("<h2>CI policy</h2><table><tr><th>Rule</th><th class=\"n\">Limit</th><th class=\"n\">Observed</th><th>Result</th></tr>");
+        for c in &r.checks {
+            let _ = write!(
+                h,
+                "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"{}\">{}</td></tr>",
+                html_escape(&c.rule),
+                html_escape(&c.limit),
+                html_escape(&c.observed),
+                if c.passed { "pass" } else { "fail" },
+                if c.passed { "pass" } else { "FAIL" }
+            );
+        }
+        let _ = write!(
+            h,
+            "</table><p class=\"note\">Test command: <code>{}</code> &middot; exit code: {}</p>",
+            html_escape(&r.test_command.join(" ")),
+            r.test_exit_code
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+        );
+    }
+
+    // Savings
+    let rds = &a.rds_multi_az;
+    let au = &a.aurora_serverless_v2;
+    h.push_str("<h2>Estimated infrastructure savings</h2><table><tr><th>Platform</th><th>Basis</th><th class=\"n\">Monthly</th><th class=\"n\">Annual</th></tr>");
+    let _ = write!(
+        h,
+        "<tr><td>AWS RDS PostgreSQL Multi-AZ compute</td><td>{} &rarr; {}</td><td class=\"n\">${}</td><td class=\"n\">${}</td></tr>",
+        html_escape(rds.from_instance),
+        html_escape(rds.to_instance),
+        money(rds.monthly_usd),
+        money(rds.annual_usd)
+    );
+    let _ = write!(
+        h,
+        "<tr><td>AWS Aurora Serverless v2 (ACU + I/O)</td><td>{} eliminated queries/month: ACU ${} + I/O ${}</td><td class=\"n\">${}</td><td class=\"n\">${}</td></tr></table>",
+        compact_number(au.monthly_eliminated_queries),
+        money(au.monthly_acu_usd),
+        money(au.monthly_io_usd),
+        money(au.monthly_usd),
+        money(au.annual_usd)
+    );
+    let asm = &a.assumptions;
+    let _ = write!(
+        h,
+        "<p class=\"note\">Assumptions (override via CLI flags): RTT {:.2} ms; Aurora {:.2} I/Os per query at ${:.2}/1M I/Os; {:.4} ACU-seconds per query at ${:.3}/ACU-hour; {}; {} h/month. RDS figure: {}. Estimates are projections from the audited traffic, not billing data.</p>",
+        asm.est_rtt_ms,
+        asm.aurora_io_per_query,
+        asm.aurora_io_usd_per_million,
+        asm.aurora_acu_seconds_per_query,
+        asm.aurora_acu_hour_usd,
+        match asm.production_qps {
+            Some(q) => format!("projected at {q:.1} sustained production QPS"),
+            None => "projected at the observed audit-window QPS".to_owned(),
+        },
+        HOURS_PER_MONTH,
+        html_escape(rds.model)
+    );
+
+    // Chains
+    h.push_str("<h2>Top N+1 waterfall chains</h2>");
+    if a.chains.is_empty() {
+        h.push_str("<p>No N+1 waterfall chains were detected in the audited traffic.</p>");
+    }
+    for c in a.chains.iter().take(25) {
+        let violating = ci.is_some_and(|r| r.violating_chain_ranks.contains(&c.rank));
+        let _ = write!(
+            h,
+            "<div class=\"chain{}\"><h3>Chain {} &middot; {}</h3><div class=\"stats\">{} child queries &rarr; {} with STRIDE &middot; {:.1}x amplification &middot; {} round trips eliminated{}</div>",
+            if violating { " violation" } else { "" },
+            c.rank,
+            html_escape(&c.join_key),
+            c.observed_child_queries,
+            c.projected_child_queries,
+            c.amplification,
+            c.queries_eliminated,
+            if violating { " &middot; <span class=\"fail\">violates CI policy</span>" } else { "" }
+        );
+        let _ = write!(
+            h,
+            "<div class=\"label\">Parent query</div><pre>{}</pre><div class=\"label\">Child query (once per parent row)</div><pre>{}</pre></div>\n",
+            highlight_sql(&pretty_sql(&c.parent_sql)),
+            highlight_sql(&pretty_sql(&c.child_sql_example))
+        );
+    }
+    let _ = write!(
+        h,
+        "<h2>Safety</h2><table><tr><td>Fail-closed (non-rewritten) statements</td><td class=\"n\">{}</td></tr><tr><td>MVCC write-barrier buffer flushes</td><td class=\"n\">{}</td></tr><tr><td>Actual upstream queries during audit (zero rewrite)</td><td class=\"n\">{}</td></tr></table>",
+        a.fail_closed_total, a.mvcc_write_flushes, a.actual_upstream_queries
+    );
+    h.push_str("<footer>Produced by STRIDE in passive wire-tap audit mode: queries were forwarded unmodified; projections show what active collapsing would issue. Self-contained document: no scripts, fonts or external resources.</footer>\n</main>\n</body>\n</html>\n");
+    h
+}
+
+fn kpi(h: &mut String, value: &str, label: &str) {
+    let _ = write!(
+        h,
+        "<div class=\"kpi\"><div class=\"v\">{value}</div><div class=\"l\">{label}</div></div>"
+    );
+}
+
+fn money(v: f64) -> String {
+    let rounded = v.round() as i64;
+    let digits = rounded.abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if rounded < 0 { format!("-{out}") } else { out }
+}
+
+fn compact_number(v: f64) -> String {
+    if v >= 1e9 {
+        format!("{:.2}B", v / 1e9)
+    } else if v >= 1e6 {
+        format!("{:.2}M", v / 1e6)
+    } else if v >= 1e3 {
+        format!("{:.1}K", v / 1e3)
+    } else {
+        format!("{v:.0}")
+    }
+}
+
+pub fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+const SQL_BREAK_KEYWORDS: &[&str] = &[
+    "FROM", "WHERE", "ORDER BY", "GROUP BY", "HAVING", "LIMIT", "OFFSET", "INNER JOIN",
+    "LEFT JOIN", "LEFT OUTER JOIN", "JOIN", "CROSS JOIN",
+];
+
+const SQL_KEYWORDS: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "ORDER", "BY", "GROUP",
+    "HAVING", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "OUTER", "CROSS", "ON", "AS", "ASC",
+    "DESC", "DISTINCT", "BETWEEN", "LIKE", "ILIKE", "ANY", "ALL", "EXISTS", "CASE", "WHEN", "THEN",
+    "ELSE", "END", "LATERAL", "WITH", "UNION", "TRUE", "FALSE", "BIGINT", "INTEGER", "INT", "TEXT",
+    "UUID", "VARCHAR",
+];
+
+/// Inserts line breaks before major clauses outside of string literals (display only).
+pub fn pretty_sql(sql: &str) -> String {
+    let collapsed: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bytes = collapsed.as_bytes();
+    let mut out = String::with_capacity(collapsed.len() + 16);
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '\'' {
+            in_str = !in_str;
+        }
+        if !in_str && ch == ' ' {
+            let rest = &collapsed[i + 1..];
+            let breaks = SQL_BREAK_KEYWORDS.iter().any(|kw| {
+                rest.len() >= kw.len()
+                    && rest[..kw.len()].eq_ignore_ascii_case(kw)
+                    && rest[kw.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            });
+            if breaks {
+                out.push('\n');
+                i += 1;
+                continue;
+            }
+        }
+        // push the full UTF-8 char starting at i
+        let ch_len = collapsed[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&collapsed[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Escapes and lightly highlights SQL (keywords, string literals, numbers) for HTML.
+pub fn highlight_sql(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len() * 2);
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let lit: String = chars[start..i].iter().collect();
+            let _ = write!(out, "<span class=\"st\">{}</span>", html_escape(&lit));
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let prev_is_ident_char = start > 0 && matches!(chars[start - 1], '.' | '$');
+            if !prev_is_ident_char && SQL_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(&word)) {
+                let _ = write!(out, "<span class=\"kw\">{}</span>", html_escape(&word));
+            } else {
+                out.push_str(&html_escape(&word));
+            }
+        } else if c.is_ascii_digit()
+            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '$'))
+        {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            let num: String = chars[start..i].iter().collect();
+            let _ = write!(out, "<span class=\"nu\">{num}</span>");
+        } else {
+            out.push_str(&html_escape(&c.to_string()));
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn format_utc_now() -> String {
+    let now = stride_license::now_unix();
+    let secs_of_day = now % 86_400;
+    format!(
+        "{} {:02}:{:02}:{:02}",
+        format_unix_date(now),
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_chain() -> ChainReport {
+        ChainReport {
+            rank: 1,
+            parent_sql: "SELECT id FROM orders WHERE user_id = 31 ORDER BY id LIMIT 50".to_owned(),
+            parent_table: "orders".to_owned(),
+            parent_column: "id".to_owned(),
+            child_table: "order_items".to_owned(),
+            child_column: "order_id".to_owned(),
+            child_template_sql: "SELECT * FROM order_items WHERE order_id = __STRIDE_KEY__".to_owned(),
+            child_sql_example: "SELECT * FROM order_items WHERE order_id = 1501 AND note = '<b>&'".to_owned(),
+            join_key: "orders.id -> order_items.order_id".to_owned(),
+            observed_child_queries: 50,
+            projected_child_queries: 4,
+            projected_batched_queries: 3,
+            queries_eliminated: 46,
+            amplification: 12.5,
+        }
+    }
+
+    fn sample_audit(chains: Vec<ChainReport>) -> AuditReport {
+        let assumptions = CostAssumptions::default();
+        AuditReport {
+            report_version: 1,
+            generated_at_utc: "2026-12-20 00:00:00".to_owned(),
+            stride_version: "1.0.0",
+            mode: "audit".to_owned(),
+            upstream: "127.0.0.1:5432".to_owned(),
+            window_secs: 2.0,
+            license_tier: "community".to_owned(),
+            license_summary: "community".to_owned(),
+            intercepted_queries: 51,
+            actual_upstream_queries: 51,
+            projected_stride_queries: 4,
+            queries_eliminated: 47,
+            collapse_ratio: 12.75,
+            query_reduction_pct: 92.2,
+            observed_qps: 25.5,
+            projected_qps: 2.0,
+            latency_saved_ms: 94.0,
+            n1_chains_detected: chains.len(),
+            fail_closed_total: 0,
+            mvcc_write_flushes: 0,
+            rds_multi_az: rds_estimate(92.2),
+            aurora_serverless_v2: aurora_estimate(47, 51, 2.0, &assumptions),
+            assumptions,
+            chains,
+        }
+    }
+
+    #[test]
+    fn ci_gate_exit_codes() {
+        let policy = CiPolicy {
+            max_n1_chains: 0,
+            max_eliminated_queries: None,
+            max_amplification: None,
+        };
+        let clean = CiGateReport::evaluate(
+            sample_audit(vec![]),
+            policy.clone(),
+            vec!["pytest".into()],
+            Some(0),
+            "127.0.0.1:1".into(),
+        );
+        assert_eq!(clean.exit_code, 0);
+        let violating = CiGateReport::evaluate(
+            sample_audit(vec![sample_chain()]),
+            policy.clone(),
+            vec!["pytest".into()],
+            Some(0),
+            "127.0.0.1:1".into(),
+        );
+        assert_eq!(violating.exit_code, EXIT_POLICY_VIOLATION);
+        assert_eq!(violating.violating_chain_ranks, vec![1]);
+        let failing_tests = CiGateReport::evaluate(
+            sample_audit(vec![sample_chain()]),
+            policy,
+            vec!["pytest".into()],
+            Some(1),
+            "127.0.0.1:1".into(),
+        );
+        assert_eq!(failing_tests.exit_code, 1);
+    }
+
+    #[test]
+    fn amplification_and_eliminated_thresholds() {
+        let policy = CiPolicy {
+            max_n1_chains: 10,
+            max_eliminated_queries: Some(100),
+            max_amplification: Some(5.0),
+        };
+        let r = CiGateReport::evaluate(
+            sample_audit(vec![sample_chain()]),
+            policy,
+            vec!["t".into()],
+            Some(0),
+            "x".into(),
+        );
+        assert_eq!(r.exit_code, EXIT_POLICY_VIOLATION);
+        let amp = r.checks.iter().find(|c| c.rule == "max-amplification").unwrap();
+        assert!(!amp.passed);
+        let elim = r.checks.iter().find(|c| c.rule == "max-eliminated-queries").unwrap();
+        assert!(elim.passed);
+    }
+
+    #[test]
+    fn junit_contains_failure_and_is_escaped() {
+        let r = CiGateReport::evaluate(
+            sample_audit(vec![sample_chain()]),
+            CiPolicy {
+                max_n1_chains: 0,
+                max_eliminated_queries: None,
+                max_amplification: None,
+            },
+            vec!["t".into()],
+            Some(0),
+            "x".into(),
+        );
+        let xml = render_ci_junit(&r);
+        assert!(xml.contains("<failure "));
+        assert!(xml.contains("&lt;b&gt;&amp;"));
+        assert!(!xml.contains("'<b>&'"));
+    }
+
+    #[test]
+    fn html_is_self_contained_and_escaped() {
+        let a = sample_audit(vec![sample_chain()]);
+        let html = render_audit_html(&a, None);
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(!html.contains("http://") && !html.contains("https://"));
+        assert!(!html.contains("<script") && !html.contains("<link"));
+        assert!(html.contains("&lt;b&gt;&amp;"));
+        assert!(html.contains("Aurora Serverless v2"));
+    }
+
+    #[test]
+    fn markdown_names_chain_sql() {
+        let r = CiGateReport::evaluate(
+            sample_audit(vec![sample_chain()]),
+            CiPolicy {
+                max_n1_chains: 0,
+                max_eliminated_queries: None,
+                max_amplification: None,
+            },
+            vec!["pytest".into()],
+            Some(0),
+            "x".into(),
+        );
+        let md = render_ci_markdown(&r);
+        assert!(md.contains("FROM orders"));
+        assert!(md.contains("order_items"));
+        assert!(md.contains("orders.id -> order_items.order_id"));
+        assert!(md.contains("violates policy"));
+    }
+
+    #[test]
+    fn sql_pretty_and_highlight() {
+        let p = pretty_sql("SELECT a FROM t WHERE x = 'FROM y' ORDER BY a LIMIT 3");
+        assert_eq!(p, "SELECT a\nFROM t\nWHERE x = 'FROM y'\nORDER BY a\nLIMIT 3");
+        let hl = highlight_sql("SELECT t.limit FROM t WHERE s = 'a<b' AND n = 42");
+        assert!(hl.contains("<span class=\"kw\">SELECT</span>"));
+        assert!(hl.contains("t.limit"));
+        assert!(hl.contains("<span class=\"st\">&#39;a&lt;b&#39;</span>"));
+        assert!(hl.contains("<span class=\"nu\">42</span>"));
+    }
+
+    #[test]
+    fn money_formatting() {
+        assert_eq!(money(1432.0), "1,432");
+        assert_eq!(money(17184.4), "17,184");
+        assert_eq!(money(0.4), "0");
+        assert_eq!(money(1234567.0), "1,234,567");
+    }
+}
