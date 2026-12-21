@@ -41,7 +41,7 @@ jobs:
       - name: N+1 test (the gate is expected to fail this step)
         id: lazy
         continue-on-error: true
-        uses: rossbuckley/stride@v1.0.2
+        uses: rossbuckley/stride@v1.0.3
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
         with:
@@ -54,13 +54,18 @@ jobs:
       - name: Assert the N+1 was caught with exit code 2
         env:
           OUTCOME: ${{ steps.lazy.outcome }}
+          # The action must publish its outputs on a blocked build too.
           EXIT_CODE: ${{ steps.lazy.outputs.exit-code }}
+          JSON: ${{ steps.lazy.outputs.json-report }}
+          HTML: ${{ steps.lazy.outputs.html-report }}
         run: |
           report="${RUNNER_TEMP}/lazy/n1-report.json"
           jq -r '.audit | "\(.intercepted_queries) -> \(.projected_stride_queries), \(.queries_eliminated) eliminable, \(.chains | length) chain(s)"' "${report}"
           echo "step outcome=${OUTCOME} exit-code=${EXIT_CODE}"
           test "${OUTCOME}" = "failure"
           test "${EXIT_CODE}" = "2"
+          test "${JSON}" = "${report}"
+          test -s "${HTML}"
           jq -e '
             .exit_code == 2 and .test_exit_code == 0
             and .audit.intercepted_queries == 51
@@ -71,7 +76,7 @@ jobs:
 
       - name: Eager-loaded test (must pass)
         id: eager
-        uses: rossbuckley/stride@v1.0.2
+        uses: rossbuckley/stride@v1.0.3
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
         with:
@@ -85,4 +90,4 @@ jobs:
         run: |
           test "${EXIT_CODE}" = "0"
           jq -e '.exit_code == 0 and .audit.chains == []' "${RUNNER_TEMP}/eager/n1-report.json"
-          "${RUNNER_TEMP}/stride-bin/stride" --version | grep -Fx "stride 1.0.2"
+          "${RUNNER_TEMP}/stride-bin/stride" --version | grep -Fx "stride 1.0.3"
