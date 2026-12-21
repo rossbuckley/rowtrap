@@ -1,0 +1,9 @@
+/target
+/.venv
+/__pycache__
+*.pyc
+.DS_Store
+/tests/drivers/node/node_modules
+/tests/drivers/node/package-lock.json
+/tests/drivers/go/driver_check
+/.secrets
