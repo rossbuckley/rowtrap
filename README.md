@@ -1,344 +1,218 @@
 # STRIDE N+1 Gate
 
+[![smoke](https://github.com/rossbuckley/stride/actions/workflows/smoke.yml/badge.svg?branch=main)](https://github.com/rossbuckley/stride/actions/workflows/smoke.yml)
+
 ![STRIDE terminal demo](stride-terminal.gif)
 
-**Your ORM — or an AI-generated PR — is quietly turning one page into hundreds of database round trips. STRIDE fails the PR that introduces it.**
+**Your ORM — or an AI-generated PR — is quietly turning one page into hundreds of database round trips. STRIDE fails the build when your tests show it.**
 
-For developers, CTOs and CISOs: see [SECURITY.md](SECURITY.md) — zero network egress, no telemetry, no licence phone-home, queries never leave your runner.
+An N+1 is the classic silent regression: one query loads 50 orders, then your code fires one more query per order for its items. The tests pass and the page works, but production pays for 51 round trips instead of 2. Code review rarely catches it, because the diff looks innocent: a lazy-loaded relation, or a missing `selectinload` / `includes` / `Preload`.
 
-An N+1 waterfall is the classic silent regression: one query loads 50 orders, then your code fires one more query per order for its items, then one per item for its product. The tests pass, the page works — and production pays 351 sequential round trips where 4 would do. Code review rarely catches it, because the diff looks innocent: a lazy-loaded relation, a missing `selectinload` / `includes` / `Preload` — and AI coding assistants generate exactly this pattern constantly, because it reads correctly and passes every test.
+STRIDE runs your existing test suite behind a passive PostgreSQL tap. It watches the real queries, finds the loops, and fails the build with the exact parent SQL, child SQL and join key. There is no ORM plugin and nothing to change in your code.
 
-STRIDE ci-gate runs your existing test suite behind a passive PostgreSQL audit tap. It watches the actual wire traffic, detects parent → repeated-child query chains, and **fails CI when a new N+1 chain appears**, naming the exact parent SQL, child SQL and join key. No code changes, no ORM plugin, no schema changes — if your tests talk to PostgreSQL, it works.
+[Quick start](#quick-start) · [Example failure](#what-a-failure-looks-like) · [Tested on real suites](#tested-on-real-suites) · [Limits](#limits) · [Pricing](#pricing) · [Security](SECURITY.md)
 
-## Add it to GitHub Actions (under 5 lines)
+## Quick start
 
-```yaml
-- uses: rossbuckley/stride@v1.0.2
-  env: { DATABASE_URL: postgresql://postgres@127.0.0.1:5432/app_test }
-  with: { upstream: "127.0.0.1:5432", test-command: "pytest -q", license-key: "${{ secrets.STRIDE_LICENSE_KEY }}" }
-```
-
-That's it. The action downloads a prebuilt binary (no Rust compile on your PR), rewrites `DATABASE_URL` to the tap, runs your tests, and appends the report to the job summary. Markdown, JUnit, JSON and self-contained HTML reports are written for your PR comments and test dashboards.
-
-## What a failure looks like
-
-```text
-## ❌ STRIDE N+1 Gate: FAIL: N+1 policy violation
-
-| Policy | Limit | Observed | Result |
-|---|---:|---:|---|
-| `max-n1-chains` | 0 | 1 | **FAIL** |
-
-**51 queries intercepted → 5 projected with STRIDE** (46 eliminable)
-
-#### Chain 1: `orders.id -> order_items.order_id` — **violates policy**
-1 N+1 chain detected — 46 of 51 queries eliminable by batching/eager-loading
-
-Parent:
-SELECT id FROM orders WHERE user_id = $1 ORDER BY id LIMIT 50
-Child (executed once per parent row):
-SELECT id, product_id, qty FROM order_items WHERE order_id = $1 ORDER BY id
-
-_Fix: eager-load the child relation (e.g. `selectinload` / `includes` / `Preload`)…_
-```
-
-Exit codes: `0` pass · `2` N+1 policy violation · your test command's own code if tests fail · `3` licence error · `4` internal error. Tune the policy with `max-n1-chains`, `max-eliminated-queries` and `max-amplification` if you want a ratchet instead of zero tolerance.
-
-## Pricing
-
-- **Free** for local runs and public repositories. Full gate, full reports.
-- **£99 per team per year** for private repositories — one flat price, no per-seat maths, no "contact sales": [buy on Gumroad](https://buckleyross.gumroad.com/l/stride-ci-gate)
-- You get a licence key; put it in your repo secrets as `STRIDE_LICENSE_KEY` and pass it as `license-key:` above. Verification is **offline** (Ed25519 signature checked in the binary) — no phone-home, no licence server, nothing to go down at 3am. The key is stripped from your test command's environment.
-- Licence keys are minted manually and emailed within 24 hours of purchase (Gumroad's built-in keys are not used — your key is an offline-verifiable `stride1.…` token).
-- Support: ross.buckley@icloud.com — async email, best effort, **no SLA**. This is a small, sharp tool, priced like one.
-
-**Ask your manager to expense it** (copy-paste for Slack):
-> Can I expense £99/year for STRIDE ci-gate? It fails PRs that introduce Postgres N+1 query waterfalls — the ORM/AI-generated kind that pass tests and review, then hammer prod.
-> One flat team price, no per-seat maths, runs entirely in our CI with zero network egress: https://buckleyross.gumroad.com/l/stride-ci-gate
-> Cheaper than one incident, and free to trial on a public repo first.
-
-## Also in this repo: the STRIDE proxy & audit
-
-The same binary includes the open-source core (Apache-2.0, never licence-checked): `stride proxy`, a PostgreSQL wire-protocol proxy that collapses N+1 waterfalls at runtime, and `stride audit`, a passive tap that reports what collapsing would save. Details below.
-
----
-
-## The STRIDE proxy in detail
-
-**Problem.** ORMs turn one endpoint into hundreds of sequential round trips (`1 parent + N children + N×M grandchildren`).
-At cloud database RTTs (≈2 ms Multi-AZ), latency is dominated by round trips, not query execution.
-Fixing it means rewriting data-access code across every service, and new N+1s keep shipping.
-
-STRIDE is a single-binary PostgreSQL wire-protocol (pgwire v3) proxy. It detects N+1 waterfalls on the wire, speculatively
-fetches the remaining children in one `CROSS JOIN LATERAL unnest($1)` batch, and serves the following child queries
-from a per-connection, write-barrier-invalidated micro-buffer. No application, ORM or schema changes. Results are
-byte-identical to querying PostgreSQL directly; anything STRIDE cannot prove safe is forwarded untouched (fail closed).
-
-```text
-client ──pgwire──▶ STRIDE ──pgwire (optional TLS)──▶ PostgreSQL
-                   │ AST purity gate (sqlparser) → lineage ring → slow-start batch window → LATERAL batch
-                   └ micro-buffer: per connection, flushed on any write / DDL / SET / set_config / tx-state change
-```
-
-## Measured results
-
-All numbers below are from the final verification run of `./scripts/prove_benchmark.sh` on one Apple M5 laptop
-(10 cores: 4P+6E), PostgreSQL 17.10 (Homebrew), with client, STRIDE and PostgreSQL co-located. For 2 ms RTT, the
-baseline goes through a zero-rewrite `stride audit` tap with the *same* `--sim-rtt-ms 2` as STRIDE, so both sides pay
-identical network cost. Each endpoint renders 50 orders → items → products → top-3 shipping events; every response is
-compared byte-for-byte (JSON / SHA-256) against vanilla. Row C was re-measured on v1.0.2, which changed how audit
-savings are attributed; the other rows are the v1.0.0 run.
-
-| Benchmark | Client | Queries / request | p50 vanilla → STRIDE | p50 speedup | p99 speedup | Gate |
-|---|---|---|---|---|---|---|
-| A1 0 ms RTT | Go pgx/v5 | 351.0 → 4.0 | 12.78 → 7.62 ms | 1.68x | 2.77x | pass |
-| A2 0 ms RTT | SQLAlchemy 2 + psycopg 3 | 351.0 → 4.0 | 30.00 → 31.02 ms | 0.97x | 0.80x | pass (reduction gate only) |
-| B1 2 ms RTT | SQLAlchemy 2 + psycopg 3 | 351.0 → 4.0 | 1378.39 → 44.16 ms | 31.21x | 24.29x | pass |
-| B2 2 ms RTT | Go pgx/v5 | 351.0 → 4.0 | 1248.82 → 26.63 ms | 46.90x | 31.10x | pass |
-| C audit | SQLAlchemy (10 users) | 3510 observed → 87 projected | — | — | — | pass |
-| D 32 workers, 0 ms | Go pgx/v5 | 351.0 → 4.9 | 38.90 → 61.64 ms | 0.63x | 3.51x | **fail** (throughput 1.49x < 3.0x, p50 < 1.5x) |
-
-What this shows, honestly:
-
-- **STRIDE wins where round trips cost something.** At 2 ms RTT, 98.9% of round trips disappear and endpoints get 24–47x faster.
-- **At 0 ms on localhost the gain is small or negative** for a Python client. The ORM's own per-query CPU dominates, and a
-  loopback round trip is nearly free.
-- **Benchmark D fails its gates on this machine.** Measured CPU split during the STRIDE phase: Go client ≈4.1 cores,
-  STRIDE ≈1.7, PostgreSQL ≈1. The co-located client alone costs ≈23 µs/query against ≈71 µs/query total for vanilla,
-  which caps the throughput ratio near 3x even with a zero-cost proxy and database. STRIDE does flatten tail latency
-  (p99 3.51x better) because vanilla's PostgreSQL backends are starved unevenly.
-
-### Plan preservation (`EXPLAIN (FORMAT JSON)`)
-
-The batch keeps the per-key index path the original query used:
-
-```text
-$ stride rewrite --sql "SELECT id, product_id, qty, price_cents FROM order_items WHERE order_id = 1501 ORDER BY id" --keys 1501,1502,1503
-SELECT __stride_k.__stride_idx, __stride_sub.* FROM unnest(ARRAY[1501, 1502, 1503]::bigint[]) WITH ORDINALITY AS __stride_k(__stride_val, __stride_idx)
-CROSS JOIN LATERAL (SELECT id, product_id, qty, price_cents FROM order_items WHERE order_id = __stride_k.__stride_val ORDER BY id) AS __stride_sub
-ORDER BY __stride_k.__stride_idx
-
-EXPLAIN (FORMAT JSON) plan tree:
-Nested Loop
-  Function Scan
-  Sort
-    Index Scan using idx_order_items_order_id on order_items
-```
-
-## 20-second playground
-
-```bash
-docker compose up --build --abort-on-container-exit --exit-code-from demo
-```
-
-```bash
-docker compose down -v
-```
-
-The stack runs:
-- `postgres` (17-alpine, seeded on first boot from `scripts/seed.sql`)
-- `baseline` (`stride audit`, zero rewrite, 2 ms RTT)
-- `stride` (`stride proxy`, 2 ms RTT, exposed on `127.0.0.1:6432` / `127.0.0.1:9432`)
-- `demo`, which runs the unmodified SQLAlchemy endpoint from `tests/orm_benchmark.py` through all three. It prints query collapse, the JSON identity check and the p50 speedup, and exits non-zero if responses differ.
-
-The first `--build` compiles STRIDE in Docker, which takes minutes. "20 seconds" is the demo run itself; run natively
-against the same services it took 8.8 s (5 users, 351 → 4 queries per request, 29.1x p50). The Docker stack was validated
-with `docker compose config`, but has not been run end to end in this release's verification: the Docker daemon was not
-available on the verification machine.
-
-## Build
-
-```bash
-cargo build --release
-```
-
-Produces `target/release/stride` and `target/release/stride-keygen`. Requires Rust ≥ 1.85 (edition 2024). TLS uses
-rustls (aws-lc-rs, which needs a C toolchain and cmake).
-
-## `stride proxy`
-
-```bash
-stride proxy --listen 0.0.0.0:6432 --upstream db.internal:5432 --metrics-listen 127.0.0.1:9432
-```
-
-| Flag | Default | Purpose |
-|---|---|---|
-| `--isolation burst\|tx-only` | `burst` | `burst`: speculate outside aborted transactions; `tx-only`: speculate only inside explicit transactions |
-| `--burst-gap-ms` | 15 | idle gap after which the micro-buffer is flushed (bounds cross-connection staleness) |
-| `--pgbouncer-compat` | off | zero named backend statements/portals: every batch is `Parse("")→Bind→Execute→Sync` (PgBouncer < 1.21 / RDS Proxy transaction pooling) |
-| `--inline-limit-max` | 1024 | bound `LIMIT $N` values `1..=N` are inlined as literals into a dedicated `__stride_b_*_l<n>` statement (per-connection LRU of 32, evicted statements closed upstream); `0` disables |
-| `--upstream-tls` | `disable` | `disable\|prefer\|require\|verify-ca\|verify-full`, with `--upstream-ca`, `--upstream-sni` |
-| `--tls-cert/--tls-key` | — | frontend TLS (answers `SSLRequest` with `S`) |
-| `--drain-timeout-ms` | 5000 | graceful drain budget on SIGINT/SIGTERM |
-| `--control-token` / `STRIDE_CONTROL_TOKEN` | unset | bearer token required for `POST /control/*` |
-| `--sim-rtt-ms` | 0 | inject upstream RTT (benchmarks only) |
-
-### Production operations
-
-| Endpoint / signal | Behavior |
-|---|---|
-| `GET /metrics` | JSON counters (frontend/backend/batch/buffer hits, stage timings, chains, `operations`, `quarantined_templates_total`) |
-| `GET /healthz` | 200 while the process is alive |
-| `GET /readyz` | 200; **503** once draining |
-| `POST /control/passthrough?enabled=true\|false` | live fail-open kill-switch: at the next turn boundary every connection flushes its micro-buffer and lineage and forwards traffic without batching or synthetic replies; no socket is dropped. `false` resumes collapsing on the same connections |
-| `SIGUSR1` | toggles the same kill-switch |
-| `GET /control/quarantine`, `POST /control/quarantine/reset` | circuit breaker state: a template whose batch rewrite fails 3 consecutive times (backend error or schema mismatch) is quarantined process-wide to plain passthrough |
-| `SIGINT` / `SIGTERM` | stop accepting (new connections refused), `/readyz` → 503, wait up to `--drain-timeout-ms` for in-flight turns to reach `ReadyForQuery`, refuse further turns with `57P01`, print the receipt, exit 0 |
-
-Bind the metrics/control listener to a private interface or set `--control-token`; `/control/*` changes behavior.
-
-## `stride audit` and the executive report
-
-Passive mode: every query is forwarded unmodified, and STRIDE reports what collapsing *would* do.
-
-```bash
-stride audit --listen 0.0.0.0:6432 --upstream db.internal:5432 \
-  --html-out stride-audit.html --json-out stride-audit.json --est-rtt-ms 2.0
-```
-
-On shutdown it writes a single-file HTML report with no scripts, fonts or external URLs, so it is air-gap safe and
-print-ready, plus a JSON version. Both contain:
-- intercepted vs projected queries, collapse ratio and QPS reduction
-- latency saved at `--est-rtt-ms`
-- the top N+1 chains with formatted parent and child SQL plus the join key
-- savings estimates for RDS Multi-AZ (instance-class downsize heuristic) and Aurora Serverless v2
-
-Every Aurora input is a flag and is printed in the report: `--aurora-io-per-query`, `--aurora-io-usd-per-million` (0.20),
-`--aurora-acu-seconds-per-query`, `--aurora-acu-hour-usd`, `--production-qps`. They are projections from observed traffic,
-not billing data.
-
-## `stride ci-gate`: block N+1 regressions in CI
-
-```bash
-stride ci-gate --upstream 127.0.0.1:5432 --max-n1-chains 0 \
-  --markdown-out n1-report.md --junit-out n1-junit.xml --json-out n1-report.json --html-out n1-report.html \
-  -- pytest -q
-```
-
-- Starts a passive audit tap on an ephemeral localhost port. The test command gets `STRIDE_HOST`, `STRIDE_PORT`,
-  `STRIDE_ADDR` and `STRIDE_METRICS_URL`, and an existing `DATABASE_URL` is rewritten (URL or `key=value` form) to the tap.
-  Export `DATABASE_URL` in the environment; a `DATABASE_URL=… cmd` prefix inside the test command would bypass the tap.
-- If your app reads `DB_HOST`/`DB_PORT` instead of `DATABASE_URL` (common in Django), point the port at the tap:
-  `stride ci-gate … -- sh -c 'DB_PORT=$STRIDE_PORT exec python manage.py test'`
-- Policies: `--max-n1-chains` (default 0), `--max-eliminated-queries`, `--max-amplification`. Amplification for a chain
-  is child queries issued ÷ child queries STRIDE would need.
-  Only chains where batching saves a round trip count, so test data needs at least 3 parent rows to reveal an N+1.
-- Exit codes:
-  - `0` pass
-  - `2` N+1 policy violation
-  - the test command's own exit code if the tests fail
-  - `3` license error
-  - `4` internal error
-- Reports name the exact parent SQL, child SQL, join key (`orders.id -> order_items.order_id`), amplification and queries eliminated.
-
-GitHub Actions (composite action at the repo root, `action.yml`, for Marketplace eligibility; `action/action.yml`
-is kept in sync for the legacy path). It downloads the prebuilt Linux binary from the matching GitHub Release
-(checksum-verified; falls back to building from source if the download is unavailable, or use `stride-bin` for your
-own binary), appends the Markdown report to `$GITHUB_STEP_SUMMARY`, and on private repositories passes
-`--require-license`:
+Replace your test step with this:
 
 ```yaml
 - uses: rossbuckley/stride@v1.0.2
   env:
-    DATABASE_URL: postgresql://postgres@127.0.0.1:5432/app_test
+    DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
-    upstream: 127.0.0.1:5432
-    test-command: pytest -q
-    max-n1-chains: "0"
-    license-key: ${{ secrets.STRIDE_LICENSE_KEY }}
+    upstream: "127.0.0.1:5432"
+    test-command: "pytest -q"
+    license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
 ```
 
-## Licensing
+STRIDE points `DATABASE_URL` at the tap, runs your tests, and adds the report to the job summary. On Linux x86-64 runners it downloads a prebuilt, checksummed binary. Other runners build it from source, which needs a Rust toolchain.
 
-The core (`proxy`, `audit`, `rewrite`) is Apache-2.0 and never checks a license or nags. `ci-gate` is **free for
-local runs and public repositories**, and requires a licence key (£99/team/year, see Pricing above) on **private
-CI repositories** — detected from the GitHub event payload, or forced anywhere with `--require-license`. A supplied
-key (`--license-key` or `STRIDE_LICENSE_KEY`) is verified offline against the Ed25519 public key embedded in the binary
-(there is no runtime override); when a key is required it must carry the `ci_gate` feature.
-Forged, tampered or expired keys are rejected with exit 3. The key is stripped from the test command's environment.
+<details>
+<summary><b>Full workflow with a PostgreSQL service</b> (copy, paste, adjust the install step)</summary>
 
-- Token format: `stride1.<base64url(payload)>.<base64url(sig)>`
-- Payload: `{"tier":"pro"|"enterprise","org":…,"exp":<unix>,"features":["ci_gate","html_report","enterprise_ha"]}`
+```yaml
+name: tests
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+
+      - uses: rossbuckley/stride@v1.0.2
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
+        with:
+          upstream: "127.0.0.1:5432"
+          test-command: "pytest -q"
+          license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
+```
+
+</details>
+
+### Django, or any app that reads `DB_HOST` / `DB_PORT`
+
+If your settings don't use `DATABASE_URL`, pass the tap's port instead:
+
+```yaml
+- uses: rossbuckley/stride@v1.0.2
+  env:
+    DB_HOST: "127.0.0.1"
+  with:
+    upstream: "127.0.0.1:5432"
+    test-command: "DB_PORT=$STRIDE_PORT python manage.py test"
+    license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
+```
+
+## What a failure looks like
+
+This is the unedited report from v1.0.2 for [`lazy_n1_test.py`](tests/ci_gate_fixtures/lazy_n1_test.py), a test that passes while running 51 queries. The build exits `2`.
+
+````markdown
+## ❌ STRIDE N+1 Gate: FAIL: N+1 policy violation
+
+`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.0.2
+
+| Policy | Limit | Observed | Result |
+|---|---:|---:|:---:|
+| `max-n1-chains` | 0 | 1 | **FAIL** |
+
+**51 queries intercepted → 5 with STRIDE** (46 eliminated, 10.20x collapse, 90.2% fewer backend round trips; ~92.0 ms saved at 2.0 ms RTT).
+
+### Detected N+1 waterfall chains
+
+#### Chain 1: `orders.id -> order_items.order_id` — **violates policy**
+50 child queries for one parent result → 4 with STRIDE (3 batched) — **12.5x amplification**, 46 round trips eliminated
+
+Parent:
+```sql
+SELECT id
+FROM orders
+WHERE user_id = $1
+ORDER BY id
+LIMIT 50
+```
+Child (executed once per parent row):
+```sql
+SELECT id, product_id, qty
+FROM order_items
+WHERE order_id = $1
+ORDER BY id
+```
+
+_Fix: eager-load the child relation (e.g. `selectinload` / `includes` / `Preload`) or fetch children with `WHERE order_id = ANY($1)` once per parent result._
+````
+
+The same result is written as JUnit XML, JSON and a self-contained HTML page. The file paths are available as step outputs.
+
+## Already have N+1s?
+
+STRIDE enforces a ceiling. It doesn't compare your branch with `main`. If your suite has 12 chains today, start there so the build is green, then lower the number as you fix them:
+
+```yaml
+max-n1-chains: "12" # then 11, 10, … 0
+```
+
+Because it is a count, fixing one chain and adding another keeps the build green until you lower the ceiling. At `0`, the default, every detected chain fails the build.
+
+## Tested on real suites
+
+We ran v1.0.2 against two open-source projects, unmodified and then with N+1s planted in their code:
+
+| Project | Stack | Tests passing behind STRIDE | False positives | Planted N+1s caught |
+|---|---|---:|---:|---:|
+| [healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 | 0 | 2 of 2 |
+| [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLModel / SQLAlchemy, psycopg 3 | 58 of 58 | 0 | 1 of 1 |
+
+No test broke and there were no wire errors. The planted N+1s were a role-named foreign key (`api_check.id -> api_ping.owner_id`), the same lookup below a `UNION` parent query, and a lazy many-to-one (`item.owner_id -> user.id`). For two of the three we also added a few rows to the test data, to reach the 3-row minimum below. These projects are not affiliated with STRIDE.
+
+## Limits
+
+- **PostgreSQL only.**
+- **Your tests have to exercise the loop with at least 3 different parent rows.** With one or two rows, batching saves nothing, so STRIDE reports nothing.
+- **Slow loops are missed.** If your code spends about 15 ms or more on each row between queries, the chain is not reported. On the command line, `--burst-gap-ms 1000` raises that limit. The GitHub Action doesn't have this setting yet.
+- **Loops that also write are missed.** A write on the same connection between the reads resets detection, because those reads can't safely be batched.
+- **Large, query-heavy suites run slower.** The healthchecks suite (about 56,000 queries) took roughly 45% longer behind STRIDE, measured on v1.0.1 on a laptop. The FastAPI suite showed no measurable change.
+- **Projected savings can shift by a query or two between runs** on a busy machine, so prefer `max-n1-chains` over exact query budgets.
+
+## Configuration
+
+| Action input | CLI flag | Default | Purpose |
+|---|---|---|---|
+| `upstream` | `--upstream` | required (CLI: `127.0.0.1:5432`) | PostgreSQL `host:port` your tests normally use |
+| `test-command` | after `--` | required | command to run behind the tap |
+| `max-n1-chains` | `--max-n1-chains` | `0` | N+1 chains allowed |
+| `max-eliminated-queries` | `--max-eliminated-queries` | unlimited | redundant queries allowed |
+| `max-amplification` | `--max-amplification` | unlimited | child queries issued ÷ child queries needed, per chain |
+| `license-key` | `--license-key` | — | required on private repositories |
+| `report-dir` | `--markdown-out`, `--junit-out`, `--json-out`, `--html-out` | `$RUNNER_TEMP/stride-n1` | where reports are written |
+
+Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. Set `DATABASE_URL` in `env:` as shown above. Setting it inside `test-command` would bypass the tap.
+
+**Check your first report.** If it says `0 queries intercepted`, your tests did not go through the tap, and the gate passed without checking anything.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | tests passed, policy passed |
+| `2` | tests passed, N+1 policy violated |
+| `3` | licence error |
+| `4` | internal error |
+| other | your test command failed; its own exit code is kept |
+
+## Run it locally or in other CI
+
+Local runs are free and need no key. Download the Linux binary from [Releases](https://github.com/rossbuckley/stride/releases/latest), or build it (Rust, a C toolchain and cmake):
 
 ```bash
-stride-keygen keypair --out signing.key
+cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.0.2 stride-cli
 ```
 
 ```bash
-stride-keygen mint --signing-key signing.key --tier pro --org "Acme" --days 365
+stride ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
 ```
 
-```bash
-stride license status --license-key "$TOKEN"
-```
+## Pricing
 
-## Supported drivers & protocol coverage
+- **Free** for local runs and public repositories, with the full gate and full reports.
+- **£99 per team per year** for private repositories. One flat price, no per-seat maths: [buy on Gumroad](https://buckleyross.gumroad.com/l/stride-ci-gate).
+- Your licence key is emailed within 24 hours of purchase. Gumroad's own keys are not used; yours starts with `stride1.`
+- Support is by email at ross.buckley@icloud.com: best effort, **no SLA**. This is a small, sharp tool, priced like one.
 
-Verified bit-for-bit by `./scripts/prove_drivers.sh`:
-- psycopg 3 (text and binary)
-- node-postgres
-- pgx/v5 (CacheStatement and DescribeExec, binary)
-- SQLAlchemy 2 (via psycopg, in the benchmarks and the adversarial suite)
+Save the key as a repository secret named `STRIDE_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. STRIDE removes the key from your test command's environment.
 
-The following pass through without batching:
-- Simple and Extended Query, named and unnamed statements
-- pipelined `Parse/Bind/Describe/Execute/Sync`
-- `COPY IN/OUT`
-- `LISTEN/NOTIFY` (forwarded while idle)
-- cancel requests
-- SCRAM / MD5 / trust auth
+**Ask your manager to expense it** (copy and paste for Slack):
+> Can I expense £99/year for STRIDE ci-gate? It fails builds when our tests show a Postgres N+1, the ORM/AI-generated kind that passes tests and review, then hammers prod.
+> One flat team price, and it runs entirely in our own CI, so no queries or schemas leave it: https://buckleyross.gumroad.com/l/stride-ci-gate
+> It's free on public repos and locally, so we can try it first.
 
-## Known limitations & safety boundaries
+## Security
 
-- **Snapshot semantics.** A child row served from the micro-buffer reflects the snapshot of the batch statement that
-  fetched it. Under READ COMMITTED, a commit from *another* connection that lands mid-burst can be invisible to later
-  iterations that vanilla PostgreSQL would have seen. Writes on the *same* connection always flush, and
-  `--burst-gap-ms` bounds the window across connections. For strict semantics, use REPEATABLE READ / SERIALIZABLE
-  transactions with `--isolation tx-only`, which speculates only inside explicit transactions. A READ COMMITTED
-  transaction still has the intra-transaction window.
-- **Fail-closed purity gate.** Only single-statement pure `SELECT`s with a top-level equality key are batched. The
-  following are never rewritten:
-  - writes, DDL, `SELECT … FOR UPDATE`, `SELECT INTO`, multi-statements
-  - set operations, unsupported outer joins
-  - session-state functions (`set_config`, `current_setting`, `current_user`, …)
-  - built-in volatile functions (`random`, `clock_timestamp`, `nextval`, advisory locks, …)
+STRIDE runs inside your own runner. It has no telemetry and never phones home, and your queries don't leave the machine. See [SECURITY.md](SECURITY.md).
 
-  The volatile check is a denylist of built-ins: user-defined `VOLATILE` functions are not detected.
-- **RLS / multi-tenant.** `SET`, `RESET`, `set_config`, `DISCARD` and `DEALLOCATE` flush the micro-buffer and the lineage ring.
-- **Partial fetches** (`Execute` with `max_rows > 0`), cursors and portals spanning turns are passed through.
-- **`--pgbouncer-compat`** re-parses the batch SQL on every batch round trip (no plan reuse). It is correct, but costs
-  more planning time than named statements.
-- **`LIMIT` inlining** only applies to a bare `LIMIT $N` / `LIMIT $N::int` used once, with a bound value in `1..=1024`.
-  On this dataset it changes neither plan shape nor measured latency. `EXPLAIN ANALYZE` on executions 1–9 shows identical
-  Index Scan plans for parameterized and literal `LIMIT`. It is a guard for skewed data, not a speedup here.
-- **Circuit breaker** quarantine is process-wide and in-memory: it resets on restart or `POST /control/quarantine/reset`.
-- **0 ms localhost** gains are small (see A2, D). The value is proportional to RTT × eliminated round trips.
+## Also in this repo
 
-## Verification
-
-```bash
-./scripts/setup_pg.sh
-```
-
-```bash
-RUSTFLAGS="-D warnings" cargo test --workspace
-```
-
-```bash
-./scripts/prove_equivalence.sh
-```
-
-```bash
-./scripts/prove_drivers.sh
-```
-
-```bash
-./scripts/prove_benchmark.sh
-```
-
-`setup_pg.sh` seeds the local `stride` database. `prove_equivalence.sh` runs 20 adversarial differential tests against
-vanilla PostgreSQL plus a disposable TLS instance on :55433. `prove_drivers.sh` runs the 5 driver wire tests, and
-`prove_benchmark.sh` runs benchmarks A1–D.
+The same binary includes `stride proxy`, which collapses N+1s at runtime, and `stride audit`, which reports what that would save. Both are open source and never ask for a licence. Architecture, benchmarks and supported drivers are in [docs/PROXY.md](docs/PROXY.md).
 
 ## License
 

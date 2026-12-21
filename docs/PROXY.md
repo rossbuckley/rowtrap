@@ -1,0 +1,224 @@
+# STRIDE proxy and audit
+
+The open-source core of STRIDE (Apache-2.0, never licence-checked). If you only want to block N+1 regressions in CI,
+the [README](../README.md) is all you need.
+
+- [`stride proxy`](#stride-proxy) collapses N+1 waterfalls at runtime.
+- [`stride audit`](#stride-audit-and-the-executive-report) forwards everything unmodified and reports what collapsing would save.
+
+## How it works
+
+**Problem.** ORMs turn one endpoint into hundreds of sequential round trips (`1 parent + N children + N×M grandchildren`).
+At cloud database RTTs (≈2 ms Multi-AZ), latency is dominated by round trips, not query execution.
+Fixing it means rewriting data-access code across every service, and new N+1s keep shipping.
+
+STRIDE is a single-binary PostgreSQL wire-protocol (pgwire v3) proxy. It detects N+1 waterfalls on the wire, speculatively
+fetches the remaining children in one `CROSS JOIN LATERAL unnest($1)` batch, and serves the following child queries
+from a per-connection, write-barrier-invalidated micro-buffer. No application, ORM or schema changes. Results are
+byte-identical to querying PostgreSQL directly; anything STRIDE cannot prove safe is forwarded untouched (fail closed).
+
+```text
+client ──pgwire──▶ STRIDE ──pgwire (optional TLS)──▶ PostgreSQL
+                   │ AST purity gate (sqlparser) → lineage ring → slow-start batch window → LATERAL batch
+                   └ micro-buffer: per connection, flushed on any write / DDL / SET / set_config / tx-state change
+```
+
+## `stride proxy`
+
+```bash
+stride proxy --listen 0.0.0.0:6432 --upstream db.internal:5432 --metrics-listen 127.0.0.1:9432
+```
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--isolation burst\|tx-only` | `burst` | `burst`: speculate outside aborted transactions; `tx-only`: speculate only inside explicit transactions |
+| `--burst-gap-ms` | 15 | idle gap after which the micro-buffer is flushed (bounds cross-connection staleness) |
+| `--pgbouncer-compat` | off | zero named backend statements/portals: every batch is `Parse("")→Bind→Execute→Sync` (PgBouncer < 1.21 / RDS Proxy transaction pooling) |
+| `--inline-limit-max` | 1024 | bound `LIMIT $N` values `1..=N` are inlined as literals into a dedicated `__stride_b_*_l<n>` statement (per-connection LRU of 32, evicted statements closed upstream); `0` disables |
+| `--upstream-tls` | `disable` | `disable\|prefer\|require\|verify-ca\|verify-full`, with `--upstream-ca`, `--upstream-sni` |
+| `--tls-cert/--tls-key` | — | frontend TLS (answers `SSLRequest` with `S`) |
+| `--drain-timeout-ms` | 5000 | graceful drain budget on SIGINT/SIGTERM |
+| `--control-token` / `STRIDE_CONTROL_TOKEN` | unset | bearer token required for `POST /control/*` |
+| `--sim-rtt-ms` | 0 | inject upstream RTT (benchmarks only) |
+
+### Production operations
+
+| Endpoint / signal | Behavior |
+|---|---|
+| `GET /metrics` | JSON counters (frontend/backend/batch/buffer hits, stage timings, chains, `operations`, `quarantined_templates_total`) |
+| `GET /healthz` | 200 while the process is alive |
+| `GET /readyz` | 200; **503** once draining |
+| `POST /control/passthrough?enabled=true\|false` | live fail-open kill-switch: at the next turn boundary every connection flushes its micro-buffer and lineage and forwards traffic without batching or synthetic replies; no socket is dropped. `false` resumes collapsing on the same connections |
+| `SIGUSR1` | toggles the same kill-switch |
+| `GET /control/quarantine`, `POST /control/quarantine/reset` | circuit breaker state: a template whose batch rewrite fails 3 consecutive times (backend error or schema mismatch) is quarantined process-wide to plain passthrough |
+| `SIGINT` / `SIGTERM` | stop accepting (new connections refused), `/readyz` → 503, wait up to `--drain-timeout-ms` for in-flight turns to reach `ReadyForQuery`, refuse further turns with `57P01`, print the receipt, exit 0 |
+
+Bind the metrics/control listener to a private interface or set `--control-token`; `/control/*` changes behavior.
+
+## `stride audit` and the executive report
+
+Passive mode: every query is forwarded unmodified, and STRIDE reports what collapsing *would* do.
+
+```bash
+stride audit --listen 0.0.0.0:6432 --upstream db.internal:5432 \
+  --html-out stride-audit.html --json-out stride-audit.json --est-rtt-ms 2.0
+```
+
+On shutdown it writes a single-file HTML report with no scripts, fonts or external URLs, so it is air-gap safe and
+print-ready, plus a JSON version. Both contain:
+- intercepted vs projected queries, collapse ratio and QPS reduction
+- latency saved at `--est-rtt-ms`
+- the top N+1 chains with formatted parent and child SQL plus the join key
+- savings estimates for RDS Multi-AZ (instance-class downsize heuristic) and Aurora Serverless v2
+
+Every Aurora input is a flag and is printed in the report: `--aurora-io-per-query`, `--aurora-io-usd-per-million` (0.20),
+`--aurora-acu-seconds-per-query`, `--aurora-acu-hour-usd`, `--production-qps`. They are projections from observed traffic,
+not billing data.
+
+## Measured results
+
+All numbers below are from the final verification run of `./scripts/prove_benchmark.sh` on one Apple M5 laptop
+(10 cores: 4P+6E), PostgreSQL 17.10 (Homebrew), with client, STRIDE and PostgreSQL co-located. For 2 ms RTT, the
+baseline goes through a zero-rewrite `stride audit` tap with the *same* `--sim-rtt-ms 2` as STRIDE, so both sides pay
+identical network cost. Each endpoint renders 50 orders → items → products → top-3 shipping events; every response is
+compared byte-for-byte (JSON / SHA-256) against vanilla. Row C was re-measured on v1.0.2, which changed how audit
+savings are attributed; the other rows are the v1.0.0 run.
+
+| Benchmark | Client | Queries / request | p50 vanilla → STRIDE | p50 speedup | p99 speedup | Gate |
+|---|---|---|---|---|---|---|
+| A1 0 ms RTT | Go pgx/v5 | 351.0 → 4.0 | 12.78 → 7.62 ms | 1.68x | 2.77x | pass |
+| A2 0 ms RTT | SQLAlchemy 2 + psycopg 3 | 351.0 → 4.0 | 30.00 → 31.02 ms | 0.97x | 0.80x | pass (reduction gate only) |
+| B1 2 ms RTT | SQLAlchemy 2 + psycopg 3 | 351.0 → 4.0 | 1378.39 → 44.16 ms | 31.21x | 24.29x | pass |
+| B2 2 ms RTT | Go pgx/v5 | 351.0 → 4.0 | 1248.82 → 26.63 ms | 46.90x | 31.10x | pass |
+| C audit | SQLAlchemy (10 users) | 3510 observed → 87 projected | — | — | — | pass |
+| D 32 workers, 0 ms | Go pgx/v5 | 351.0 → 4.9 | 38.90 → 61.64 ms | 0.63x | 3.51x | **fail** (throughput 1.49x < 3.0x, p50 < 1.5x) |
+
+What this shows, honestly:
+
+- **STRIDE wins where round trips cost something.** At 2 ms RTT, 98.9% of round trips disappear and endpoints get 24–47x faster.
+- **At 0 ms on localhost the gain is small or negative** for a Python client. The ORM's own per-query CPU dominates, and a
+  loopback round trip is nearly free.
+- **Benchmark D fails its gates on this machine.** Measured CPU split during the STRIDE phase: Go client ≈4.1 cores,
+  STRIDE ≈1.7, PostgreSQL ≈1. The co-located client alone costs ≈23 µs/query against ≈71 µs/query total for vanilla,
+  which caps the throughput ratio near 3x even with a zero-cost proxy and database. STRIDE does flatten tail latency
+  (p99 3.51x better) because vanilla's PostgreSQL backends are starved unevenly.
+
+### Plan preservation (`EXPLAIN (FORMAT JSON)`)
+
+The batch keeps the per-key index path the original query used:
+
+```text
+$ stride rewrite --sql "SELECT id, product_id, qty, price_cents FROM order_items WHERE order_id = 1501 ORDER BY id" --keys 1501,1502,1503
+SELECT __stride_k.__stride_idx, __stride_sub.* FROM unnest(ARRAY[1501, 1502, 1503]::bigint[]) WITH ORDINALITY AS __stride_k(__stride_val, __stride_idx)
+CROSS JOIN LATERAL (SELECT id, product_id, qty, price_cents FROM order_items WHERE order_id = __stride_k.__stride_val ORDER BY id) AS __stride_sub
+ORDER BY __stride_k.__stride_idx
+
+EXPLAIN (FORMAT JSON) plan tree:
+Nested Loop
+  Function Scan
+  Sort
+    Index Scan using idx_order_items_order_id on order_items
+```
+
+## 20-second playground
+
+```bash
+docker compose up --build --abort-on-container-exit --exit-code-from demo
+```
+
+```bash
+docker compose down -v
+```
+
+The stack runs:
+- `postgres` (17-alpine, seeded on first boot from `scripts/seed.sql`)
+- `baseline` (`stride audit`, zero rewrite, 2 ms RTT)
+- `stride` (`stride proxy`, 2 ms RTT, exposed on `127.0.0.1:6432` / `127.0.0.1:9432`)
+- `demo`, which runs the unmodified SQLAlchemy endpoint from `tests/orm_benchmark.py` through all three. It prints query collapse, the JSON identity check and the p50 speedup, and exits non-zero if responses differ.
+
+The first `--build` compiles STRIDE in Docker, which takes minutes. "20 seconds" is the demo run itself. Both runs below
+used 5 users, and every response was byte-identical to direct PostgreSQL:
+
+| Run | Queries per request | p50 speedup | Demo time |
+|---|---|---|---|
+| This Docker stack, v1.0.2, on a laptop still busy from the build | 351 → 7.6 | 6.9x | 9.9 s |
+| Same services run natively, v1.0.0 | 351 → 4.0 | 29.1x | 8.8 s |
+
+## Supported drivers & protocol coverage
+
+Verified bit-for-bit by `./scripts/prove_drivers.sh`:
+- psycopg 3 (text and binary)
+- node-postgres
+- pgx/v5 (CacheStatement and DescribeExec, binary)
+- SQLAlchemy 2 (via psycopg, in the benchmarks and the adversarial suite)
+
+Batched when the statement is eligible (see the purity gate below):
+- Simple Query
+- Extended Query, with named or unnamed statements, sent as one `Parse/Bind/Describe/Execute/Sync` turn
+
+Forwarded without batching:
+- `COPY IN/OUT`
+- `LISTEN/NOTIFY` (forwarded while idle)
+- cancel requests
+- SCRAM / MD5 / trust authentication
+
+## Known limitations & safety boundaries
+
+- **Snapshot semantics.** A child row served from the micro-buffer reflects the snapshot of the batch statement that
+  fetched it. Under READ COMMITTED, a commit from *another* connection that lands mid-burst can be invisible to later
+  iterations that vanilla PostgreSQL would have seen. Writes on the *same* connection always flush, and
+  `--burst-gap-ms` bounds the window across connections. For strict semantics, use REPEATABLE READ / SERIALIZABLE
+  transactions with `--isolation tx-only`, which speculates only inside explicit transactions. A READ COMMITTED
+  transaction still has the intra-transaction window.
+- **Fail-closed purity gate.** Only single-statement pure `SELECT`s with a top-level equality key are batched. The
+  following are never rewritten:
+  - writes, DDL, `SELECT … FOR UPDATE`, `SELECT INTO`, multi-statements
+  - set operations, unsupported outer joins
+  - session-state functions (`set_config`, `current_setting`, `current_user`, …)
+  - built-in volatile functions (`random`, `clock_timestamp`, `nextval`, advisory locks, …)
+
+  The volatile check is a denylist of built-ins: user-defined `VOLATILE` functions are not detected.
+- **RLS / multi-tenant.** `SET`, `RESET`, `set_config`, `DISCARD` and `DEALLOCATE` flush the micro-buffer and the lineage ring.
+- **Partial fetches** (`Execute` with `max_rows > 0`), cursors and portals spanning turns are passed through.
+- **`--pgbouncer-compat`** re-parses the batch SQL on every batch round trip (no plan reuse). It is correct, but costs
+  more planning time than named statements.
+- **`LIMIT` inlining** only applies to a bare `LIMIT $N` / `LIMIT $N::int` used once, with a bound value in `1..=1024`.
+  On this dataset it changes neither plan shape nor measured latency. `EXPLAIN ANALYZE` on executions 1–9 shows identical
+  Index Scan plans for parameterized and literal `LIMIT`. It is a guard for skewed data, not a speedup here.
+- **Circuit breaker** quarantine is process-wide and in-memory: it resets on restart or `POST /control/quarantine/reset`.
+- **0 ms localhost** gains are small (see A2, D). The value is proportional to RTT × eliminated round trips.
+
+## Build
+
+```bash
+cargo build --release
+```
+
+Produces `target/release/stride` and `target/release/stride-keygen`. Requires Rust ≥ 1.85 (edition 2024). TLS uses
+rustls (aws-lc-rs, which needs a C toolchain and cmake).
+
+## Verification
+
+```bash
+./scripts/setup_pg.sh
+```
+
+```bash
+RUSTFLAGS="-D warnings" cargo test --workspace
+```
+
+```bash
+./scripts/prove_equivalence.sh
+```
+
+```bash
+./scripts/prove_drivers.sh
+```
+
+```bash
+./scripts/prove_benchmark.sh
+```
+
+`setup_pg.sh` seeds the local `stride` database. `prove_equivalence.sh` runs 20 adversarial differential tests against
+vanilla PostgreSQL plus a disposable TLS instance on :55433. `prove_drivers.sh` runs the 5 driver wire tests, and
+`prove_benchmark.sh` runs benchmarks A1–D.

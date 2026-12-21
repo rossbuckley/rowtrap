@@ -1,0 +1,88 @@
+name: smoke
+
+# Runs the *published* action the way a customer does: a known N+1 must fail the gate and an
+# eager-loaded version of the same endpoint must pass it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  published-action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: stride
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install psycopg and seed the database
+        run: |
+          pip install --quiet "psycopg[binary]==3.3.10"
+          psql "postgresql://postgres:postgres@127.0.0.1:5432/stride" -q -v ON_ERROR_STOP=1 -f scripts/seed.sql
+
+      - name: N+1 test (the gate is expected to fail this step)
+        id: lazy
+        continue-on-error: true
+        uses: rossbuckley/stride@v1.0.2
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+        with:
+          upstream: "127.0.0.1:5432"
+          test-command: "python tests/ci_gate_fixtures/lazy_n1_test.py"
+          report-dir: ${{ runner.temp }}/lazy
+
+      # Projected savings can shift by a query on a busy runner, so the exact figure is printed
+      # and only its lower bound is asserted (typically 51 -> 5, 46 eliminable).
+      - name: Assert the N+1 was caught with exit code 2
+        env:
+          OUTCOME: ${{ steps.lazy.outcome }}
+          EXIT_CODE: ${{ steps.lazy.outputs.exit-code }}
+        run: |
+          report="${RUNNER_TEMP}/lazy/n1-report.json"
+          jq -r '.audit | "\(.intercepted_queries) -> \(.projected_stride_queries), \(.queries_eliminated) eliminable, \(.chains | length) chain(s)"' "${report}"
+          echo "step outcome=${OUTCOME} exit-code=${EXIT_CODE}"
+          test "${OUTCOME}" = "failure"
+          test "${EXIT_CODE}" = "2"
+          jq -e '
+            .exit_code == 2 and .test_exit_code == 0
+            and .audit.intercepted_queries == 51
+            and .audit.queries_eliminated >= 40
+            and .audit.projected_stride_queries + .audit.queries_eliminated == 51
+            and [.audit.chains[].join_key] == ["orders.id -> order_items.order_id"]
+          ' "${report}"
+
+      - name: Eager-loaded test (must pass)
+        id: eager
+        uses: rossbuckley/stride@v1.0.2
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+        with:
+          upstream: "127.0.0.1:5432"
+          test-command: "python tests/ci_gate_fixtures/eager_test.py"
+          report-dir: ${{ runner.temp }}/eager
+
+      - name: Assert exit code 0, no chains, and that the prebuilt binary was used
+        env:
+          EXIT_CODE: ${{ steps.eager.outputs.exit-code }}
+        run: |
+          test "${EXIT_CODE}" = "0"
+          jq -e '.exit_code == 0 and .audit.chains == []' "${RUNNER_TEMP}/eager/n1-report.json"
+          "${RUNNER_TEMP}/stride-bin/stride" --version | grep -Fx "stride 1.0.2"
