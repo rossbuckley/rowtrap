@@ -27,10 +27,10 @@ That's it. The action downloads a prebuilt binary (no Rust compile on your PR), 
 |---|---:|---:|---|
 | `max-n1-chains` | 0 | 1 | **FAIL** |
 
-**51 queries intercepted → 2 with STRIDE** (49 eliminated, …)
+**51 queries intercepted → 5 projected with STRIDE** (46 eliminable)
 
 #### Chain 1: `orders.id -> order_items.order_id` — **violates policy**
-50 child queries for one parent result → 1 with STRIDE (1 batched) — **50.0x amplification**, 49 round trips eliminated
+1 N+1 chain detected — 46 of 51 queries eliminable by batching/eager-loading
 
 Parent:
 SELECT id FROM orders WHERE user_id = $1 ORDER BY id LIMIT 50
