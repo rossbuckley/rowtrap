@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/stride-wire",
+    "crates/stride-ast",
+    "crates/stride-engine",
+    "crates/stride-cli",
+    "crates/stride-license",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["STRIDE Authors"]
+
+[workspace.dependencies]
+base64 = "0.22"
+bytes = "1.9"
+clap = { version = "4.5", features = ["derive", "env"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"] }
+getrandom = "0.2"
+rustls = "0.23"
+rustls-pemfile = "2.2"
+rustls-pki-types = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sqlparser = { version = "0.53", features = ["visitor"] }
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-rustls = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+webpki-roots = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
