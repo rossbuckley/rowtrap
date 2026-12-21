@@ -1,0 +1,9 @@
+{
+  "name": "stride-node-pg-verification",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "pg": "^8.13.3"
+  }
+}
