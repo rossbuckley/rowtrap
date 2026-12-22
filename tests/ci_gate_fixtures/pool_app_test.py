@@ -213,6 +213,23 @@ def seconds_apart(s: Any) -> None:
     pool.spread(BOOKS, (1, 2, 3, 4, 5), (2, 3, 4))
 
 
+def busy_app(s: Any) -> None:
+    """One author's page is opened again and again. That must not keep the list of authors alive."""
+    pool = Pool(s, 4)
+    pool.run(1, "SELECT id FROM authors ORDER BY id LIMIT 5")
+    for i in range(10):
+        pool.run(1 + i % 4, "SELECT title FROM books WHERE author_id = %s", 1)
+        time.sleep(0.1)
+    pool.spread(BOOKS, (1, 2, 3, 4, 5), (2, 3, 4))
+
+
+def slow_loop(s: Any) -> None:
+    pool = Pool(s, 4)
+    for i, (author,) in enumerate(pool.run(1, "SELECT id FROM authors ORDER BY id LIMIT 6")):
+        pool.run(2 + i % 3, BOOKS, author)
+        time.sleep(0.15)
+
+
 def other_database(s: Any) -> None:
     pool, other = Pool(s, 1), Pool(s, 3, dbname=os.environ["OTHER_DB"])
     pool.run(1, "SELECT id FROM authors ORDER BY id LIMIT 5")

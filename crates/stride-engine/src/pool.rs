@@ -96,11 +96,12 @@ struct SharedParent {
     columns: Vec<SharedColumn>,
     bytes: usize,
     published_at: Instant,
-    /// Microseconds from `published_at` to the last lookup that matched.
+    /// Microseconds from `published_at` to the last lookup of any child query that matched.
     last_match_us: AtomicU64,
 }
 
 impl SharedParent {
+    /// Whether a loop over this result can start or may still be running.
     fn is_recent(&self, now: Instant, window: Duration) -> bool {
         let last = self.published_at + Duration::from_micros(self.last_match_us.load(Ordering::Relaxed));
         now.saturating_duration_since(last) <= window
@@ -137,10 +138,23 @@ pub enum OwnMatch {
 }
 
 /// One child query.
+#[derive(Clone, Copy)]
 pub struct PoolLookup<'a> {
     pub child: ChainChild<'a>,
     pub slot_id: usize,
     pub non_target_params_hash: u64,
+}
+
+impl PoolLookup<'_> {
+    fn burst_key(&self, parent: &PoolCandidate) -> BurstKey {
+        BurstKey {
+            child_hash: self.child.hash,
+            slot_id: self.slot_id,
+            non_target_params_hash: self.non_target_params_hash,
+            parent_seq: parent.seq,
+            parent_col: parent.col,
+        }
+    }
 }
 
 /// A parent on another connection that could explain a lookup.
@@ -405,7 +419,8 @@ impl PoolMember {
     /// Recent results that hold the key a lookup asks for and that its foreign key points to.
     ///
     /// If this connection has one itself, only that one counts.
-    pub fn candidates(&mut self, table: &str, column: &str, keys: &[CompactKey]) -> Vec<PoolCandidate> {
+    pub fn candidates(&mut self, lookup: &PoolLookup<'_>, keys: &[CompactKey]) -> Vec<PoolCandidate> {
+        let (table, column) = (lookup.child.table, lookup.child.column);
         let now = Instant::now();
         let mut found = Vec::new();
         let child_hash = fast_hash64(&format!("{table}.{column}"));
@@ -460,10 +475,30 @@ impl PoolMember {
             }));
         }
         drop(ring);
+        self.drop_finished(&mut found, lookup, now);
         if found.iter().any(|c| c.parent.conn_id == self.conn_id) {
             found.retain(|c| c.parent.conn_id == self.conn_id);
         }
         found
+    }
+
+    /// Drops parents that only other child queries still match: this one has to follow its parent, or
+    /// its own previous lookup, within the window.
+    fn drop_finished(&self, found: &mut Vec<PoolCandidate>, lookup: &PoolLookup<'_>, now: Instant) {
+        let window = self.index.window;
+        let just_read = |c: &PoolCandidate| now.saturating_duration_since(c.parent.published_at) <= window;
+        if found.iter().all(just_read) {
+            return;
+        }
+        let Ok(bursts) = self.index.shard(lookup.child.hash).lock() else {
+            return;
+        };
+        found.retain(|c| {
+            just_read(c)
+                || bursts
+                    .get(&lookup.burst_key(c))
+                    .is_some_and(|b| now.saturating_duration_since(b.last_at) <= window)
+        });
     }
 
     /// Whether any candidate comes from another connection.
@@ -509,13 +544,7 @@ impl PoolMember {
 
         let mut added = Vec::with_capacity(candidates.len());
         for c in candidates {
-            let burst_key = BurstKey {
-                child_hash: lookup.child.hash,
-                slot_id: lookup.slot_id,
-                non_target_params_hash: lookup.non_target_params_hash,
-                parent_seq: c.seq,
-                parent_col: c.col,
-            };
+            let burst_key = lookup.burst_key(c);
             let burst = bursts
                 .entry(burst_key.clone())
                 .or_insert_with(|| Burst::new(c.parent.clone(), now));
@@ -631,8 +660,6 @@ mod tests {
         /// A child query, sent and matched the way the session does it.
         fn child(&self, conn: &mut PoolMember, table: &str, column: &str, key: i64) {
             conn.next_turn();
-            let keys = [CompactKey::Int(key)];
-            let found = conn.candidates(table, column, &keys);
             let sql = format!("SELECT 'secret' FROM {table} WHERE {column} = {key}");
             let template = format!("SELECT 'secret' FROM {table} WHERE {column} = __STRIDE_KEY__");
             let child = ChainChild {
@@ -643,6 +670,7 @@ mod tests {
                 column,
             };
             let lookup = PoolLookup { child, slot_id: 0, non_target_params_hash: 0 };
+            let found = conn.candidates(&lookup, &[CompactKey::Int(key)]);
             conn.observe(&lookup, &found, OwnMatch::None, &self.telemetry);
         }
 
@@ -765,6 +793,25 @@ mod tests {
             run.child(if id % 2 == 0 { &mut b } else { &mut c }, "books", "author_id", id);
         }
         assert!(run.chains().is_empty());
+    }
+
+    #[test]
+    fn other_child_queries_do_not_keep_a_parent_alive() {
+        let run = Run::new(Duration::from_millis(300));
+        let [a, mut b, mut c] = run.conns();
+        parent(&a, "p", "authors", 1..=5);
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(80));
+            run.child(&mut b, "books", "author_id", 1);
+        }
+        for id in 1..=5 {
+            run.child(if id % 2 == 0 { &mut b } else { &mut c }, "awards", "author_id", id);
+        }
+        assert!(run.chains().is_empty(), "{:?}", run.parents());
+        // The loop that has been running since the parent query is still followed.
+        run.child(&mut c, "books", "author_id", 2);
+        run.child(&mut b, "books", "author_id", 3);
+        assert_eq!(run.parents(), ["authors"]);
     }
 
     #[test]

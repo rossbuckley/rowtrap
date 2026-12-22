@@ -336,6 +336,20 @@ enum BatchExecOutcome {
     PermanentFallback,
 }
 
+fn pool_lookup<'a>(analyzed: &'a AnalyzedSelect, cand: &'a ExtractedSlotCandidate<'_>) -> PoolLookup<'a> {
+    PoolLookup {
+        child: ChainChild {
+            hash: cand.slot.template_hash,
+            template_sql: &cand.slot.template_sql,
+            sql: &analyzed.original_sql,
+            table: &analyzed.primary_table,
+            column: &cand.slot.column_name,
+        },
+        slot_id: cand.slot.slot_id,
+        non_target_params_hash: cand.non_target_params_hash,
+    }
+}
+
 /// Resolves a validated small positive `LIMIT` parameter for batch statement specialization.
 /// Returns `(limit_value, position_in_other_params)`.
 fn resolve_inline_limit(
@@ -1441,12 +1455,12 @@ impl ConnectionSession {
             return (Vec::new(), false);
         };
         let keys = cand.keys_slice();
-        let (table, column) = (&analyzed.primary_table, &cand.slot.column_name);
-        let found = pool.candidates(table, column, &keys);
+        let lookup = pool_lookup(analyzed, cand);
+        let found = pool.candidates(&lookup, &keys);
         let overruled = pool.any_elsewhere(&found)
             && self
                 .detector
-                .own_parent_tier(table, column, &keys)
+                .own_parent_tier(lookup.child.table, lookup.child.column, &keys)
                 .is_some_and(|tier| pool.names_parent(&found, tier));
         (found, overruled)
     }
@@ -1459,18 +1473,7 @@ impl ConnectionSession {
         own: OwnMatch,
     ) {
         if let Some(pool) = &self.pool {
-            let lookup = PoolLookup {
-                child: ChainChild {
-                    hash: cand.slot.template_hash,
-                    template_sql: &cand.slot.template_sql,
-                    sql: &analyzed.original_sql,
-                    table: &analyzed.primary_table,
-                    column: &cand.slot.column_name,
-                },
-                slot_id: cand.slot.slot_id,
-                non_target_params_hash: cand.non_target_params_hash,
-            };
-            pool.observe(&lookup, candidates, own, &self.telemetry);
+            pool.observe(&pool_lookup(analyzed, cand), candidates, own, &self.telemetry);
         }
     }
 

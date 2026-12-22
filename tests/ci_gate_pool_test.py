@@ -122,6 +122,7 @@ def test_pooled_n1_is_found() -> None:
         ("self-referencing key: the children of each row", "tree_down", "categories.id -> categories.parent_id", 5),
         ("self-referencing key: the parent of each row", "tree_up", "categories.parent_id -> categories.id", 5),
         ("one connection re-reading its own rows by id", "reread_single", "accounts.id -> accounts.id", None),
+        ("a loop that takes longer than the time limit", "slow_loop", AUTHORS, 6),
         ("all children on a second connection while the first waits", "held", AUTHORS, 6),
         ("the first connection moving on does not undo the finding", "held_then_busy", AUTHORS, None),
         ("a new connection for every query", "reconnect", AUTHORS, None),
@@ -140,6 +141,7 @@ def test_no_false_positives() -> None:
         ("requests that re-read rows listed under an alias", "reread_alias"),
         ("requests that all use a second connection", "reread_held"),
         ("a parent query 1 second earlier", "seconds_apart"),
+        ("a parent query 1 second earlier, matched by other queries since", "busy_app"),
         ("a parent query in another database", "other_database"),
     )
 
