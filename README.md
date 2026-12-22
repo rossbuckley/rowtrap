@@ -2,25 +2,27 @@
 
 [![smoke](https://github.com/rossbuckley/stride/actions/workflows/smoke.yml/badge.svg?branch=main)](https://github.com/rossbuckley/stride/actions/workflows/smoke.yml)
 
-![STRIDE terminal demo](stride-terminal.gif)
-
-**Your tests pass, the review looks fine, and production Postgres falls over anyway. STRIDE fails the build first.**
-
-STRIDE runs your existing tests and migrations behind a passive PostgreSQL tap and checks the real traffic for three things:
+**STRIDE runs your existing tests behind a PostgreSQL wire-protocol tap, and fails the build when the real queries would hurt production.** It is a single binary, written in Rust, for CI and for local use by you or your coding agent.
 
 | Check | What it catches | Default |
 |---|---|---|
-| **N+1 queries** | one query for 50 orders, then one more per order for its items | on |
+| **N+1 queries** | one query for 50 orders, then one more per order, even when a connection pool spreads the loop out | on |
 | **Unbounded `SELECT`s** | a query with no `LIMIT` that returns 1,000 rows or more | on |
-| **Dangerous migration locks** | `CREATE INDEX` without `CONCURRENTLY`, and other DDL that blocks a live table | opt-in |
+| **Dangerous migration locks** | `CREATE INDEX` without `CONCURRENTLY`, and other DDL that blocks a live table | [opt-in](#check-your-migrations) |
 
-Each failure shows the SQL, with values hidden, and says how to fix it. There is no ORM plugin, nothing to change in your code, and no extra queries against your database. STRIDE makes **no outbound requests**: there is no STRIDE server to send anything to.
+**The gate runs in CI and local dev only, never in front of production.** It makes **no outbound requests** and has no telemetry. It forwards your tests' queries unchanged and sends none of its own.
 
-[Quick start](#quick-start) · [Migrations](#check-your-migrations) · [Coding agents](#self-healing-loop-for-claude-code--cursor-grok-build) · [Example failures](#what-a-failure-looks-like) · [Existing problems](#already-have-problems) · [Tested on real suites](#tested-on-real-suites) · [Limits](#limits) · [Pricing](#pricing) · [Security](SECURITY.md)
+**It reads the wire, not your code,** so there is no plugin and nothing to change in your app. Tested with Go (`pgxpool`), Node (`pg`, Prisma) and Python (Django, SQLAlchemy / FastAPI).
+
+**Free** locally and on public repositories. Private repositories: **$499 per organisation per year**, flat.
+
+[Quick start](#quick-start) · [Existing problems](#already-have-problems) · [Migrations](#check-your-migrations) · [Coding agents](#claude-code-and-cursor-grok-build) · [Test results](#tested-on-real-suites) · [Limits](#limits) · [FAQ](docs/FAQ.md) · [Pricing](#pricing) · [Security](SECURITY.md)
+
+![STRIDE terminal demo](stride-terminal.gif)
 
 ## Quick start
 
-Replace your test step with this:
+**In GitHub Actions,** replace your test step with this:
 
 ```yaml
 - uses: rossbuckley/stride@v1.2.0
@@ -28,9 +30,32 @@ Replace your test step with this:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
     upstream: "127.0.0.1:5432"
-    test-command: "pytest -q"
+    test-command: "npm test"
     license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
 ```
+
+| Your stack | `test-command` |
+|---|---|
+| Node | `npm test` |
+| Go | `go test -p 1 ./...` (`-p 1` because packages that share a test database [shouldn't run in parallel](#limits)) |
+| Python | `pytest -q` |
+| Django, or any app that reads `DB_PORT` | [see below](#django-or-any-app-that-reads-db_host--db_port) |
+
+**On your machine,** [install the binary](#run-it-locally-or-in-other-ci), then:
+
+```bash
+DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app_test stride ci-gate -- npm test
+```
+
+**On an older codebase, start with a baseline.** Record today's findings once, commit the file, and only new ones fail the build:
+
+```bash
+DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app_test stride ci-gate --write-baseline .stride-baseline.json -- npm test
+```
+
+Then add `baseline: .stride-baseline.json` to the action. [How baselines work](#already-have-problems).
+
+### How the action works
 
 STRIDE points `DATABASE_URL` at the tap, runs your tests, and adds the report to the job summary. On x86-64 Linux it downloads a prebuilt static binary, which also runs on older distributions and Alpine, and stops if the checksum can't be verified. (In a container job the action needs `bash` and `curl`.) Other runners build it from source, which needs a Rust toolchain.
 
@@ -110,11 +135,15 @@ It flags `CREATE INDEX` and `DROP INDEX` without `CONCURRENTLY`, `FOREIGN KEY` a
 
 **Start from a database that already has your main branch's schema**, so that the new migrations are checked against tables your app already uses. A table created earlier in the same run is exempt, because no deployed code can be using it yet. If you replay your full history on an empty database, that is every table: the step passes, but it has checked nothing. The report says how many statements were exempt.
 
-## Self-Healing Loop for Claude Code & Cursor (Grok Build)
+## Claude Code and Cursor (Grok Build)
 
-Coding agents write N+1s that pass every test. Give yours the [STRIDE skill](skills/stride-gate/SKILL.md): after it changes database code, it runs your tests behind STRIDE, reads the findings, fixes the cause and runs again until the result is clean. An optional hook runs the check even if the agent forgets.
+An optional hook runs your tests behind STRIDE when the agent finishes a turn that changed database code. If a check fails:
 
-Local agent runs are free and need no licence key. STRIDE makes no outbound requests. Setup for Claude Code, Cursor, Codex CLI and Gemini CLI is in [docs/AGENTS.md](docs/AGENTS.md).
+1. The agent gets the findings: the SQL with its values hidden, the join key or lock, and how to fix it. In Claude Code the hook exits `2`. In Cursor it sends a follow-up message.
+2. The agent changes the query or the migration.
+3. The [STRIDE skill](skills/stride-gate/SKILL.md) tells it to run the gate again until it exits `0`, before you review the diff.
+
+The hook can't trap the agent in a loop: it steps in once per turn in Claude Code, and at most 5 times in Cursor. It also refuses a baseline with uncommitted changes, so an agent can't quietly add its own N+1 to the list. Agent runs are free and need no licence key. Setup, including Codex CLI and Gemini CLI: [docs/AGENTS.md](docs/AGENTS.md).
 
 ## What a failure looks like
 
@@ -189,39 +218,30 @@ The same results are written as JUnit XML, JSON and a self-contained HTML page. 
 
 ## Already have problems?
 
-Record them once, and STRIDE fails only on new ones. *(New in v1.2.0.)*
+Write a baseline from your **whole** test suite with `--write-baseline`, commit it, and pass it to the action as `baseline` ([commands](#quick-start)). Needs v1.2.0 or later.
 
-**1. Write a baseline** from your whole test suite, and commit it:
-
-```bash
-stride ci-gate --write-baseline .stride-baseline.json -- pytest -q
-```
-
-**2. Use it in CI:**
-
-```yaml
-baseline: .stride-baseline.json
-```
-
-From then on, every N+1 and unbounded `SELECT` that isn't in the file fails the build, even if you fixed another one in the same pull request. The report counts what was suppressed, and lists entries that didn't fire. If those are fixed, write the baseline again, so they can't come back unnoticed.
+Every N+1 and unbounded `SELECT` that isn't in the file fails the build, even if you fixed another one in the same pull request. The report counts what was suppressed, and lists entries that didn't fire. If those are fixed, write the baseline again, so they can't come back unnoticed.
 
 - **Test data doesn't matter.** An entry is the shape of a query, not how often it ran or how many rows it returned. If you change the query itself, it counts as new.
 - **No values in the file.** It holds table and column names and SQL with every literal replaced by `?`: no comments, times or local paths. It is sorted, so diffs are easy to review. Check them like code: adding an entry silences a finding.
 - **It can't fail quietly.** A missing, invalid or hand-edited baseline stops the build with exit code `4`, before your tests run.
 - **Migration locks are never baselined.**
 
-You can also set a ceiling with `max-n1-chains`, but that is only a count: fixing one chain and adding another keeps the build green. If an existing export legitimately returns many rows, you can raise `max-unbounded-rows`, or set it to `"0"` to turn that check off.
+If an existing export legitimately returns many rows, you can raise `max-unbounded-rows`, or set it to `"0"` to turn that check off.
 
 ## Tested on real suites
 
-We ran v1.1.1 against two open-source projects, with the default settings, unmodified and then with N+1s planted in their code:
+Unmodified open-source projects, with the default settings:
 
-| Project | Stack | Tests passing behind STRIDE | False positives | Planted N+1s caught |
-|---|---|---:|---:|---:|
-| [healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 | 0 | 2 of 2 |
-| [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLModel / SQLAlchemy, psycopg 3 | 58 of 58 | 0 | 1 of 1 |
+| Project | Stack | Tests | Queries | N+1 chains reported |
+|---|---|---:|---:|---|
+| [healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 pass | 56,317 | 0 in each of 3 runs |
+| [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLAlchemy, psycopg 3 | 58 of 58 pass | 581 | 0 |
+| [Umami](https://github.com/umami-software/umami) API suite | Next.js, Prisma | 278 of 279 pass; the other also fails without STRIDE | about 4,980 | 0 in 11 of 12 runs; [one false positive](docs/FAQ.md#will-it-spam-our-ci-with-false-positives) in the other |
 
-No test broke and there were no wire errors. The planted N+1s were a role-named foreign key (`api_check.id -> api_ping.owner_id`), the same lookup below a `UNION` parent query, and a lazy many-to-one (`item.owner_id -> user.id`). For two of the three we also added a few rows to the test data, to reach the 3-row minimum below. "False positives" covers both default checks, N+1 and unbounded `SELECT`. These projects are not affiliated with STRIDE.
+Healthchecks and FastAPI ran on the published v1.2.0 binary, and Umami on a build of the same Rust code. No unbounded `SELECT`s were reported. These projects are not affiliated with STRIDE.
+
+A clean result means little if the gate can't fail, so [this repository's smoke test](.github/workflows/smoke.yml) checks that the published action still blocks an N+1, an unbounded `SELECT` and five unsafe migration statements.
 
 ## Limits
 
@@ -241,7 +261,7 @@ No test broke and there were no wire errors. The planted N+1s were a role-named 
 - **N+1: loops that also write are missed.** A write on the same connection between the reads resets detection, because those reads can't safely be batched. Across connections, writes don't reset it, so such a loop can be reported.
 - **Unbounded `SELECT`: your test data has to reach the threshold.** STRIDE counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
 - **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. STRIDE can't know how big your production table is, so it also flags changes that would be quick on a small one.
-- **Large, query-heavy suites run slower.** The healthchecks suite (about 56,000 queries) took roughly 45% longer behind STRIDE, measured on v1.0.1 on a laptop. The FastAPI suite showed no measurable change. Matching across connections (from v1.2.0) lowered throughput by a further 10% or so in a stress test with 32 busy connections.
+- **Query-heavy suites run slower.** The healthchecks suite (56,317 queries) took about 19% longer behind STRIDE: 12.9 s instead of 10.8 s, the average of three runs each on an Apple M5 laptop.
 - **Plain connections only.** The tap doesn't offer TLS to your tests, so `sslmode=require` in `DATABASE_URL` fails, with a hint. Use `sslmode=disable` for this step.
 - **Reports list at most 500 unbounded `SELECT`s and 500 migration statements.** If there are more, the report says so and gives the total.
 - **Projected savings can shift by a query or two between runs** on a busy machine, so prefer `max-n1-chains` over exact query budgets.
@@ -301,12 +321,11 @@ stride ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
 
 **Free:** local runs, Claude Code and Cursor (Grok Build) agent runs, and public repositories. You get the full gate and full reports, with no licence key.
 
-- **Private-repo CI gate: $499/org/year** (+ applicable tax; one-time annual payment, no auto-renewal; Stripe checkout billed by Crucible Governance). One flat price covers unlimited private repositories. [Buy with Stripe](https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00). You get an offline Ed25519 licence key by email, an automatic PDF invoice from Stripe, and support by email at ross.buckley@icloud.com: best effort, no SLA.
-  Keys usually arrive within a few hours (24 hours at most). **Try it first:** email ross.buckley@icloud.com for a free 14-day evaluation key for your private repos. If you buy and STRIDE doesn't work on your stack, you get a full refund within 14 days.
-- **Active production proxy (early access): $249/month per cluster.** `stride proxy` in this repo is open source (Apache-2.0) and free to run yourself: see [docs/PROXY.md](docs/PROXY.md). It rewrites N+1 queries as they run, with no application code changes. Early access is for the upcoming **commercial production sidecar**: a 14-day read-only shadow-mode ROI report, fail-open guardrails and commercial support. Email ross.buckley@icloud.com to join.
-- **OEM / engine licensing.** The underlying `pgwire` v3 engine, written in Rust, is available for commercial OEM licensing.
+**Private repositories in CI: $499/org/year** (+ applicable tax; one-time annual payment, no auto-renewal; Stripe checkout billed by Crucible Governance). One flat price covers unlimited private repositories and people. [Buy with Stripe](https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00). You get an offline Ed25519 licence key by email, an automatic PDF invoice from Stripe, and support by email at ross.buckley@icloud.com: best effort, no SLA.
 
-Your CI licence key starts with `stride1.` Save it as a repository secret named `STRIDE_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. STRIDE removes the key from your test command's environment, though other processes on the same runner could still read it ([details](SECURITY.md#licence-key)).
+Keys usually arrive within a few hours (24 hours at most). **Try it first:** email ross.buckley@icloud.com for a free 14-day evaluation key for your private repos. If you buy and STRIDE doesn't work on your stack, you get a full refund within 14 days.
+
+Your CI licence key starts with `stride1.` Save it as a repository secret named `STRIDE_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. [Why pay, if the code is Apache-2.0?](docs/FAQ.md#why-pay-499-if-the-code-is-apache-20-and-there-is-no-licence-server) STRIDE removes the key from your test command's environment, though other processes on the same runner could still read it ([details](SECURITY.md#licence-key)).
 
 **Ask your manager to expense it** (copy and paste for Slack):
 > Can I expense $499/year for STRIDE? It fails builds on Postgres problems that pass tests and review, then hurt prod: N+1 queries, unbounded SELECTs and migrations that lock live tables.
@@ -326,8 +345,13 @@ gh attestation verify stride-macos-arm64.tar.gz --repo rossbuckley/stride
 
 ## Also in this repo
 
-The same binary includes `stride proxy`, which collapses N+1s at runtime, and `stride audit`, which reports what that would save. Both are open source and never ask for a licence. Architecture, benchmarks and supported drivers are in [docs/PROXY.md](docs/PROXY.md).
+The same binary includes two other commands that can sit in front of a live database, but only if you deploy them there yourself. `ci-gate` never rewrites a query. Both are open source and never ask for a licence; architecture, benchmarks and supported drivers are in [docs/PROXY.md](docs/PROXY.md).
+
+- `stride proxy` collapses N+1s at runtime, with no application code changes. A **commercial production sidecar** is in early access at **$249/month per cluster**: a 14-day read-only shadow-mode ROI report, fail-open guardrails and commercial support. Email ross.buckley@icloud.com to join.
+- `stride audit` forwards every query unchanged, and reports what the proxy would save.
+
+The `pgwire` v3 engine, written in Rust, is also available for commercial OEM licensing.
 
 ## License
 
-Apache License 2.0, see [LICENSE](LICENSE).
+Apache License 2.0 for everything in this repository, licence check included. See [LICENSE](LICENSE).
