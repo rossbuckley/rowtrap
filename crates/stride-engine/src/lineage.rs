@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use stride_wire::{
 };
 
 use crate::buffer::{BufferKey, MicroBuffer};
+use crate::telemetry::chain_parent_key;
 
 pub const MAX_LINEAGE_SOURCES: usize = 64;
 pub const MAX_LINEAGE_ROWS_PER_SOURCE: usize = 4096;
@@ -124,6 +126,93 @@ pub struct MatchedParentRef {
     pub parent_col_name: Arc<str>,
 }
 
+/// Names one parent query column in the reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentLabel {
+    pub sql: Arc<str>,
+    pub table: Arc<str>,
+    pub column: Arc<str>,
+}
+
+/// What one burst has added to a chain's record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Contribution {
+    pub observed: u64,
+    pub batches: u64,
+    pub prefetched: u64,
+    pub eliminated: u64,
+    pub prefetch_hits: u64,
+}
+
+impl std::ops::AddAssign for Contribution {
+    fn add_assign(&mut self, other: Self) {
+        self.observed += other.observed;
+        self.batches += other.batches;
+        self.prefetched += other.prefetched;
+        self.eliminated += other.eliminated;
+        self.prefetch_hits += other.prefetch_hits;
+    }
+}
+
+impl std::ops::Sub for Contribution {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self {
+            observed: self.observed.saturating_sub(other.observed),
+            batches: self.batches.saturating_sub(other.batches),
+            prefetched: self.prefetched.saturating_sub(other.prefetched),
+            eliminated: self.eliminated.saturating_sub(other.eliminated),
+            prefetch_hits: self.prefetch_hits.saturating_sub(other.prefetch_hits),
+        }
+    }
+}
+
+/// A burst turned out to belong to another parent than the one it was first credited to.
+#[derive(Debug, Clone)]
+pub struct Reattribution {
+    pub template_hash: u64,
+    pub from: ParentLabel,
+    pub to: ParentLabel,
+    pub amounts: Contribution,
+}
+
+/// A parent column that could explain a burst.
+#[derive(Debug)]
+struct BurstCandidate {
+    source_id: u64,
+    col_pos: usize,
+    /// How many of the burst's distinct keys this column holds.
+    covered: usize,
+    /// The FK column and the table end in the same word (`group_id`, `ipam_fhrpgroup`).
+    hint: bool,
+}
+
+/// Audit mode: consecutive lookups of one child query, and every parent that could explain them.
+/// Which parent it was only shows once several keys are known.
+#[derive(Debug)]
+struct AuditBurst {
+    tier: u8,
+    keys: HashSet<CompactKey>,
+    newest_source_id: u64,
+    candidates: Vec<BurstCandidate>,
+    label: ParentLabel,
+    relabelled: bool,
+    amounts: Contribution,
+}
+
+/// Bursts tracked per connection. They are dropped at every burst gap and write anyway.
+const MAX_AUDIT_BURSTS: usize = 512;
+/// A better-fitting parent only beats a more recent one if at most this many results lie between
+/// them: a small table read long ago fits by coincidence.
+const FIT_NEIGHBOURS: u64 = 8;
+
+/// Whether `older` explains a burst of `covered` keys better than the more recent `newer` does:
+/// all of its keys were looked up, but fewer than half of the other's.
+pub(crate) fn fits_better(covered: usize, older_keys: usize, newer_keys: usize) -> bool {
+    covered >= older_keys && covered * 2 < newer_keys
+}
+
 pub struct MissedSlotQuery<'a> {
     pub template_hash: u64,
     pub slot_id: usize,
@@ -148,6 +237,9 @@ pub struct WaterfallDetector {
     pending_demotions: u64,
     child_source_links: HashMap<(u64, u64), u64>,
     blacklisted_templates: HashSet<u64>,
+    /// Audit mode only: (child template, slot, other parameters) -> its current burst.
+    audit_bursts: HashMap<(u64, usize, u64), AuditBurst>,
+    reattributions: Vec<Reattribution>,
 }
 
 impl Default for WaterfallDetector {
@@ -167,7 +259,173 @@ impl WaterfallDetector {
             pending_demotions: 0,
             child_source_links: HashMap::new(),
             blacklisted_templates: HashSet::new(),
+            audit_bursts: HashMap::new(),
+            reattributions: Vec::new(),
         }
+    }
+
+    /// Findings to move to another parent since the last call.
+    pub fn take_reattributions(&mut self) -> Vec<Reattribution> {
+        std::mem::take(&mut self.reattributions)
+    }
+
+    /// How strongly this connection's own results explain a child lookup, or `None` if they don't.
+    pub(crate) fn own_parent_tier(
+        &self,
+        child_table: &str,
+        slot_col_name: &str,
+        candidate_keys: &[CompactKey],
+    ) -> Option<u8> {
+        self.find_parent(child_table, slot_col_name, candidate_keys, true)
+            .map(|(.., tier)| tier)
+    }
+
+    /// Audit mode: a lookup hit a prefetched key. Returns the chain to credit if the burst was
+    /// moved to another parent after its batch was recorded.
+    pub fn audit_prefetch_hit(
+        &mut self,
+        template_hash: u64,
+        slot_id: usize,
+        non_target_params_hash: u64,
+    ) -> Option<u64> {
+        let burst = self
+            .audit_bursts
+            .get_mut(&(template_hash, slot_id, non_target_params_hash))
+            .filter(|b| b.amounts.batches > 0)?;
+        burst.amounts.observed += 1;
+        burst.amounts.eliminated += 1;
+        burst.amounts.prefetch_hits += 1;
+        burst
+            .relabelled
+            .then(|| chain_parent_key(&burst.label.sql, &burst.label.column))
+    }
+
+    /// Audit mode: names the parent that explains the current burst best, given the parent that
+    /// [`find_parent`](Self::find_parent) chose for this key alone.
+    ///
+    /// Only role-named keys (`owner_id`, `assigned_object_id`) are weighed again: they fit any
+    /// table's `id`. A key that spells out its table has already been matched by name.
+    fn attribute_burst(
+        &mut self,
+        burst_key: (u64, usize, u64),
+        child_table: &str,
+        slot_col_name: &str,
+        key: &CompactKey,
+        (src_idx, col_pos, tier): (usize, usize, u8),
+    ) -> ParentLabel {
+        let chosen = self.label(src_idx, col_pos);
+        if tier > AFFINITY_ROLE {
+            return chosen;
+        }
+        let sources = &self.sources;
+        // Every column of the same tier that holds `key`, in results after `after`.
+        let holding = |after: u64| {
+            sources
+                .iter()
+                .rev()
+                .take_while(move |s| s.source_id > after)
+                .flat_map(|s| s.columns.iter().enumerate().map(move |(pos, col)| (s, pos, col)))
+                .filter(|(s, _, col)| {
+                    col.first_pos.contains_key(key)
+                        && fk_affinity_tier(&s.table_name, &col.col_name, child_table, slot_col_name)
+                            == tier
+                })
+                .map(|(s, col_pos, _)| (s.source_id, col_pos, name_hint(slot_col_name, &s.table_name)))
+        };
+        let column = |c: &BurstCandidate| source_by_id(sources, c.source_id).map(|s| &s.columns[c.col_pos]);
+        let newest_source_id = sources.back().map_or(0, |s| s.source_id);
+
+        // Continue the burst if one parent can still explain all of it.
+        let continued = self.audit_bursts.get_mut(&burst_key).is_some_and(|burst| {
+            let joining: Vec<_> = holding(burst.newest_source_id).collect();
+            let repeated = burst.keys.contains(key);
+            if burst.tier != tier || (repeated && !joining.is_empty()) {
+                return false;
+            }
+            burst.newest_source_id = newest_source_id;
+            burst.candidates.retain(|c| column(c).is_some());
+            if !repeated && burst.keys.len() < MAX_LINEAGE_ROWS_PER_SOURCE {
+                burst.keys.insert(key.clone());
+                for c in &mut burst.candidates {
+                    let holds = source_by_id(sources, c.source_id)
+                        .is_some_and(|s| s.columns[c.col_pos].first_pos.contains_key(key));
+                    c.covered += usize::from(holds);
+                }
+            }
+            for (source_id, col_pos, hint) in joining {
+                let mut c = BurstCandidate { source_id, col_pos, covered: 0, hint };
+                c.covered = column(&c).map_or(0, |col| {
+                    burst.keys.iter().filter(|k| col.first_pos.contains_key(*k)).count()
+                });
+                burst.candidates.push(c);
+            }
+            burst.candidates.iter().any(|c| c.covered >= burst.keys.len())
+        });
+        if !continued {
+            let candidates = holding(0)
+                .map(|(source_id, col_pos, hint)| BurstCandidate { source_id, col_pos, covered: 1, hint })
+                .collect();
+            if self.audit_bursts.len() >= MAX_AUDIT_BURSTS {
+                self.audit_bursts.clear();
+            }
+            self.audit_bursts.insert(
+                burst_key,
+                AuditBurst {
+                    tier,
+                    keys: HashSet::from([key.clone()]),
+                    newest_source_id,
+                    candidates,
+                    label: chosen.clone(),
+                    relabelled: false,
+                    amounts: Contribution::default(),
+                },
+            );
+        }
+
+        let Some(burst) = self.audit_bursts.get_mut(&burst_key) else {
+            return chosen;
+        };
+        // Most recent first, then by column: the order in which candidates win a draw.
+        burst
+            .candidates
+            .sort_by(|a, b| b.source_id.cmp(&a.source_id).then(a.col_pos.cmp(&b.col_pos)));
+        let distinct = |c: &BurstCandidate| column(c).map_or(0, |col| col.first_pos.len());
+        let best = burst.candidates.iter().reduce(|best, c| {
+            let wins = match c.covered.cmp(&best.covered) {
+                Ordering::Greater => true,
+                Ordering::Less => false,
+                Ordering::Equal if c.source_id == best.source_id => false,
+                Ordering::Equal if c.hint != best.hint => c.hint,
+                Ordering::Equal => {
+                    best.source_id - c.source_id <= FIT_NEIGHBOURS
+                        && fits_better(c.covered, distinct(c), distinct(best))
+                }
+            };
+            if wins { c } else { best }
+        });
+        let label = best
+            .and_then(|c| {
+                let source = source_by_id(sources, c.source_id)?;
+                Some(source.label(c.col_pos))
+            })
+            .unwrap_or(chosen);
+        if label != burst.label {
+            let from = std::mem::replace(&mut burst.label, label.clone());
+            burst.relabelled = true;
+            if burst.amounts != Contribution::default() {
+                self.reattributions.push(Reattribution {
+                    template_hash: burst_key.0,
+                    from,
+                    to: label.clone(),
+                    amounts: burst.amounts,
+                });
+            }
+        }
+        label
+    }
+
+    fn label(&self, src_idx: usize, col_pos: usize) -> ParentLabel {
+        self.sources[src_idx].label(col_pos)
     }
 
     #[inline]
@@ -178,6 +436,7 @@ impl WaterfallDetector {
     /// Closes all active open batch windows (e.g., on burst-gap flush or MVCC barrier),
     /// applying TCP Reno multiplicative decrease (`ssthresh = (ssthresh / 2).max(8)`) to any under-utilized window.
     pub fn close_all_open_windows(&mut self) {
+        self.audit_bursts.clear();
         let mut demotions = 0u64;
         for state in self.edges.values_mut() {
             if finalize_edge_window(state, &mut self.proven_ssthresh) {
@@ -368,12 +627,23 @@ impl WaterfallDetector {
         key: &CompactKey,
         is_audit_mode: bool,
     ) -> Option<MatchedParentRef> {
-        let (src_idx, col_pos, _) = self.find_parent(
+        let (src_idx, col_pos, _, tier) = self.find_parent(
             child_table,
             slot_col_name,
             std::slice::from_ref(key),
             is_audit_mode,
         )?;
+        let label = if is_audit_mode {
+            self.attribute_burst(
+                (template_hash, slot_id, non_target_params_hash),
+                child_table,
+                slot_col_name,
+                key,
+                (src_idx, col_pos, tier),
+            )
+        } else {
+            self.label(src_idx, col_pos)
+        };
         let source = &self.sources[src_idx];
         let col = &source.columns[col_pos];
         let structural_key = StructuralLineageKey {
@@ -406,8 +676,8 @@ impl WaterfallDetector {
         }
         Some(MatchedParentRef {
             parent_source_id: source.source_id,
-            parent_sql: source.origin_sql.clone(),
-            parent_col_name: col.col_name.clone(),
+            parent_sql: label.sql,
+            parent_col_name: label.column,
         })
     }
 
@@ -423,7 +693,7 @@ impl WaterfallDetector {
         slot_col_name: &str,
         candidate_keys: &[CompactKey],
         is_audit_mode: bool,
-    ) -> Option<(usize, usize, CompactKey)> {
+    ) -> Option<(usize, usize, CompactKey, u8)> {
         let min_tier = if is_audit_mode {
             AFFINITY_LOOSE
         } else {
@@ -464,7 +734,7 @@ impl WaterfallDetector {
         {
             return None;
         }
-        Some((src_idx, col_pos, key.clone()))
+        Some((src_idx, col_pos, key.clone(), tier))
     }
 
     pub fn evaluate_miss_for_slot(
@@ -480,13 +750,25 @@ impl WaterfallDetector {
             return (None, None, None);
         }
 
-        let Some((src_idx, col_pos, matched_key)) = self.find_parent(
+        let Some((src_idx, col_pos, matched_key, tier)) = self.find_parent(
             q.child_table,
             q.slot_col_name,
             q.candidate_keys,
             q.is_audit_mode,
         ) else {
             return (None, None, None);
+        };
+        let burst_key = (q.template_hash, q.slot_id, q.non_target_params_hash);
+        let label = if q.is_audit_mode {
+            self.attribute_burst(
+                burst_key,
+                q.child_table,
+                q.slot_col_name,
+                &matched_key,
+                (src_idx, col_pos, tier),
+            )
+        } else {
+            self.label(src_idx, col_pos)
         };
         let parent_source_id = self.sources[src_idx].source_id;
 
@@ -511,9 +793,6 @@ impl WaterfallDetector {
         };
 
         let is_child_stream = self.sources[src_idx].is_child_waterfall_stream;
-        let parent_sql_snapshot = self.sources[src_idx].origin_sql.clone();
-        let parent_col_snapshot = self.sources[src_idx].columns[col_pos].col_name.clone();
-        let parent_table_snapshot = self.sources[src_idx].table_name.clone();
 
         let (seen_count, window, consumed_audit_credit, has_distinct_keys) = {
             let state = self.edges.entry(edge_key).or_insert_with(|| {
@@ -540,13 +819,14 @@ impl WaterfallDetector {
         };
 
         if consumed_audit_credit {
+            let _ = self.audit_prefetch_hit(q.template_hash, q.slot_id, q.non_target_params_hash);
             return (
                 None,
                 Some((parent_source_id, matched_key)),
                 Some(MatchedParentRef {
                     parent_source_id,
-                    parent_sql: parent_sql_snapshot,
-                    parent_col_name: parent_col_snapshot,
+                    parent_sql: label.sql,
+                    parent_col_name: label.column,
                 }),
             );
         }
@@ -638,17 +918,41 @@ impl WaterfallDetector {
                 .insert((q.template_hash, q.slot_id), edge_key);
         }
 
+        if let Some(burst) = self.audit_bursts.get_mut(&burst_key).filter(|_| q.is_audit_mode) {
+            burst.amounts.observed += 1;
+            burst.amounts.batches += 1;
+            burst.amounts.prefetched += batch_keys.len() as u64;
+        }
+
         let plan = BatchPlan {
             parent_source_id,
-            parent_sql: parent_sql_snapshot,
-            parent_table: parent_table_snapshot,
-            parent_col_name: parent_col_snapshot,
+            parent_sql: label.sql,
+            parent_table: label.table,
+            parent_col_name: label.column,
             slot_id: q.slot_id,
             family: key_family,
             batch_keys,
         };
         (Some(plan), Some((parent_source_id, matched_key)), None)
     }
+}
+
+impl LineageSource {
+    fn label(&self, col_pos: usize) -> ParentLabel {
+        ParentLabel {
+            sql: self.origin_sql.clone(),
+            table: self.table_name.clone(),
+            column: self.columns[col_pos].col_name.clone(),
+        }
+    }
+}
+
+/// Sources are stored in the order of their ids.
+fn source_by_id(sources: &VecDeque<LineageSource>, source_id: u64) -> Option<&LineageSource> {
+    sources
+        .binary_search_by_key(&source_id, |s| s.source_id)
+        .ok()
+        .map(|i| &sources[i])
 }
 
 #[inline]
@@ -735,7 +1039,7 @@ fn append_rows_to_source(source: &mut LineageSource, data_rows: &[Bytes]) {
     }
 }
 
-fn extract_primary_table_name(sql: &str) -> String {
+pub(crate) fn extract_primary_table_name(sql: &str) -> String {
     let mut tokens = sql.split_whitespace();
     while let Some(tok) = tokens.next() {
         if tok.eq_ignore_ascii_case("from") {
@@ -758,21 +1062,21 @@ fn extract_primary_table_name(sql: &str) -> String {
 /// parent column.
 ///
 /// FK column names the parent table: `orders.id -> order_items.order_id`.
-const AFFINITY_EXACT: u8 = 6;
+pub(crate) const AFFINITY_EXACT: u8 = 6;
 /// FK column names the parent table minus a prefix: `api_check.id -> api_flip.check_id`.
-const AFFINITY_PREFIXED: u8 = 5;
+pub(crate) const AFFINITY_PREFIXED: u8 = 5;
 /// Both sides carry the same FK: `order_items.order_id -> shipping_events.order_id`.
 const AFFINITY_SHARED: u8 = 4;
 /// FK named after its role: `api_check.id -> api_ping.owner_id`, `item.owner_id -> user.id`.
-const AFFINITY_ROLE: u8 = 3;
+pub(crate) const AFFINITY_ROLE: u8 = 3;
 /// Self-table lookups (trees, re-reads by primary key) and FKs without an underscore (`authorId`).
-const AFFINITY_LOOSE: u8 = 2;
+pub(crate) const AFFINITY_LOOSE: u8 = 2;
 /// The columns do not look like a key pair (`products.stock -> orders.id`).
 const AFFINITY_WEAK: u8 = 1;
 /// Known mismatch: two different entities' ids.
 const AFFINITY_NONE: u8 = 0;
 
-fn fk_affinity_tier(
+pub(crate) fn fk_affinity_tier(
     parent_table: &str,
     parent_col: &str,
     child_table: &str,
@@ -830,6 +1134,14 @@ fn fk_affinity_tier(
             })
             .unwrap_or(AFFINITY_WEAK),
     }
+}
+
+/// Whether a role-named FK and a table end in the same word, although that word is only part of the
+/// table's last one: `group_id` and `ipam_fhrpgroup`. Too weak to be a match by itself.
+fn name_hint(child_col: &str, parent_table: &str) -> bool {
+    let col = child_col.to_ascii_lowercase();
+    let word = col.strip_suffix("_id").unwrap_or(&col).rsplit('_').next().unwrap_or("");
+    word.len() >= 4 && singular_forms(&parent_table.to_ascii_lowercase()).iter().any(|t| t.ends_with(word))
 }
 
 /// `strip_key_suffix("user_uuid", "uuid") == Some("user")`.
@@ -1151,6 +1463,101 @@ mod tests {
         let plans = child_lookups(&mut d, "api_ping", "owner_id", &[1, 2], true);
         assert_eq!(plans.len(), 1);
         assert_eq!(&*plans[0].parent_table, "api_check");
+    }
+
+    /// Runs the lookups in audit mode and returns the parent credited last, plus the moves.
+    fn credited(d: &mut WaterfallDetector, child_col: &str, keys: &[i64]) -> (String, Vec<Reattribution>) {
+        let plans = child_lookups(d, "ipam_ipaddress", child_col, keys, true);
+        let moves = d.take_reattributions();
+        let label = moves.last().map(|m| m.to.table.clone());
+        (label.unwrap_or_else(|| plans.last().expect("a chain").parent_table.clone()).to_string(), moves)
+    }
+
+    #[test]
+    fn test_small_id_collisions_are_credited_to_the_parent_that_fits() {
+        let few: Vec<i64> = (1..=5).collect();
+        let many: Vec<i64> = (1..=40).collect();
+        // (unrelated ids, unrelated table read last, FK column)
+        for (ids, last, col) in [
+            (&few, false, "assigned_object_id"),
+            (&many, false, "assigned_object_id"),
+            (&many, true, "assigned_object_id"),
+            (&few, true, "group_id"),
+        ] {
+            let mut d = WaterfallDetector::new();
+            if !last {
+                record_ids(&mut d, "dcim_interface", "id", ids);
+            }
+            record_ids(&mut d, "ipam_fhrpgroup", "id", &few);
+            if last {
+                record_ids(&mut d, "dcim_interface", "id", ids);
+            }
+            assert_eq!(credited(&mut d, col, &few).0, "ipam_fhrpgroup", "{} ids, last={last}, {col}", ids.len());
+        }
+    }
+
+    #[test]
+    fn test_recency_decides_when_nothing_else_does() {
+        // Both tables fit and the column names neither: the most recent one, as before.
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "ipam_fhrpgroup", "id", &[1, 2, 3]);
+        record_ids(&mut d, "dcim_interface", "id", &[1, 2, 3]);
+        let (parent, moves) = credited(&mut d, "assigned_object_id", &[1, 2, 3]);
+        assert_eq!((parent.as_str(), moves.len()), ("dcim_interface", 0));
+
+        // A loop that stops early must not be credited to a small table read long ago.
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "tags", "id", &[1, 2, 3]);
+        for i in 0..FIT_NEIGHBOURS as i64 {
+            record_ids(&mut d, &format!("other_{i}"), "id", &[900 + i]);
+        }
+        record_ids(&mut d, "dcim_interface", "id", &(1..=40).collect::<Vec<_>>());
+        assert_eq!(credited(&mut d, "assigned_object_id", &[1, 2, 3]).0, "dcim_interface");
+    }
+
+    #[test]
+    fn test_one_burst_is_not_split_between_two_parents() {
+        // `dcim_interface` holds the first keys only, so it cannot be the parent of the loop.
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "ipam_fhrpgroup", "id", &[1, 2, 3, 4, 5, 6]);
+        record_ids(&mut d, "dcim_interface", "id", &[1, 2, 3]);
+        let (parent, moves) = credited(&mut d, "assigned_object_id", &[1, 2, 3, 4, 5, 6]);
+        assert_eq!((parent.as_str(), moves.len()), ("ipam_fhrpgroup", 1));
+        assert_eq!(&*moves[0].from.table, "dcim_interface");
+        assert_eq!((moves[0].amounts.batches, moves[0].amounts.observed), (2, 2));
+    }
+
+    #[test]
+    fn test_keys_that_name_their_table_are_never_moved() {
+        // Baselines hold these chains, so the most recent parent query stays the one reported.
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "orders", "id", &[1, 2, 3]);
+        let recent: Arc<str> = Arc::from("SELECT id FROM orders WHERE status = $1");
+        let rows: Vec<Bytes> = (1..=40).map(|i: i64| make_1col_row(Some(i.to_string().as_bytes()))).collect();
+        d.record_result_rows(&recent, "orders", &make_int_rd("id"), &rows, None);
+        let plans = child_lookups(&mut d, "order_items", "order_id", &[1, 2, 3], true);
+        assert!(plans.iter().all(|p| p.parent_sql == recent) && !plans.is_empty());
+        assert!(d.take_reattributions().is_empty() && d.audit_bursts.is_empty());
+    }
+
+    #[test]
+    fn test_proxy_mode_ignores_burst_scoring() {
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "ipam_fhrpgroup", "id", &[1, 2, 3]);
+        record_ids(&mut d, "dcim_interface", "id", &(1..=40).collect::<Vec<_>>());
+        let plans = child_lookups(&mut d, "ipam_ipaddress", "assigned_object_id", &[1, 2, 3], false);
+        assert_eq!(&*plans[0].parent_table, "dcim_interface");
+        assert!(d.audit_bursts.is_empty() && d.take_reattributions().is_empty());
+    }
+
+    #[test]
+    fn test_bursts_are_bounded() {
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "tags", "id", &[1, 2, 3]);
+        for slot in 0..3 * MAX_AUDIT_BURSTS {
+            d.attribute_burst((1, slot, 0), "links", "target_id", &CompactKey::Int(1), (0, 0, AFFINITY_ROLE));
+        }
+        assert!(d.audit_bursts.len() <= MAX_AUDIT_BURSTS);
     }
 
     #[test]

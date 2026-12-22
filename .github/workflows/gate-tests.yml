@@ -1,7 +1,7 @@
 name: gate tests
 
-# Tests this commit's own build: the coding agent hook and the ci-gate baselines, against a real
-# PostgreSQL. (smoke.yml tests the published release.)
+# Tests this commit's own build: the coding agent hook, the ci-gate baselines and N+1s over a
+# connection pool, against a real PostgreSQL. (smoke.yml tests the published release.)
 on:
   push:
     branches: [main]
@@ -57,3 +57,6 @@ jobs:
 
       - name: Baseline tests
         run: python tests/ci_gate_baseline_test.py
+
+      - name: Connection pool tests
+        run: python tests/ci_gate_pool_test.py

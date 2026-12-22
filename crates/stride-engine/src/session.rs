@@ -31,9 +31,10 @@ use crate::buffer::{
     BufferKey, DEFAULT_MAX_BUFFER_BYTES, MicroBuffer, RESULT_FMT_ALL_TEXT, compute_result_format_tag, hash_non_target_params,
 };
 use crate::lineage::{MAX_LINEAGE_ROWS_PER_SOURCE, MissedSlotQuery, WaterfallDetector};
+use crate::pool::{OwnMatch, PoolCandidate, PoolIndex, PoolLookup, PoolMember, PoolScope};
 use crate::safety::SafetyLog;
 use crate::telemetry::{
-    ChainBatchEvent, IsolationPolicy, ProxyMode, Telemetry, chain_parent_key,
+    ChainBatchEvent, ChainChild, IsolationPolicy, ProxyMode, Telemetry, chain_parent_key,
 };
 
 const INTERNAL_BATCH_PORTAL: &str = "__stride_bp";
@@ -63,6 +64,8 @@ pub struct EngineConfig {
     pub inline_limit_max: i64,
     /// Passive production-safety checks (`ci-gate` only).
     pub safety: Option<Arc<SafetyLog>>,
+    /// Finds N+1s spread over several connections (`ci-gate` only; ignored in proxy mode).
+    pub pool: Option<Arc<PoolIndex>>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +147,7 @@ pub struct ConnectionSession {
     pending_stmt_closes: Vec<Arc<str>>,
     /// `--pgbouncer-compat` cache of specialized batch SQL keyed by logical statement name.
     compat_sql_cache: HashMap<Arc<str>, Arc<str>>,
+    pool: Option<PoolMember>,
 }
 
 pub async fn handle_client_connection(
@@ -157,7 +161,7 @@ pub async fn handle_client_connection(
     let mut client_stream: Option<PgStream> = Some(PgStream::Plain(client_tcp));
 
     let mut tls_refused = false;
-    let startup_raw = loop {
+    let (startup_raw, startup_params) = loop {
         let stream_ref = client_stream.as_mut().expect("client_stream active");
         match read_startup_packet(stream_ref).await? {
             None => {
@@ -198,7 +202,7 @@ pub async fn handle_client_connection(
                 upstream.flush().await?;
                 return Ok(());
             }
-            Some(StartupPacket::StartupMessage { raw, .. }) => break raw,
+            Some(StartupPacket::StartupMessage { raw, params, .. }) => break (raw, params),
         }
     };
 
@@ -235,6 +239,12 @@ pub async fn handle_client_connection(
         client = client.observed(observer, &client_buf);
     }
 
+    let pool = config
+        .pool
+        .as_ref()
+        .filter(|_| config.mode == ProxyMode::Audit)
+        .map(|index| index.connect(PoolScope::from_startup(&startup_params)));
+
     let micro_buffer = MicroBuffer::new(config.micro_buffer_ttl, DEFAULT_MAX_BUFFER_BYTES);
     let mut session = ConnectionSession {
         client,
@@ -257,6 +267,7 @@ pub async fn handle_client_connection(
         limit_stmt_lru: VecDeque::with_capacity(MAX_LIMIT_SPECIALIZED_STMTS + 1),
         pending_stmt_closes: Vec::new(),
         compat_sql_cache: HashMap::new(),
+        pool,
     };
 
     session.run_main_loop().await
@@ -445,6 +456,9 @@ impl ConnectionSession {
             }
             let _inflight = telemetry.control.turn_started();
             self.sync_passthrough_mode(telemetry.control.passthrough());
+            if let Some(pool) = &self.pool {
+                pool.next_turn();
+            }
 
             // Zero-allocation fast paths for micro-buffer hits:
             // 1) `[Parse(""), Bind("", ""), Describe('P', "")?, Execute("", 0), Sync]`
@@ -1415,6 +1429,58 @@ impl ConnectionSession {
         Ok(true)
     }
 
+    /// Parents of a lookup on other connections. Also says whether they rule out the parent that
+    /// this connection would guess: `authors.id` elsewhere names `author_id`, a local `tags.id`
+    /// merely holds the same number.
+    fn pool_candidates(
+        &mut self,
+        analyzed: &AnalyzedSelect,
+        cand: &ExtractedSlotCandidate<'_>,
+    ) -> (Vec<PoolCandidate>, bool) {
+        let Some(pool) = &mut self.pool else {
+            return (Vec::new(), false);
+        };
+        let keys = cand.keys_slice();
+        let (table, column) = (&analyzed.primary_table, &cand.slot.column_name);
+        let found = pool.candidates(table, column, &keys);
+        let overruled = pool.any_elsewhere(&found)
+            && self
+                .detector
+                .own_parent_tier(table, column, &keys)
+                .is_some_and(|tier| pool.names_parent(&found, tier));
+        (found, overruled)
+    }
+
+    fn observe_pooled(
+        &self,
+        analyzed: &AnalyzedSelect,
+        cand: &ExtractedSlotCandidate<'_>,
+        candidates: &[PoolCandidate],
+        own: OwnMatch,
+    ) {
+        if let Some(pool) = &self.pool {
+            let lookup = PoolLookup {
+                child: ChainChild {
+                    hash: cand.slot.template_hash,
+                    template_sql: &cand.slot.template_sql,
+                    sql: &analyzed.original_sql,
+                    table: &analyzed.primary_table,
+                    column: &cand.slot.column_name,
+                },
+                slot_id: cand.slot.slot_id,
+                non_target_params_hash: cand.non_target_params_hash,
+            };
+            pool.observe(&lookup, candidates, own, &self.telemetry);
+        }
+    }
+
+    /// Moves findings to the parent that turned out to explain them better.
+    fn sync_reattributions(&mut self) {
+        for moved in self.detector.take_reattributions() {
+            self.telemetry.reattribute(&moved);
+        }
+    }
+
     async fn sleep_sim_rtt(&self) {
         if !self.config.sim_rtt.is_zero() {
             precise_async_sleep(self.config.sim_rtt).await;
@@ -1573,6 +1639,7 @@ impl ConnectionSession {
                                 return Ok(());
                             } else {
                                 // A prefetched key belongs to the chain whose batch fetched it.
+                                let (pooled, _) = self.pool_candidates(analyzed, cand);
                                 let batch_chain = hit.batch_parent_chain_key;
                                 let matched_parent = self.detector.observe_buffer_hit(
                                     cand.slot.template_hash,
@@ -1583,7 +1650,22 @@ impl ConnectionSession {
                                     key,
                                     true,
                                 );
+                                self.sync_reattributions();
+                                let own = match (batch_chain, &matched_parent) {
+                                    // A repeated key is counted below, if at all.
+                                    (Some(_), _) | (None, Some(_)) => OwnMatch::Hit,
+                                    (None, None) => OwnMatch::None,
+                                };
+                                self.observe_pooled(analyzed, cand, &pooled, own);
                                 if let Some(chain_key) = batch_chain {
+                                    let chain_key = self
+                                        .detector
+                                        .audit_prefetch_hit(
+                                            cand.slot.template_hash,
+                                            cand.slot.slot_id,
+                                            0,
+                                        )
+                                        .unwrap_or(chain_key);
                                     self.telemetry
                                         .record_prefetch_hit(chain_key, cand.slot.template_hash);
                                 } else if let Some(mp) = &matched_parent {
@@ -1626,6 +1708,11 @@ impl ConnectionSession {
                 for (cand_idx, cand) in candidates.iter().enumerate() {
                     let has_meta = self.template_meta.contains_key(&cand.slot.template_hash);
                     let cand_slice = cand.keys_slice();
+                    let (pooled, overruled) = self.pool_candidates(analyzed, cand);
+                    if overruled {
+                        self.observe_pooled(analyzed, cand, &pooled, OwnMatch::None);
+                        continue;
+                    }
                     let (plan, matched, credit_hit) = self.detector.evaluate_miss_for_slot(
                         &MissedSlotQuery {
                             template_hash: cand.slot.template_hash,
@@ -1640,6 +1727,14 @@ impl ConnectionSession {
                         },
                         &mut self.micro_buffer,
                     );
+                    self.sync_reattributions();
+                    let own = match (&plan, &matched, &credit_hit) {
+                        (Some(_), ..) => OwnMatch::Batch,
+                        (None, _, Some(_)) => OwnMatch::Hit,
+                        (None, Some(_), None) => OwnMatch::Seed,
+                        (None, None, None) => OwnMatch::None,
+                    };
+                    self.observe_pooled(analyzed, cand, &pooled, own);
                     if let Some(mp) = credit_hit {
                         self.telemetry.record_prefetch_hit(
                             chain_parent_key(&mp.parent_sql, &mp.parent_col_name),
@@ -1874,6 +1969,10 @@ impl ConnectionSession {
         self.telemetry
             .stage_upstream_exec_ns
             .fetch_add(t_up.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+        if let (Some(pool), Some(rd), true) = (&self.pool, &captured_rd, capture_lineage && !saw_error) {
+            pool.publish(origin_sql, primary_table, rd, &captured_rows);
+        }
 
         let t_wr = Instant::now();
         if !self.write_buf.is_empty() {
@@ -2252,6 +2351,7 @@ impl ConnectionSession {
                                 return Ok(());
                             } else {
                                 // A prefetched key belongs to the chain whose batch fetched it.
+                                let (pooled, _) = self.pool_candidates(analyzed, cand);
                                 let batch_chain = hit.batch_parent_chain_key;
                                 let matched_parent = self.detector.observe_buffer_hit(
                                     cand.slot.template_hash,
@@ -2262,7 +2362,22 @@ impl ConnectionSession {
                                     key,
                                     true,
                                 );
+                                self.sync_reattributions();
+                                let own = match (batch_chain, &matched_parent) {
+                                    // A repeated key is counted below, if at all.
+                                    (Some(_), _) | (None, Some(_)) => OwnMatch::Hit,
+                                    (None, None) => OwnMatch::None,
+                                };
+                                self.observe_pooled(analyzed, cand, &pooled, own);
                                 if let Some(chain_key) = batch_chain {
+                                    let chain_key = self
+                                        .detector
+                                        .audit_prefetch_hit(
+                                            cand.slot.template_hash,
+                                            cand.slot.slot_id,
+                                            cand.non_target_params_hash,
+                                        )
+                                        .unwrap_or(chain_key);
                                     self.telemetry
                                         .record_prefetch_hit(chain_key, cand.slot.template_hash);
                                 } else if let Some(mp) = &matched_parent {
@@ -2299,6 +2414,11 @@ impl ConnectionSession {
                 for (cand_idx, cand) in candidates.iter().enumerate() {
                     let has_meta = self.template_meta.contains_key(&cand.slot.template_hash);
                     let cand_slice = cand.keys_slice();
+                    let (pooled, overruled) = self.pool_candidates(analyzed, cand);
+                    if overruled {
+                        self.observe_pooled(analyzed, cand, &pooled, OwnMatch::None);
+                        continue;
+                    }
                     let (plan, matched, credit_hit) = self.detector.evaluate_miss_for_slot(
                         &MissedSlotQuery {
                             template_hash: cand.slot.template_hash,
@@ -2313,6 +2433,14 @@ impl ConnectionSession {
                         },
                         &mut self.micro_buffer,
                     );
+                    self.sync_reattributions();
+                    let own = match (&plan, &matched, &credit_hit) {
+                        (Some(_), ..) => OwnMatch::Batch,
+                        (None, _, Some(_)) => OwnMatch::Hit,
+                        (None, Some(_), None) => OwnMatch::Seed,
+                        (None, None, None) => OwnMatch::None,
+                    };
+                    self.observe_pooled(analyzed, cand, &pooled, own);
                     if let Some(mp) = credit_hit {
                         self.telemetry.record_prefetch_hit(
                             chain_parent_key(&mp.parent_sql, &mp.parent_col_name),
@@ -2753,6 +2881,17 @@ impl ConnectionSession {
             .stage_upstream_exec_ns
             .fetch_add(t_up.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
+        let effective_rd: Option<Arc<RowDescription>> = captured_rd.map(Arc::new).or_else(|| {
+            self.get_stmt(&active_stmt_name)
+                .and_then(|st| st.row_desc.clone())
+                .map(|rd| Arc::new(rd.with_result_formats(&active_result_formats)))
+        });
+        if let (Some(pool), Some(rd), true) = (&self.pool, &effective_rd, capture_lineage && !saw_error) {
+            if let Some(st) = self.get_stmt(&active_stmt_name) {
+                pool.publish(&st.sql_arc, st.analysis.primary_table(), rd, &captured_rows);
+            }
+        }
+
         let t_wr = Instant::now();
         if !self.write_buf.is_empty() {
             self.client.write_all(&self.write_buf).await?;
@@ -2765,12 +2904,6 @@ impl ConnectionSession {
             .fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
         if !saw_error {
-            let effective_rd: Option<Arc<RowDescription>> = captured_rd.map(Arc::new).or_else(|| {
-                self.get_stmt(&active_stmt_name)
-                    .and_then(|st| st.row_desc.clone())
-                    .map(|rd| Arc::new(rd.with_result_formats(&active_result_formats)))
-            });
-
             if let Some(rd_arc) = effective_rd {
                 let t_lin = Instant::now();
                 let (origin_sql, primary_table): (Arc<str>, String) = self

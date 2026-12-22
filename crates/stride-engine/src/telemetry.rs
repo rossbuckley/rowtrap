@@ -6,7 +6,7 @@ use serde::Serialize;
 use stride_ast::fast_hash64;
 
 use crate::control::ControlPlane;
-use crate::lineage::MatchedParentRef;
+use crate::lineage::{Contribution, MatchedParentRef, ParentLabel, Reattribution};
 use crate::redact::redact_sql;
 use crate::shape::sql_shape;
 
@@ -94,6 +94,8 @@ struct ChainRecord {
     queries_eliminated: u64,
     /// Child queries that asked for a key an earlier batch of this chain had already covered.
     prefetch_hits: u64,
+    /// Bursts over several connections that make this chain a finding by themselves.
+    pooled_bursts: u64,
     /// Parent shape -> that parent query (audit mode only).
     parents: BTreeMap<String, ParentRecord>,
     child_shape: String,
@@ -104,6 +106,7 @@ struct ParentRecord {
     sql: String,
     table: String,
     prefetch_hits: u64,
+    pooled_bursts: u64,
 }
 
 #[derive(Debug, Default)]
@@ -118,8 +121,52 @@ impl ChainRecord {
     /// A chain is only an N+1 finding if batching it would have saved a round trip. Proxy mode
     /// saves them for real and does not project savings, so every batched chain counts there.
     fn is_actionable(&self, mode: ProxyMode) -> bool {
-        mode == ProxyMode::Proxy || (self.prefetch_hits > 0 && self.queries_eliminated > 0)
+        mode == ProxyMode::Proxy
+            || self.pooled_bursts > 0
+            || (self.prefetch_hits > 0 && self.queries_eliminated > 0)
     }
+
+    fn add(&mut self, amounts: &Contribution) {
+        self.observed_child_queries += amounts.observed;
+        self.collapsed_batches += amounts.batches;
+        self.prefetched_keys += amounts.prefetched;
+        self.queries_eliminated += amounts.eliminated;
+        self.prefetch_hits += amounts.prefetch_hits;
+    }
+
+    fn subtract(&mut self, amounts: &Contribution) {
+        for (total, amount) in [
+            (&mut self.observed_child_queries, amounts.observed),
+            (&mut self.collapsed_batches, amounts.batches),
+            (&mut self.prefetched_keys, amounts.prefetched),
+            (&mut self.queries_eliminated, amounts.eliminated),
+            (&mut self.prefetch_hits, amounts.prefetch_hits),
+        ] {
+            *total = total.saturating_sub(amount);
+        }
+    }
+}
+
+impl ChainLog {
+    /// The shape of a parent query, which is only computed once.
+    fn parent_shape(&mut self, parent: &ParentLabel) -> String {
+        let record_key = chain_record_key(&parent.sql, &parent.column);
+        self.parents
+            .entry(chain_parent_key(&parent.sql, &parent.column))
+            .or_insert_with(|| (record_key, sql_shape(&parent.sql)))
+            .1
+            .clone()
+    }
+}
+
+/// The child query of a chain.
+#[derive(Debug, Clone, Copy)]
+pub struct ChainChild<'a> {
+    pub hash: u64,
+    pub template_sql: &'a str,
+    pub sql: &'a str,
+    pub table: &'a str,
+    pub column: &'a str,
 }
 
 /// Identity of one N+1 waterfall chain observed by the engine.
@@ -301,28 +348,132 @@ impl Telemetry {
         }
     }
 
+    /// SQL as it may be recorded: without values unless they were explicitly asked for.
+    fn shown(&self, sql: &str) -> String {
+        if self.redact_literals {
+            truncate_sql(&redact_sql(sql), REPORT_SQL_MAX_CHARS)
+        } else {
+            truncate_sql(sql, REPORT_SQL_MAX_CHARS)
+        }
+    }
+
+    /// Adds lookups of a burst that is spread over several connections. `first` is true for the
+    /// call that makes the burst a finding.
+    pub(crate) fn add_pooled(
+        &self,
+        parent: &ParentLabel,
+        child: &ChainChild<'_>,
+        amounts: &Contribution,
+        first: bool,
+    ) {
+        let Ok(mut guard) = self.chains.lock() else {
+            return;
+        };
+        let log = &mut *guard;
+        let shape = log.parent_shape(parent);
+        let rec = log
+            .records
+            .entry((chain_record_key(&parent.sql, &parent.column), child.hash))
+            .or_insert_with(|| ChainRecord {
+                parent_sql: self.shown(&parent.sql),
+                parent_table: parent.table.to_string(),
+                parent_column: parent.column.to_string(),
+                child_template_sql: self.shown(child.template_sql),
+                child_sql_example: self.shown(child.sql),
+                child_table: child.table.to_owned(),
+                child_column: child.column.to_owned(),
+                ..ChainRecord::default()
+            });
+        rec.add(amounts);
+        rec.pooled_bursts += u64::from(first);
+        let entry = rec.parents.entry(shape).or_insert_with(|| ParentRecord {
+            sql: self.shown(&parent.sql),
+            table: parent.table.to_string(),
+            prefetch_hits: 0,
+            pooled_bursts: 0,
+        });
+        entry.prefetch_hits += amounts.prefetch_hits;
+        entry.pooled_bursts += u64::from(first);
+        let child_shape = sql_shape(child.sql);
+        if rec.child_shape.is_empty() || child_shape < rec.child_shape {
+            rec.child_shape = child_shape;
+        }
+    }
+
+    /// Takes back a burst that turned out to have a better parent.
+    pub(crate) fn remove_pooled(&self, parent: &ParentLabel, child_hash: u64, amounts: &Contribution) {
+        let Ok(mut guard) = self.chains.lock() else {
+            return;
+        };
+        let log = &mut *guard;
+        let shape = log.parent_shape(parent);
+        let record_key = chain_record_key(&parent.sql, &parent.column);
+        if let Some(rec) = log.records.get_mut(&(record_key, child_hash)) {
+            rec.subtract(amounts);
+            rec.pooled_bursts = rec.pooled_bursts.saturating_sub(1);
+            if let Some(entry) = rec.parents.get_mut(&shape) {
+                entry.prefetch_hits = entry.prefetch_hits.saturating_sub(amounts.prefetch_hits);
+                entry.pooled_bursts = entry.pooled_bursts.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Audit mode: moves what a burst has recorded so far to the parent that explains it better.
+    pub(crate) fn reattribute(&self, m: &Reattribution) {
+        let Ok(mut guard) = self.chains.lock() else {
+            return;
+        };
+        let log = &mut *guard;
+        let from_shape = log.parent_shape(&m.from);
+        let to_shape = log.parent_shape(&m.to);
+        let from_key = (chain_record_key(&m.from.sql, &m.from.column), m.template_hash);
+        let to_key = (chain_record_key(&m.to.sql, &m.to.column), m.template_hash);
+        let Some(from) = log.records.get_mut(&from_key) else {
+            return;
+        };
+        from.subtract(&m.amounts);
+        if let Some(entry) = from.parents.get_mut(&from_shape) {
+            entry.prefetch_hits = entry.prefetch_hits.saturating_sub(m.amounts.prefetch_hits);
+        }
+        let moved = ChainRecord {
+            parent_sql: self.shown(&m.to.sql),
+            parent_table: m.to.table.to_string(),
+            parent_column: m.to.column.to_string(),
+            child_template_sql: from.child_template_sql.clone(),
+            child_sql_example: from.child_sql_example.clone(),
+            child_table: from.child_table.clone(),
+            child_column: from.child_column.clone(),
+            // The lookup before the first batch, as in `record_chain_batch`.
+            observed_child_queries: 1,
+            child_shape: from.child_shape.clone(),
+            ..ChainRecord::default()
+        };
+        let to = log.records.entry(to_key).or_insert(moved);
+        to.add(&m.amounts);
+        let entry = to.parents.entry(to_shape).or_insert_with(|| ParentRecord {
+            sql: self.shown(&m.to.sql),
+            table: m.to.table.to_string(),
+            prefetch_hits: 0,
+            pooled_bursts: 0,
+        });
+        entry.prefetch_hits += m.amounts.prefetch_hits;
+    }
+
     /// Returns the key that later hits for this parent query are recorded under.
     pub fn record_chain_batch(&self, ev: &ChainBatchEvent<'_>) -> u64 {
         let parent_key = chain_parent_key(ev.parent_sql, ev.parent_column);
         let record_key = chain_record_key(ev.parent_sql, ev.parent_column);
-        let shown = |sql: &str| {
-            if self.redact_literals {
-                truncate_sql(&redact_sql(sql), REPORT_SQL_MAX_CHARS)
-            } else {
-                truncate_sql(sql, REPORT_SQL_MAX_CHARS)
-            }
-        };
         if let Ok(mut guard) = self.chains.lock() {
             let log = &mut *guard;
             let entry = log
                 .records
                 .entry((record_key, ev.child_hash))
                 .or_insert_with(|| ChainRecord {
-                    parent_sql: shown(ev.parent_sql),
+                    parent_sql: self.shown(ev.parent_sql),
                     parent_table: ev.parent_table.to_owned(),
                     parent_column: ev.parent_column.to_owned(),
-                    child_template_sql: shown(ev.child_template_sql),
-                    child_sql_example: shown(ev.child_sql),
+                    child_template_sql: self.shown(ev.child_template_sql),
+                    child_sql_example: self.shown(ev.child_sql),
                     child_table: ev.child_table.to_owned(),
                     child_column: ev.child_column.to_owned(),
                     observed_child_queries: 1,
@@ -340,9 +491,10 @@ impl Telemetry {
                     entry.parents.insert(
                         shape.clone(),
                         ParentRecord {
-                            sql: shown(ev.parent_sql),
+                            sql: self.shown(ev.parent_sql),
                             table: ev.parent_table.to_owned(),
                             prefetch_hits: 0,
+                            pooled_bursts: 0,
                         },
                     );
                 }
@@ -416,7 +568,7 @@ impl Telemetry {
                     parents: rec
                         .parents
                         .iter()
-                        .filter(|(_, parent)| parent.prefetch_hits > 0)
+                        .filter(|(_, parent)| parent.prefetch_hits > 0 || parent.pooled_bursts > 0)
                         .map(|(shape, parent)| ChainParent {
                             sql: parent.sql.clone(),
                             shape: shape.clone(),

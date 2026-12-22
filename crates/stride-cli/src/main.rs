@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use stride_ast::{StatementAnalysis, analyze_sql};
 use stride_engine::{
-    DEFAULT_MICRO_BUFFER_TTL, EngineConfig, IsolationPolicy, ProxyMode, SafetyLog, SafetyPolicy,
+    DEFAULT_MICRO_BUFFER_TTL, EngineConfig, IsolationPolicy, PoolIndex, ProxyMode, SafetyLog, SafetyPolicy,
     Telemetry, handle_client_connection,
 };
 use stride_license::{FEATURE_CI_GATE, LicenseStatus, resolve_license};
@@ -502,6 +502,12 @@ fn burst_gap_ms(args: &UpstreamArgs, mode_default: u64) -> u64 {
     args.burst_gap_ms.unwrap_or(mode_default)
 }
 
+/// How far apart two queries of one N+1 may be if they run on different connections. `0` turns the
+/// burst gap off for a single connection, but unrelated connections must never match without a limit.
+fn pool_window(burst_gap_ms: u64) -> Duration {
+    Duration::from_millis(if burst_gap_ms == 0 { CI_GATE_BURST_GAP_MS } else { burst_gap_ms })
+}
+
 struct ServerSettings {
     listen: SocketAddr,
     metrics_listen: SocketAddr,
@@ -509,6 +515,8 @@ struct ServerSettings {
     burst_gap_ms: u64,
     micro_buffer_ttl: Duration,
     safety: Option<Arc<SafetyLog>>,
+    /// Correlates the connections of a pool (`ci-gate` only).
+    pool: Option<Arc<PoolIndex>>,
     /// Record reported SQL without literal values.
     redact_literals: bool,
     /// Serve metrics only: nothing over HTTP may change what the gate records.
@@ -587,6 +595,7 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
         pgbouncer_compat: s.pgbouncer_compat,
         inline_limit_max: s.upstream.inline_limit_max,
         safety: s.safety,
+        pool: s.pool,
     };
 
     info!(
@@ -704,6 +713,7 @@ async fn run_long_lived(
             burst_gap_ms: burst_gap_ms(&args.upstream, DEFAULT_BURST_GAP_MS),
             micro_buffer_ttl: DEFAULT_MICRO_BUFFER_TTL,
             safety: None,
+            pool: None,
             // Only `audit` passes report settings; the active proxy's own output is unchanged.
             redact_literals: report.as_ref().is_some_and(|(r, _)| !r.show_sql_literals),
             read_only_http: false,
@@ -1209,6 +1219,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     };
 
     let upstream_label = args.upstream.upstream.clone();
+    let burst_gap = burst_gap_ms(&args.upstream, CI_GATE_BURST_GAP_MS);
     let safety = SafetyLog::new(SafetyPolicy {
         max_unbounded_rows: args.max_unbounded_rows,
         block_unsafe_ddl: args.block_unsafe_ddl,
@@ -1220,9 +1231,10 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             listen: args.listen,
             metrics_listen: args.metrics_listen,
             upstream: args.upstream.clone(),
-            burst_gap_ms: burst_gap_ms(&args.upstream, CI_GATE_BURST_GAP_MS),
+            burst_gap_ms: burst_gap,
             micro_buffer_ttl: CI_GATE_MICRO_BUFFER_TTL,
             safety: Some(safety.clone()),
+            pool: Some(PoolIndex::new(pool_window(burst_gap))),
             redact_literals: !args.report.show_sql_literals,
             read_only_http: true,
             tls_cert: None,
@@ -1465,6 +1477,12 @@ mod tests {
             assert_eq!(burst_gap_ms(&server.upstream, DEFAULT_BURST_GAP_MS), 15, "{mode}");
         }
         assert_eq!(DEFAULT_MICRO_BUFFER_TTL, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn pools_always_have_a_time_limit() {
+        assert_eq!(pool_window(0), Duration::from_millis(500));
+        assert_eq!(pool_window(2_000), Duration::from_secs(2));
     }
 
     #[test]
