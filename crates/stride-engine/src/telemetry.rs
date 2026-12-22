@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,6 +8,7 @@ use stride_ast::fast_hash64;
 use crate::control::ControlPlane;
 use crate::lineage::MatchedParentRef;
 use crate::redact::redact_sql;
+use crate::shape::sql_shape;
 
 /// Max characters of parent/child SQL retained per chain for reports (`--html-out`, `ci-gate`).
 pub const REPORT_SQL_MAX_CHARS: usize = 4000;
@@ -44,6 +45,22 @@ pub struct DetectedChainSummary {
     pub collapsed_batches: u64,
     pub prefetched_keys: u64,
     pub queries_eliminated: u64,
+    /// Every distinct parent query of this chain that was an N+1 by itself (audit mode only).
+    #[serde(skip)]
+    pub parents: Vec<ChainParent>,
+    /// Shape of the child query (audit mode only).
+    #[serde(skip)]
+    pub child_shape: String,
+}
+
+/// One parent query of a chain. Parents that only differ after their first 110 characters share a
+/// chain, as long column lists often make them do, but they are different queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainParent {
+    pub sql: String,
+    /// The same query in every run, whatever its values: see [`sql_shape`].
+    pub shape: String,
+    pub table: String,
 }
 
 impl DetectedChainSummary {
@@ -77,6 +94,24 @@ struct ChainRecord {
     queries_eliminated: u64,
     /// Child queries that asked for a key an earlier batch of this chain had already covered.
     prefetch_hits: u64,
+    /// Parent shape -> that parent query (audit mode only).
+    parents: BTreeMap<String, ParentRecord>,
+    child_shape: String,
+}
+
+#[derive(Debug)]
+struct ParentRecord {
+    sql: String,
+    table: String,
+    prefetch_hits: u64,
+}
+
+#[derive(Debug, Default)]
+struct ChainLog {
+    /// (parent, child) -> chain. The parent is identified by the start of its SQL.
+    records: HashMap<(u64, u64), ChainRecord>,
+    /// Hash of the whole parent SQL -> its key in `records`, and its shape (audit mode only).
+    parents: HashMap<u64, (u64, String)>,
 }
 
 impl ChainRecord {
@@ -188,7 +223,7 @@ pub struct Telemetry {
     pub stage_lineage_ingest_ns: AtomicU64,
     pub stage_upstream_exec_ns: AtomicU64,
     pub stage_frontend_write_ns: AtomicU64,
-    chains: Mutex<HashMap<(u64, u64), ChainRecord>>,
+    chains: Mutex<ChainLog>,
     /// Live production-operations state (passthrough kill-switch, drain, circuit breaker).
     pub control: ControlPlane,
 }
@@ -230,7 +265,7 @@ impl Telemetry {
             stage_lineage_ingest_ns: AtomicU64::new(0),
             stage_upstream_exec_ns: AtomicU64::new(0),
             stage_frontend_write_ns: AtomicU64::new(0),
-            chains: Mutex::new(HashMap::new()),
+            chains: Mutex::default(),
             control: ControlPlane::default(),
         }
     }
@@ -262,12 +297,14 @@ impl Telemetry {
         self.stage_upstream_exec_ns.store(0, Ordering::Relaxed);
         self.stage_frontend_write_ns.store(0, Ordering::Relaxed);
         if let Ok(mut guard) = self.chains.lock() {
-            guard.clear();
+            *guard = ChainLog::default();
         }
     }
 
+    /// Returns the key that later hits for this parent query are recorded under.
     pub fn record_chain_batch(&self, ev: &ChainBatchEvent<'_>) -> u64 {
         let parent_key = chain_parent_key(ev.parent_sql, ev.parent_column);
+        let record_key = chain_record_key(ev.parent_sql, ev.parent_column);
         let shown = |sql: &str| {
             if self.redact_literals {
                 truncate_sql(&redact_sql(sql), REPORT_SQL_MAX_CHARS)
@@ -276,8 +313,10 @@ impl Telemetry {
             }
         };
         if let Ok(mut guard) = self.chains.lock() {
-            let entry = guard
-                .entry((parent_key, ev.child_hash))
+            let log = &mut *guard;
+            let entry = log
+                .records
+                .entry((record_key, ev.child_hash))
                 .or_insert_with(|| ChainRecord {
                     parent_sql: shown(ev.parent_sql),
                     parent_table: ev.parent_table.to_owned(),
@@ -287,44 +326,70 @@ impl Telemetry {
                     child_table: ev.child_table.to_owned(),
                     child_column: ev.child_column.to_owned(),
                     observed_child_queries: 1,
-                    collapsed_batches: 0,
-                    prefetched_keys: 0,
-                    queries_eliminated: 0,
-                    prefetch_hits: 0,
+                    ..ChainRecord::default()
                 });
             entry.observed_child_queries += 1;
             entry.collapsed_batches += 1;
             entry.prefetched_keys += ev.batch_keys_len;
+            if self.mode == ProxyMode::Audit {
+                let (_, shape) = log
+                    .parents
+                    .entry(parent_key)
+                    .or_insert_with(|| (record_key, sql_shape(ev.parent_sql)));
+                if !entry.parents.contains_key(shape) {
+                    entry.parents.insert(
+                        shape.clone(),
+                        ParentRecord {
+                            sql: shown(ev.parent_sql),
+                            table: ev.parent_table.to_owned(),
+                            prefetch_hits: 0,
+                        },
+                    );
+                }
+                // The smallest, not the first: which spelling of one query comes first can depend
+                // on timing.
+                let child_shape = sql_shape(ev.child_sql);
+                if entry.child_shape.is_empty() || child_shape < entry.child_shape {
+                    entry.child_shape = child_shape;
+                }
+            }
         }
         parent_key
     }
 
     /// Audit mode: a child query asked for a key that an earlier batch of this chain covered.
     pub fn record_prefetch_hit(&self, parent_key: u64, child_hash: u64) {
-        self.with_audit_chain(parent_key, child_hash, |rec| {
+        if self.mode != ProxyMode::Audit {
+            return;
+        }
+        let Ok(mut guard) = self.chains.lock() else {
+            return;
+        };
+        let log = &mut *guard;
+        let Some((record_key, shape)) = log.parents.get(&parent_key) else {
+            return;
+        };
+        if let Some(rec) = log.records.get_mut(&(*record_key, child_hash)) {
             rec.observed_child_queries += 1;
             rec.queries_eliminated += 1;
             rec.prefetch_hits += 1;
-        });
+            if let Some(parent) = rec.parents.get_mut(shape) {
+                parent.prefetch_hits += 1;
+            }
+        }
     }
 
     /// Audit mode: a child query repeated a key whose rows are still buffered. It adds to an
     /// existing chain's savings but is not, on its own, evidence of an N+1.
     pub fn record_repeat_hit(&self, parent: &MatchedParentRef, child_hash: u64) {
-        let parent_key = chain_parent_key(&parent.parent_sql, &parent.parent_col_name);
-        self.with_audit_chain(parent_key, child_hash, |rec| {
-            rec.observed_child_queries += 1;
-            rec.queries_eliminated += 1;
-        });
-    }
-
-    fn with_audit_chain(&self, parent_key: u64, child_hash: u64, f: impl FnOnce(&mut ChainRecord)) {
         if self.mode != ProxyMode::Audit {
             return;
         }
+        let record_key = chain_record_key(&parent.parent_sql, &parent.parent_col_name);
         if let Ok(mut guard) = self.chains.lock() {
-            if let Some(rec) = guard.get_mut(&(parent_key, child_hash)) {
-                f(rec);
+            if let Some(rec) = guard.records.get_mut(&(record_key, child_hash)) {
+                rec.observed_child_queries += 1;
+                rec.queries_eliminated += 1;
             }
         }
     }
@@ -335,7 +400,7 @@ impl Telemetry {
 
         let mut chains = Vec::new();
         if let Ok(guard) = self.chains.lock() {
-            for rec in guard.values().filter(|rec| rec.is_actionable(self.mode)) {
+            for rec in guard.records.values().filter(|rec| rec.is_actionable(self.mode)) {
                 chains.push(DetectedChainSummary {
                     parent_sql: rec.parent_sql.clone(),
                     parent_table: rec.parent_table.clone(),
@@ -348,6 +413,17 @@ impl Telemetry {
                     collapsed_batches: rec.collapsed_batches,
                     prefetched_keys: rec.prefetched_keys,
                     queries_eliminated: rec.queries_eliminated,
+                    parents: rec
+                        .parents
+                        .iter()
+                        .filter(|(_, parent)| parent.prefetch_hits > 0)
+                        .map(|(shape, parent)| ChainParent {
+                            sql: parent.sql.clone(),
+                            shape: shape.clone(),
+                            table: parent.table.clone(),
+                        })
+                        .collect(),
+                    child_shape: rec.child_shape.clone(),
                 });
             }
         }
@@ -541,8 +617,14 @@ impl Telemetry {
     }
 }
 
-/// Identity of a chain's parent side: the (truncated) parent SQL plus the column supplying keys.
+/// Identity of a parent query: its SQL plus the column supplying keys.
 pub(crate) fn chain_parent_key(parent_sql: &str, parent_column: &str) -> u64 {
+    fast_hash64(&format!("{parent_sql}\n{parent_column}"))
+}
+
+/// Identity of a chain's parent side in the reports: like [`chain_parent_key`], but only the start
+/// of the SQL counts.
+fn chain_record_key(parent_sql: &str, parent_column: &str) -> u64 {
     fast_hash64(&format!(
         "{}\n{parent_column}",
         truncate_sql(parent_sql, RECEIPT_SQL_MAX_CHARS)

@@ -28,6 +28,10 @@ inputs:
     description: "Fail if a SELECT without LIMIT or FETCH FIRST returns at least this many rows. 0 turns the check off."
     required: false
     default: "1000"
+  baseline:
+    description: "Path to a baseline file made with `stride ci-gate --write-baseline`. The N+1 chains and unbounded SELECTs it lists don't fail the build; every other one does. Migration locks are never ignored. Empty = no baseline."
+    required: false
+    default: ""
   block-unsafe-ddl:
     description: "Set to true in your migration job: fail on statements that take dangerous locks (CREATE/DROP INDEX without CONCURRENTLY, FOREIGN KEY/CHECK without NOT VALID, ALTER COLUMN TYPE)."
     required: false
@@ -153,6 +157,7 @@ runs:
         STRIDE_MAX_ELIMINATED: ${{ inputs.max-eliminated-queries }}
         STRIDE_MAX_AMP: ${{ inputs.max-amplification }}
         STRIDE_MAX_UNBOUNDED: ${{ inputs.max-unbounded-rows }}
+        STRIDE_BASELINE: ${{ inputs.baseline }}
         STRIDE_BLOCK_DDL: ${{ inputs.block-unsafe-ddl }}
         STRIDE_BURST_GAP_MS_INPUT: ${{ inputs.burst-gap-ms }}
         STRIDE_ALLOW_ZERO: ${{ inputs.allow-zero-queries }}
@@ -166,12 +171,16 @@ runs:
         set -uo pipefail
         REPORT_DIR="${REPORT_DIR:-${RUNNER_TEMP:-/tmp}/stride-n1}"
         mkdir -p "${REPORT_DIR}"
+        # An earlier step may have left its reports here. If this run stops before it writes any (a
+        # licence or baseline error), they must not be published as its result.
+        rm -f "${REPORT_DIR}/n1-report.md" "${REPORT_DIR}/n1-junit.xml" "${REPORT_DIR}/n1-report.json" "${REPORT_DIR}/n1-report.html"
         args=(ci-gate --upstream "${STRIDE_UPSTREAM}" --max-n1-chains "${STRIDE_MAX_CHAINS}"
               --markdown-out "${REPORT_DIR}/n1-report.md" --junit-out "${REPORT_DIR}/n1-junit.xml"
               --json-out "${REPORT_DIR}/n1-report.json" --html-out "${REPORT_DIR}/n1-report.html")
         if [ -n "${STRIDE_MAX_ELIMINATED}" ]; then args+=(--max-eliminated-queries "${STRIDE_MAX_ELIMINATED}"); fi
         if [ -n "${STRIDE_MAX_AMP}" ]; then args+=(--max-amplification "${STRIDE_MAX_AMP}"); fi
         if [ -n "${STRIDE_MAX_UNBOUNDED}" ]; then args+=(--max-unbounded-rows "${STRIDE_MAX_UNBOUNDED}"); fi
+        if [ -n "${STRIDE_BASELINE}" ]; then args+=(--baseline "${STRIDE_BASELINE}"); fi
         if [ "${STRIDE_BLOCK_DDL}" = "true" ]; then args+=(--block-unsafe-ddl); fi
         if [ -n "${STRIDE_BURST_GAP_MS_INPUT}" ]; then args+=(--burst-gap-ms "${STRIDE_BURST_GAP_MS_INPUT}"); fi
         if [ "${STRIDE_ALLOW_ZERO}" = "true" ]; then args+=(--allow-zero-queries); fi

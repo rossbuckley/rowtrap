@@ -155,6 +155,7 @@ echo '{"hook_event_name":"Stop","stop_hook_active":false}' | scripts/agent-hook.
 
 - **The hook runs your tests** each time the agent finishes a turn that touched database code. Point it at the tests that matter if the full suite is slow.
 - **It is a safety net, not a guarantee.** An agent can edit its own hooks. Keep the [GitHub Action](../README.md#quick-start) in CI to enforce the result.
+- **Baselines.** The hook doesn't use a [baseline](../README.md#already-have-problems) yet, so in a repository with known problems it reports those too. If you use a baseline in CI, review every change to the file: an agent could silence a finding by adding it there.
 - **Privacy.** STRIDE makes no outbound requests. The findings contain table and column names and the shape of the SQL, with values hidden, and they go to your agent, which sends them to its model provider. The hook discards your tests' output, and deletes its report when it ends.
 - **Limits.** The [README](../README.md#limits) lists what STRIDE doesn't catch.
 - The hook formats follow the official docs for [Claude Code](https://code.claude.com/docs/en/hooks) and [Cursor](https://cursor.com/docs/hooks), checked in December 2026.

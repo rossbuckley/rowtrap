@@ -15,6 +15,9 @@ One page. Every claim below can be checked in this repository's source.
 - **What is still visible.** Reports contain table, column and constraint names, the shape of the
   flagged queries, and the test command you configured. Your tests' own output is passed through
   unchanged: STRIDE does not filter it.
+- **A baseline file holds no values either.** The file that `--write-baseline` creates for you to commit has
+  table and column names and SQL with every literal and parameter as `?`, whatever the other options
+  are. It has no comments, row counts, times or local paths.
 - **GitHub stores what a workflow prints.** Job logs and the job summary, which includes the
   STRIDE report, are kept by GitHub under your repository's settings. **On a public repository
   anyone can read them.** The other report files stay on the runner unless you upload them.

@@ -783,6 +783,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "sha2",
  "stride-ast",
  "stride-engine",
  "stride-license",

@@ -13,6 +13,7 @@ use stride_ast::fast_hash64;
 use stride_wire::{FrontendMsg, RawFrame, WireObserver, parse_error_sqlstate};
 
 use crate::redact::redact_sql;
+use crate::shape::sql_shape;
 
 /// Distinct findings listed per category. Further ones are counted, and the reports say so.
 pub const MAX_FINDINGS: usize = 500;
@@ -71,6 +72,9 @@ pub struct SafetyPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnboundedSelect {
     pub sql: String,
+    /// The same query in every run, whatever its values: see [`sql_shape`].
+    #[serde(skip)]
+    pub shape: String,
     /// Most rows one execution returned.
     pub max_rows: u64,
     /// Executions that reached the threshold (literal values are ignored when grouping).
@@ -301,6 +305,7 @@ impl SafetyLog {
             }
             state.findings.unbounded_selects.push(UnboundedSelect {
                 sql: self.shown(&stmt.sql),
+                shape: sql_shape(&stmt.sql),
                 max_rows: rows,
                 executions: 1,
             });
@@ -365,7 +370,7 @@ fn truncate(sql: &str) -> String {
 // -------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
+pub(crate) enum Token {
     /// Unquoted identifier or keyword, lower-cased.
     Word(String),
     /// Quoted identifier: never a keyword.
@@ -390,7 +395,7 @@ impl Token {
 
 /// Splits SQL into `;`-separated statements, each with its source text and tokens. Comments,
 /// strings, quoted identifiers and dollar-quoted bodies can never be mistaken for keywords.
-fn lex(sql: &str) -> Vec<(&str, Vec<Token>)> {
+pub(crate) fn lex(sql: &str) -> Vec<(&str, Vec<Token>)> {
     let b = sql.as_bytes();
     let (mut out, mut tokens) = (Vec::new(), Vec::new());
     let (mut i, mut start) = (0, 0);
@@ -428,7 +433,7 @@ fn lex(sql: &str) -> Vec<(&str, Vec<Token>)> {
                 tokens.push(Token::Value);
             }
             _ if c.is_ascii_digit() => {
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'_')) {
                     i += 1;
                 }
                 tokens.push(Token::Value);

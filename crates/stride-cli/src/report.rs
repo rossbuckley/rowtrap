@@ -10,6 +10,8 @@ use serde::Serialize;
 use stride_engine::{SafetyFindings, DetectedChainSummary, MetricsSnapshot, ProxyMode};
 use stride_license::{LicenseStatus, format_unix_date};
 
+use crate::baseline::BaselineReport;
+
 /// Hours in an average month (365.25 * 24 / 12 rounded, AWS billing convention).
 pub const HOURS_PER_MONTH: f64 = 730.0;
 
@@ -80,6 +82,25 @@ pub struct ChainReport {
     pub projected_batched_queries: u64,
     pub queries_eliminated: u64,
     pub amplification: f64,
+    /// Listed in the `--baseline` file, so it does not count.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub baselined: bool,
+    /// More parent queries of this chain that are not in the baseline.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_new_parents: Vec<String>,
+    #[serde(skip)]
+    pub parents: Vec<ParentQuery>,
+    #[serde(skip)]
+    pub child_shape: String,
+}
+
+/// A parent query of a chain, as a baseline identifies it.
+#[derive(Debug, Clone)]
+pub struct ParentQuery {
+    pub join_key: String,
+    pub table: String,
+    pub sql: String,
+    pub shape: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,7 +182,7 @@ fn aurora_estimate(
     }
 }
 
-fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
+fn join_key(parent_table: &str, c: &DetectedChainSummary) -> String {
     let side = |table: &str, fallback: &str| {
         if table.is_empty() {
             fallback.to_owned()
@@ -169,6 +190,16 @@ fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
             table.to_owned()
         }
     };
+    format!(
+        "{}.{} -> {}.{}",
+        side(parent_table, "parent"),
+        c.parent_column,
+        side(&c.child_table, "child"),
+        c.child_column
+    )
+}
+
+fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
     ChainReport {
         rank,
         parent_sql: c.parent_sql.clone(),
@@ -178,18 +209,25 @@ fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
         child_column: c.child_column.clone(),
         child_template_sql: c.child_template_sql.clone(),
         child_sql_example: c.child_sql_example.clone(),
-        join_key: format!(
-            "{}.{} -> {}.{}",
-            side(&c.parent_table, "parent"),
-            c.parent_column,
-            side(&c.child_table, "child"),
-            c.child_column
-        ),
+        join_key: join_key(&c.parent_table, c),
         observed_child_queries: c.observed_child_queries,
         projected_child_queries: c.projected_child_queries(),
         projected_batched_queries: c.collapsed_batches,
         queries_eliminated: c.queries_eliminated,
         amplification: c.amplification(),
+        baselined: false,
+        more_new_parents: Vec::new(),
+        parents: c
+            .parents
+            .iter()
+            .map(|p| ParentQuery {
+                join_key: join_key(&p.table, c),
+                table: p.table.clone(),
+                sql: p.sql.clone(),
+                shape: p.shape.clone(),
+            })
+            .collect(),
+        child_shape: c.child_shape.clone(),
     }
 }
 
@@ -197,6 +235,22 @@ impl ChainReport {
     /// Batching or eager loading this chain would save at least one round trip.
     fn is_actionable(&self) -> bool {
         self.queries_eliminated > 0 && self.amplification > 1.0
+    }
+
+    /// What this chain counts for: one, or with a baseline one for each parent query not in it.
+    pub fn new_findings(&self) -> u64 {
+        1 + self.more_new_parents.len() as u64
+    }
+
+    /// Reports the chain by these parent queries instead of the first one it was seen with.
+    pub fn show_parents(&mut self, parents: Vec<ParentQuery>) {
+        let mut parents = parents.into_iter();
+        if let Some(first) = parents.next() {
+            self.join_key = first.join_key;
+            self.parent_table = first.table;
+            self.parent_sql = first.sql;
+        }
+        self.more_new_parents = parents.map(|p| p.sql).collect();
     }
 }
 
@@ -338,6 +392,9 @@ pub struct CiGateReport {
     /// One sentence for each category that has more findings than are listed.
     pub truncation_notices: Vec<String>,
     pub audit: AuditReport,
+    /// Set by `--baseline` and `--write-baseline`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineReport>,
 }
 
 pub const EXIT_POLICY_VIOLATION: i32 = 2;
@@ -354,12 +411,21 @@ impl CiGateReport {
         stride_listen: String,
         safety: SafetyFindings,
     ) -> Self {
-        let chains = audit.chains.iter().filter(|c| c.is_actionable()).count() as u64;
-        let max_amp = audit
-            .chains
-            .iter()
+        let counted_chains = || audit.chains.iter().filter(|c| !c.baselined);
+        let chains: u64 = counted_chains()
+            .filter(|c| c.is_actionable())
+            .map(ChainReport::new_findings)
+            .sum();
+        let max_amp = counted_chains()
             .map(|c| c.amplification)
             .fold(0.0_f64, f64::max);
+        let baselined_eliminated: u64 = audit
+            .chains
+            .iter()
+            .filter(|c| c.baselined)
+            .map(|c| c.queries_eliminated)
+            .sum();
+        let eliminated = audit.queries_eliminated.saturating_sub(baselined_eliminated);
         let mut checks = vec![PolicyCheck {
             rule: "max-n1-chains".to_owned(),
             limit: policy.max_n1_chains.to_string(),
@@ -370,8 +436,8 @@ impl CiGateReport {
             checks.push(PolicyCheck {
                 rule: "max-eliminated-queries".to_owned(),
                 limit: limit.to_string(),
-                observed: audit.queries_eliminated.to_string(),
-                passed: audit.queries_eliminated <= limit,
+                observed: eliminated.to_string(),
+                passed: eliminated <= limit,
             });
         }
         if let Some(limit) = policy.max_amplification {
@@ -383,7 +449,7 @@ impl CiGateReport {
             });
         }
         let n1_ok = checks.iter().all(|c| c.passed);
-        let unbounded_ok = safety.unbounded_selects.is_empty();
+        let unbounded_ok = safety.unbounded_selects.is_empty() && safety.unbounded_selects_total == 0;
         let ddl_ok = safety.unsafe_ddl.is_empty();
         if policy.max_unbounded_rows > 0 {
             checks.push(PolicyCheck {
@@ -406,9 +472,7 @@ impl CiGateReport {
         }
 
         let chain_rule_failed = chains > policy.max_n1_chains;
-        let violating_chain_ranks = audit
-            .chains
-            .iter()
+        let violating_chain_ranks = counted_chains()
             .filter(|c| {
                 (chain_rule_failed && c.is_actionable())
                     || policy
@@ -458,12 +522,23 @@ impl CiGateReport {
             truncation_notices: safety.truncation_notices(),
             safety,
             audit,
+            baseline: None,
         }
+    }
+
+    /// The chains to show: all of them, or without the known ones if there is a baseline.
+    pub fn new_chains(&self) -> impl Iterator<Item = &ChainReport> {
+        self.audit.chains.iter().filter(|c| !c.baselined)
     }
 
     pub fn policy_passed(&self) -> bool {
         self.checks.iter().all(|c| c.passed)
     }
+}
+
+/// `1 thing` or `2 things`.
+pub fn counted(n: u64, thing: &str) -> String {
+    format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
 }
 
 // -------------------------------------------------------------------------------------------
@@ -512,12 +587,26 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
         a.assumptions.est_rtt_ms
     );
     let _ = writeln!(md);
+    if let Some(b) = &r.baseline {
+        let _ = writeln!(md, "### Baseline\n");
+        let _ = writeln!(md, "**{}**\n", md_inline(&b.summary()));
+        if let Some(note) = b.stale_note() {
+            let _ = writeln!(md, "_{note}_\n");
+            for line in b.stale_lines() {
+                let _ = writeln!(md, "- `{}`", md_inline(&line));
+            }
+            let _ = writeln!(md);
+        }
+    }
     if a.chains.is_empty() {
         let _ = writeln!(md, "No N+1 waterfall chains detected.");
+    } else if r.new_chains().next().is_none() {
+        let _ = writeln!(md, "No N+1 waterfall chains outside the baseline.");
     } else {
-        let _ = writeln!(md, "### Detected N+1 waterfall chains");
+        let new = if r.baseline.is_some() { "New" } else { "Detected" };
+        let _ = writeln!(md, "### {new} N+1 waterfall chains");
         let _ = writeln!(md);
-        for c in &a.chains {
+        for c in r.new_chains() {
             let flag = if r.violating_chain_ranks.contains(&c.rank) {
                 " — **violates policy**"
             } else {
@@ -542,6 +631,10 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
             let _ = writeln!(md);
             let _ = writeln!(md, "Parent:");
             let _ = writeln!(md, "{}", md_sql(&pretty_sql(&c.parent_sql)));
+            for parent in &c.more_new_parents {
+                let _ = writeln!(md, "Another new parent:");
+                let _ = writeln!(md, "{}", md_sql(&pretty_sql(parent)));
+            }
             let _ = writeln!(md, "Child (executed once per parent row):");
             let _ = writeln!(md, "{}", md_sql(&pretty_sql(&c.child_sql_example)));
             let _ = writeln!(md);
@@ -549,8 +642,8 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
         let _ = writeln!(
             md,
             "_Fix: eager-load the child relation (e.g. `selectinload` / `includes` / `Preload`) or fetch children with `WHERE {} = ANY($1)` once per parent result._",
-            a.chains
-                .first()
+            r.new_chains()
+                .next()
                 .map(|c| c.child_column.as_str())
                 .unwrap_or("fk")
         );
@@ -622,7 +715,7 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
                     c.failure(),
                     format!(
                         "{} N+1 chain(s), {} unbounded SELECT(s), {} unsafe migration statement(s) detected",
-                        a.chains.len(),
+                        r.new_chains().count(),
                         r.safety.unbounded_selects_total,
                         r.safety.unsafe_ddl_total
                     ),
@@ -630,7 +723,7 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
             }),
         ));
     }
-    for c in &a.chains {
+    for c in r.new_chains() {
         let violating = r.violating_chain_ranks.contains(&c.rank);
         cases.push((
             "stride.ci_gate.n1_chain".to_owned(),
@@ -646,7 +739,13 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
                     ),
                     format!(
                         "parent: {}\nchild: {}\njoin key: {}",
-                        c.parent_sql, c.child_sql_example, c.join_key
+                        std::iter::once(&c.parent_sql)
+                            .chain(&c.more_new_parents)
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\nparent: "),
+                        c.child_sql_example,
+                        c.join_key
                     ),
                 )
             }),
@@ -689,7 +788,7 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
         a.window_secs
     );
     let _ = writeln!(x, "    <properties>");
-    for (name, value) in [
+    let mut properties = vec![
         ("intercepted_queries", a.intercepted_queries),
         ("projected_stride_queries", a.projected_stride_queries),
         ("queries_eliminated", a.queries_eliminated),
@@ -697,7 +796,16 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
         ("unbounded_selects", r.safety.unbounded_selects_total),
         ("unsafe_ddl", r.safety.unsafe_ddl_total),
         ("ddl_on_new_tables", r.safety.ddl_on_new_tables),
-    ] {
+    ];
+    if let Some(b) = &r.baseline {
+        let s = &b.result;
+        properties.extend([
+            ("baseline_new", s.new_n1_chains + s.new_unbounded_selects),
+            ("baseline_suppressed", s.suppressed_n1_chains + s.suppressed_unbounded_selects),
+            ("baseline_stale", b.stale() as u64),
+        ]);
+    }
+    for (name, value) in properties {
         let _ = writeln!(x, r#"      <property name="{name}" value="{value}"/>"#);
     }
     let _ = writeln!(x, "    </properties>");
@@ -728,11 +836,17 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
             }
         }
     }
-    if !r.truncation_notices.is_empty() {
+    let mut notes = r.truncation_notices.clone();
+    if let Some(b) = &r.baseline {
+        notes.push(b.summary());
+        notes.extend(b.stale_note());
+        notes.extend(b.stale_lines());
+    }
+    if !notes.is_empty() {
         let _ = writeln!(
             x,
             "    <system-out>{}</system-out>",
-            xml_escape(&r.truncation_notices.join("\n"))
+            xml_escape(&notes.join("\n"))
         );
     }
     let _ = writeln!(x, "  </testsuite>");
@@ -875,6 +989,16 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
             r.test_exit_code
                 .map_or_else(|| "signal".to_owned(), |c| c.to_string())
         );
+        if let Some(b) = &r.baseline {
+            let _ = write!(h, "<h2>Baseline</h2><p><strong>{}</strong></p>", html_escape(&b.summary()));
+            if let Some(note) = b.stale_note() {
+                let _ = write!(h, "<p class=\"note\">{}</p><ul>", html_escape(&note));
+                for line in b.stale_lines() {
+                    let _ = write!(h, "<li><code>{}</code></li>", html_escape(&line));
+                }
+                h.push_str("</ul>");
+            }
+        }
     }
 
     // Savings
@@ -917,10 +1041,13 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
 
     // Chains
     h.push_str("<h2>Top N+1 waterfall chains</h2>");
+    let new_chains = || a.chains.iter().filter(|c| !c.baselined);
     if a.chains.is_empty() {
         h.push_str("<p>No N+1 waterfall chains were detected in the audited traffic.</p>");
+    } else if new_chains().next().is_none() {
+        h.push_str("<p>No N+1 waterfall chains outside the baseline.</p>");
     }
-    for c in a.chains.iter().take(25) {
+    for c in new_chains().take(25) {
         let violating = ci.is_some_and(|r| r.violating_chain_ranks.contains(&c.rank));
         let _ = write!(
             h,
@@ -937,7 +1064,11 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
         let _ = write!(
             h,
             "<div class=\"label\">Parent query</div><pre>{}</pre><div class=\"label\">Child query (once per parent row)</div><pre>{}</pre></div>\n",
-            highlight_sql(&pretty_sql(&c.parent_sql)),
+            std::iter::once(&c.parent_sql)
+                .chain(&c.more_new_parents)
+                .map(|sql| highlight_sql(&pretty_sql(sql)))
+                .collect::<Vec<_>>()
+                .join("</pre><div class=\"label\">Another new parent query</div><pre>"),
             highlight_sql(&pretty_sql(&c.child_sql_example))
         );
     }
@@ -1161,10 +1292,10 @@ pub fn format_utc_now() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sample_chain() -> ChainReport {
+    pub(crate) fn sample_chain() -> ChainReport {
         ChainReport {
             rank: 1,
             parent_sql: "SELECT id FROM orders WHERE user_id = 31 ORDER BY id LIMIT 50".to_owned(),
@@ -1180,10 +1311,19 @@ mod tests {
             projected_batched_queries: 3,
             queries_eliminated: 46,
             amplification: 12.5,
+            baselined: false,
+            more_new_parents: Vec::new(),
+            parents: vec![ParentQuery {
+                join_key: "orders.id -> order_items.order_id".to_owned(),
+                table: "orders".to_owned(),
+                sql: "SELECT id FROM orders WHERE user_id = ? ORDER BY id LIMIT ?".to_owned(),
+                shape: "select id from orders where user_id = ? order by id limit ?".to_owned(),
+            }],
+            child_shape: "select * from order_items where order_id = ? and note = ?".to_owned(),
         }
     }
 
-    fn sample_audit(chains: Vec<ChainReport>) -> AuditReport {
+    pub(crate) fn sample_audit(chains: Vec<ChainReport>) -> AuditReport {
         let assumptions = CostAssumptions::default();
         AuditReport {
             report_version: 1,
@@ -1261,6 +1401,7 @@ mod tests {
         let safety = SafetyFindings {
             unbounded_selects: vec![UnboundedSelect {
                 sql: "SELECT * FROM users WHERE name = '<b>'".into(),
+                shape: "select * from users where name = ?".into(),
                 max_rows: 1050,
                 executions: 2,
             }],
@@ -1326,6 +1467,59 @@ mod tests {
     }
 
     #[test]
+    fn baseline_is_shown_in_every_format_and_escaped() {
+        use crate::baseline::Baseline;
+        let mut stale = sample_chain();
+        stale.parents[0].join_key = "a|b.<i>`x` -> c.d".to_owned();
+        let known = Baseline::from_findings(&sample_audit(vec![sample_chain(), stale]), &SafetyFindings::default());
+        let mut new = sample_chain();
+        new.rank = 2;
+        new.parents[0].shape = "select id from carts".to_owned();
+        new.parents[0].sql = "SELECT id FROM carts".to_owned();
+        let mut audit = sample_audit(vec![sample_chain(), new]);
+        let result = known.suppress(&mut audit, &mut SafetyFindings::default(), 1000, true);
+        let policy = CiPolicy {
+            max_n1_chains: 0,
+            max_eliminated_queries: Some(46 + 1),
+            max_amplification: None,
+            allow_zero_queries: false,
+            max_unbounded_rows: 0,
+            block_unsafe_ddl: false,
+        };
+        let mut r = CiGateReport::evaluate(audit, policy, vec!["t".into()], Some(0), "x".into(), SafetyFindings::default());
+        r.baseline = Some(BaselineReport {
+            path: "b<1>.json".into(),
+            writing: false,
+            written: false,
+            result,
+        });
+        assert_eq!((r.exit_code, &r.violating_chain_ranks), (EXIT_POLICY_VIOLATION, &vec![2]));
+        assert_eq!(r.checks[0].observed, "1", "the known chain does not count");
+        assert_eq!(r.checks[1].observed, "1", "nor do its queries: 47 in total, 46 of them known");
+
+        let (md, xml, html) = (render_ci_markdown(&r), render_ci_junit(&r), render_audit_html(&r.audit, Some(&r)));
+        for out in [&md, &xml, &html] {
+            assert!(out.contains("New findings: 1. Suppressed by"), "{out}");
+            assert!(out.contains("1 baseline entry did not fire"), "{out}");
+            assert!(out.contains("carts") && !out.contains("user_id = 31"), "{out}");
+        }
+        assert!(md.contains("- `N+1 a\\|b.<i>'x' -> c.d: "), "{md}");
+        for out in [&xml, &html] {
+            assert!(out.contains("b&lt;1&gt;.json") && out.contains("&lt;i&gt;") && !out.contains("<i>"), "{out}");
+        }
+        assert!(xml.contains(r#"<property name="baseline_suppressed" value="1"/>"#));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["baseline"]["new_n1_chains"], 1);
+        assert_eq!(json["baseline"]["stale_n1_chains"][0]["join_key"], "a|b.<i>`x` -> c.d");
+        assert_eq!(json["audit"]["chains"][0]["baselined"], true);
+
+        r.baseline = None;
+        r.audit.chains[0].baselined = false;
+        let plain = serde_json::to_string(&r).unwrap() + &render_ci_markdown(&r) + &render_ci_junit(&r);
+        assert!(!plain.contains("baseline"), "reports do not change for anyone who has no baseline");
+    }
+
+    #[test]
     fn non_ascii_sql_renders_in_every_format() {
         // v1.0.0-v1.1.0 panicked when a keyword's length ended inside a multi-byte character.
         let texts = ["Müller", "日本語", "✅🚀", "é", "größe ✅ 名"];
@@ -1343,6 +1537,7 @@ mod tests {
             let safety = SafetyFindings {
                 unbounded_selects: vec![stride_engine::UnboundedSelect {
                     sql: format!("SELECT * FROM t WHERE name <> '{text}'"),
+                    shape: "select * from t where name <> ?".into(),
                     max_rows: 9,
                     executions: 1,
                 }],
@@ -1396,6 +1591,7 @@ mod tests {
         let safety = SafetyFindings {
             unbounded_selects: vec![stride_engine::UnboundedSelect {
                 sql: "SELECT 1".into(),
+                shape: "select ?".into(),
                 max_rows: 9,
                 executions: 1,
             }],

@@ -16,7 +16,7 @@ STRIDE runs your existing tests and migrations behind a passive PostgreSQL tap a
 
 Each failure shows the SQL, with values hidden, and says how to fix it. There is no ORM plugin, nothing to change in your code, and no extra queries against your database. STRIDE makes **no outbound requests**: there is no STRIDE server to send anything to.
 
-[Quick start](#quick-start) · [Migrations](#check-your-migrations) · [Coding agents](#self-healing-loop-for-claude-code--cursor-grok-build) · [Example failures](#what-a-failure-looks-like) · [Tested on real suites](#tested-on-real-suites) · [Limits](#limits) · [Pricing](#pricing) · [Security](SECURITY.md)
+[Quick start](#quick-start) · [Migrations](#check-your-migrations) · [Coding agents](#self-healing-loop-for-claude-code--cursor-grok-build) · [Example failures](#what-a-failure-looks-like) · [Existing problems](#already-have-problems) · [Tested on real suites](#tested-on-real-suites) · [Limits](#limits) · [Pricing](#pricing) · [Security](SECURITY.md)
 
 ## Quick start
 
@@ -189,15 +189,28 @@ The same results are written as JUnit XML, JSON and a self-contained HTML page. 
 
 ## Already have problems?
 
-For N+1s, STRIDE enforces a ceiling. It doesn't compare your branch with `main`. If your suite has 12 chains today, start there so the build is green, then lower the number as you fix them:
+Record them once, and STRIDE fails only on new ones. *(New in v1.2.0, which isn't released yet. To try it now, build from `main`: `cargo install --locked --git https://github.com/rossbuckley/stride stride-cli`.)*
 
-```yaml
-max-n1-chains: "12" # then 11, 10, … 0
+**1. Write a baseline** from your whole test suite, and commit it:
+
+```bash
+stride ci-gate --write-baseline .stride-baseline.json -- pytest -q
 ```
 
-Because it is a count, fixing one chain and adding another keeps the build green until you lower the ceiling. At `0`, the default, every detected chain fails the build.
+**2. Use it in CI:**
 
-If an existing export or report legitimately returns many rows, raise `max-unbounded-rows`, or set it to `"0"` to turn that check off.
+```yaml
+baseline: .stride-baseline.json
+```
+
+From then on, every N+1 and unbounded `SELECT` that isn't in the file fails the build, even if you fixed another one in the same pull request. The report counts what was suppressed, and lists entries that didn't fire. If those are fixed, write the baseline again, so they can't come back unnoticed.
+
+- **Test data doesn't matter.** An entry is the shape of a query, not how often it ran or how many rows it returned. If you change the query itself, it counts as new.
+- **No values in the file.** It holds table and column names and SQL with every literal replaced by `?`: no comments, times or local paths. It is sorted, so diffs are easy to review. Check them like code: adding an entry silences a finding.
+- **It can't fail quietly.** A missing, invalid or hand-edited baseline stops the build with exit code `4`, before your tests run.
+- **Migration locks are never baselined.**
+
+You can also set a ceiling with `max-n1-chains`, but that is only a count: fixing one chain and adding another keeps the build green. If an existing export legitimately returns many rows, you can raise `max-unbounded-rows`, or set it to `"0"` to turn that check off.
 
 ## Tested on real suites
 
@@ -233,6 +246,8 @@ No test broke and there were no wire errors. The planted N+1s were a role-named 
 | `test-command` | after `--` | required | command to run behind the tap |
 | `max-n1-chains` | `--max-n1-chains` | `0` | N+1 chains allowed |
 | `max-unbounded-rows` | `--max-unbounded-rows` | `1000` | fail when a `SELECT` without `LIMIT` or `FETCH FIRST` returns at least this many rows; `0` turns the check off |
+| `baseline` | `--baseline` | none | file of known N+1s and unbounded `SELECT`s that don't fail the build ([how](#already-have-problems)); from v1.2.0 |
+| — | `--write-baseline` | — | write that file from this run, and pass if the tests passed; from v1.2.0 |
 | `block-unsafe-ddl` | `--block-unsafe-ddl` | `false` | fail on migration statements that take dangerous locks |
 | `max-eliminated-queries` | `--max-eliminated-queries` | unlimited | redundant queries allowed |
 | `max-amplification` | `--max-amplification` | unlimited | child queries issued ÷ child queries needed, per chain |
@@ -251,7 +266,7 @@ Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. 
 | `0` | tests passed, policy passed |
 | `2` | tests passed, but a check failed: N+1, unbounded `SELECT` or migration lock |
 | `3` | licence error |
-| `4` | nothing was checked: no queries went through the tap, or an internal error |
+| `4` | nothing was checked: no queries went through the tap, the baseline file is missing or invalid, or an internal error |
 | other | your test command failed; its own exit code is kept |
 
 ## Run it locally or in other CI

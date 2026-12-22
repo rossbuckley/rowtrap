@@ -1,3 +1,4 @@
+mod baseline;
 mod report;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -22,6 +23,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use crate::baseline::{Baseline, BaselineReport};
 use crate::report::{
     AuditReport, CiGateReport, CiPolicy, CostAssumptions, TAP_BYPASSED_HELP, new_table_note, render_audit_html,
     render_ci_junit, render_ci_markdown,
@@ -326,6 +328,16 @@ struct CiGateArgs {
     /// CONCURRENTLY, FOREIGN KEY/CHECK without NOT VALID, ALTER COLUMN ... TYPE
     #[arg(long, default_value_t = false)]
     block_unsafe_ddl: bool,
+
+    /// Ignore the N+1 chains and unbounded SELECTs listed in this file, and fail on every other one.
+    /// Migration locks are never ignored
+    #[arg(long, value_name = "PATH", conflicts_with = "write_baseline")]
+    baseline: Option<PathBuf>,
+
+    /// Record this run's N+1 chains and unbounded SELECTs in a baseline file and pass, if the tests
+    /// passed. Replaces the file, so run the whole suite
+    #[arg(long, value_name = "PATH")]
+    write_baseline: Option<PathBuf>,
 
     /// Write GitHub-flavored Markdown report (e.g. for $GITHUB_STEP_SUMMARY)
     #[arg(long)]
@@ -1186,6 +1198,16 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     }
     eprintln!("stride ci-gate: license tier {}", license.summary());
 
+    // Before the tests start: a broken baseline must never look like a pass, or like no baseline.
+    let known = match args.baseline.as_deref().map(Baseline::load).transpose() {
+        Ok(known) => known,
+        Err(e) => {
+            eprintln!("stride ci-gate: baseline error: {e}");
+            eprintln!("stride ci-gate: create the file with --write-baseline and commit it");
+            return ExitCode::from(EXIT_INTERNAL_ERROR);
+        }
+    };
+
     let upstream_label = args.upstream.upstream.clone();
     let safety = SafetyLog::new(SafetyPolicy {
         max_unbounded_rows: args.max_unbounded_rows,
@@ -1280,14 +1302,24 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     }
 
     let snap = server.telemetry.snapshot();
-    let audit = AuditReport::build(
+    let mut audit = AuditReport::build(
         &snap,
         started.elapsed().as_secs_f64(),
         &upstream_label,
         &license,
         &args.report.assumptions(),
     );
-    let report = CiGateReport::evaluate(
+    let mut findings = safety.findings();
+    // Writing compares the run with its own findings, so all of them are known.
+    let writing = args
+        .write_baseline
+        .as_ref()
+        .map(|_| Baseline::from_findings(&audit, &findings));
+    let suppressed = known.as_ref().or(writing.as_ref()).map(|b| {
+        let complete = test_exit_code == Some(0) && audit.intercepted_queries > 0;
+        b.suppress(&mut audit, &mut findings, args.max_unbounded_rows, complete)
+    });
+    let mut report = CiGateReport::evaluate(
         audit,
         CiPolicy {
             max_n1_chains: args.max_n1_chains,
@@ -1300,12 +1332,31 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         args.command.clone(),
         test_exit_code,
         addr.to_string(),
-        safety.findings(),
+        findings,
     );
     let server_telemetry = server.telemetry.clone();
     let _ = server.drain(Duration::from_millis(500)).await;
 
     let mut write_err = None;
+    if let (Some(path), Some(result)) = (args.baseline.as_ref().or(args.write_baseline.as_ref()), suppressed) {
+        let mut written = false;
+        // Migration locks fail the run but have no place in the file, so they don't stop it. Failed
+        // tests, no queries or more findings than can be listed would make it incomplete.
+        if let Some(new) = writing.filter(|_| {
+            report.test_exit_code == Some(0) && !report.tap_bypassed && report.safety.unbounded_selects_total == 0
+        }) {
+            match new.to_json().map_err(BoxError::from).and_then(|json| write_file(path, &json)) {
+                Ok(()) => written = true,
+                Err(e) => write_err = Some(format!("{}: {e}", path.display())),
+            }
+        }
+        report.baseline = Some(BaselineReport {
+            path: path.display().to_string(),
+            writing: args.write_baseline.is_some(),
+            written,
+            result,
+        });
+    }
     if let Some(path) = &args.markdown_out {
         if let Err(e) = write_file(path, &render_ci_markdown(&report)) {
             write_err = Some(format!("{}: {e}", path.display()));
@@ -1352,10 +1403,19 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     for notice in &report.truncation_notices {
         eprintln!("  - {notice}");
     }
+    if let Some(b) = &report.baseline {
+        eprintln!("  - baseline: {}", b.summary());
+        if let Some(note) = b.stale_note() {
+            eprintln!("  - baseline: {note}");
+        }
+        for line in b.stale_lines().iter().take(5) {
+            eprintln!("    did not fire: {line}");
+        }
+    }
     for c in report.checks.iter().filter(|c| !c.passed) {
         eprintln!("  - {}", c.failure());
     }
-    for c in a.chains.iter().take(5) {
+    for c in report.new_chains().take(5) {
         eprintln!(
             "  - chain {}: {} ({} child queries, {:.1}x amplification)",
             c.rank, c.join_key, c.observed_child_queries, c.amplification

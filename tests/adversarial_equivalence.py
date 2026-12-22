@@ -1834,6 +1834,7 @@ esac
                     "STRIDE_MAX_ELIMINATED": "",
                     "STRIDE_MAX_AMP": "",
                     "STRIDE_MAX_UNBOUNDED": "1000",
+                    "STRIDE_BASELINE": "",
                     "STRIDE_BLOCK_DDL": block_ddl,
                     "STRIDE_BURST_GAP_MS_INPUT": "",
                     "STRIDE_ALLOW_ZERO": "false",

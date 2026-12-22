@@ -4,6 +4,7 @@ pub mod lineage;
 pub mod redact;
 pub mod safety;
 pub mod session;
+pub mod shape;
 pub mod telemetry;
 
 pub use buffer::{BufferKey, DEFAULT_MAX_BUFFER_BYTES, DEFAULT_MICRO_BUFFER_TTL, MicroBuffer};
@@ -13,8 +14,9 @@ pub use safety::{
     DdlRule, MAX_FINDINGS, SafetyFindings, SafetyLog, SafetyPolicy, UnboundedSelect, UnsafeDdl,
 };
 pub use session::{EngineConfig, handle_client_connection};
+pub use shape::sql_shape;
 pub use control::{ControlPlane, DEFAULT_QUARANTINE_THRESHOLD};
 pub use telemetry::{
-    ChainBatchEvent, DetectedChainSummary, HotPathStageBreakdownUs, IsolationPolicy,
+    ChainBatchEvent, ChainParent, DetectedChainSummary, HotPathStageBreakdownUs, IsolationPolicy,
     MetricsSnapshot, OperationsSnapshot, ProxyMode, REPORT_SQL_MAX_CHARS, Telemetry,
 };
