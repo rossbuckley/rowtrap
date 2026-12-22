@@ -115,7 +115,7 @@ jobs:
 
       - name: Eager-loaded test (must pass)
         id: eager
-        uses: rossbuckley/stride@v1.1.2
+        uses: rossbuckley/stride@v1.2.0
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
         with:
@@ -129,4 +129,4 @@ jobs:
         run: |
           test "${EXIT_CODE}" = "0"
           jq -e '.exit_code == 0 and .audit.chains == []' "${RUNNER_TEMP}/eager/n1-report.json"
-          "${RUNNER_TEMP}/stride-bin/stride" --version | grep -Fx "stride 1.1.2"
+          "${RUNNER_TEMP}/stride-bin/stride" --version | grep -Fx "stride 1.2.0"
