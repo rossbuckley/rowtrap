@@ -14,9 +14,9 @@ STRIDE runs your existing tests and migrations behind a passive PostgreSQL tap a
 | **Unbounded `SELECT`s** | a query with no `LIMIT` that returns 1,000 rows or more | on |
 | **Dangerous migration locks** | `CREATE INDEX` without `CONCURRENTLY`, and other DDL that blocks a live table | opt-in |
 
-Each failure shows the SQL, with values hidden, and says how to fix it. There is no ORM plugin, nothing to change in your code, and no extra queries against your database. STRIDE makes **no outbound network requests**: there is no STRIDE server to send anything to.
+Each failure shows the SQL, with values hidden, and says how to fix it. There is no ORM plugin, nothing to change in your code, and no extra queries against your database. STRIDE makes **no outbound requests**: there is no STRIDE server to send anything to.
 
-[Quick start](#quick-start) · [Migrations](#check-your-migrations) · [Example failures](#what-a-failure-looks-like) · [Tested on real suites](#tested-on-real-suites) · [Limits](#limits) · [Pricing](#pricing) · [Security](SECURITY.md)
+[Quick start](#quick-start) · [Migrations](#check-your-migrations) · [Coding agents](#self-healing-loop-for-claude-code--cursor-grok-build) · [Example failures](#what-a-failure-looks-like) · [Tested on real suites](#tested-on-real-suites) · [Limits](#limits) · [Pricing](#pricing) · [Security](SECURITY.md)
 
 ## Quick start
 
@@ -109,6 +109,12 @@ Turn on `block-unsafe-ddl` in the step that runs your migrations:
 It flags `CREATE INDEX` and `DROP INDEX` without `CONCURRENTLY`, `FOREIGN KEY` and `CHECK` constraints added without `NOT VALID`, and `ALTER COLUMN … TYPE`.
 
 **Start from a database that already has your main branch's schema**, so that only the new migrations are checked. Replaying the full history on an empty database checks every old migration again. It can also hide problems: a table created earlier in the same transaction is exempt, because no one else can be using it yet. The report says how many statements were exempt.
+
+## Self-Healing Loop for Claude Code & Cursor (Grok Build)
+
+Coding agents write N+1s that pass every test. Give yours the [STRIDE skill](skills/stride-gate/SKILL.md): after it changes database code, it runs your tests behind STRIDE, reads the findings, fixes the cause and runs again until the result is clean. An optional hook runs the check even if the agent forgets.
+
+Local agent runs are free and need no licence key. STRIDE makes no outbound requests. Setup for Claude Code, Cursor, Codex CLI and Gemini CLI is in [docs/AGENTS.md](docs/AGENTS.md).
 
 ## What a failure looks like
 
@@ -262,21 +268,28 @@ stride ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
 
 ## Pricing
 
-- **Free** for local runs and public repositories, with the full gate and full reports.
-- **£99 per team per year** for private repositories. One flat price, no per-seat maths: [buy on Gumroad](https://buckleyross.gumroad.com/l/stride-ci-gate).
-- Your licence key is emailed within 24 hours of purchase. Gumroad's own keys are not used; yours starts with `stride1.`
-- Support is by email at ross.buckley@icloud.com: best effort, **no SLA**. This is a small, sharp tool, priced like one.
+**Free:** local runs, Claude Code and Cursor (Grok Build) agent runs, and public repositories. You get the full gate and full reports, with no licence key.
 
-Save the key as a repository secret named `STRIDE_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. STRIDE removes the key from your test command's environment, though other processes on the same runner could still read it ([details](SECURITY.md#licence-key)).
+- **Private-repo CI gate: $499 per organisation per year, flat.** Covers unlimited private repositories. [Buy with Stripe](https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00). You get an offline Ed25519 licence key by email within 24 hours, an automatic PDF invoice from Stripe, and support by email at ross.buckley@icloud.com: best effort, no SLA.
+- **Active production proxy (early access): $249 per month per cluster.** STRIDE also includes an [active proxy](docs/PROXY.md) that rewrites N+1 queries as they run, which cuts query volume with no application code changes. To try it, email ross.buckley@icloud.com about a 14-day read-only shadow-mode ROI trial: STRIDE forwards every query unchanged and reports what it would save.
+- **OEM / engine licensing.** The underlying `pgwire` v3 engine, written in Rust, is available for commercial OEM licensing.
+
+Your CI licence key starts with `stride1.` Save it as a repository secret named `STRIDE_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. STRIDE removes the key from your test command's environment, though other processes on the same runner could still read it ([details](SECURITY.md#licence-key)).
 
 **Ask your manager to expense it** (copy and paste for Slack):
-> Can I expense £99/year for STRIDE ci-gate? It fails builds on Postgres problems that pass tests and review, then hurt prod: N+1 queries, unbounded SELECTs and migrations that lock live tables.
-> One flat team price, and it runs entirely in our own CI, with no vendor server involved: https://buckleyross.gumroad.com/l/stride-ci-gate
+> Can I expense $499/year for STRIDE? It fails builds on Postgres problems that pass tests and review, then hurt prod: N+1 queries, unbounded SELECTs and migrations that lock live tables.
+> One flat price covers every private repo in our organisation, with an invoice from Stripe. It runs entirely in our own CI and makes no outbound requests: https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00
 > It's free on public repos and locally, so we can try it first.
 
 ## Security
 
-STRIDE runs inside your own runner, makes no outbound network requests, and hides the values in the SQL it reports. GitHub itself stores your job logs and the job summary, and on a public repository anyone can read them, including table and column names. [SECURITY.md](SECURITY.md) covers this, how to verify the binary, and what STRIDE doesn't protect against.
+STRIDE runs inside your own runner, makes no outbound requests, and hides the values in the SQL it reports. GitHub itself stores your job logs and the job summary, and on a public repository anyone can read them, including table and column names. [SECURITY.md](SECURITY.md) covers this and what STRIDE doesn't protect against.
+
+To check that a downloaded release was built by this repository's public workflow:
+
+```bash
+gh attestation verify stride-linux-x86_64.tar.gz --repo rossbuckley/stride
+```
 
 ## Also in this repo
 
