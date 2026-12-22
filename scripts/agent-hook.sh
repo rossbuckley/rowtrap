@@ -145,10 +145,10 @@ fi
 
 tests="$(jq -r '.test_exit_code' "$report")"
 if [ "$tests" != 0 ]; then
-  cannot_check "The test command failed (exit $tests). Fix the tests, then run STRIDE again."
+  cannot_check "The test command failed (exit $tests). Fix the tests, then re-run stride ci-gate with your test command (do not invoke agent-hook.sh directly)."
 fi
 if [ "$(jq -r '.tap_bypassed' "$report")" = true ]; then
-  block "STRIDE saw 0 queries, so nothing was checked. This is not a pass. Export DATABASE_URL in the hook's environment, or pass DB_PORT=\$STRIDE_PORT to the app, then run STRIDE again."
+  block "STRIDE saw 0 queries, so nothing was checked. This is not a pass. Export DATABASE_URL in the hook's environment, or pass DB_PORT=\$STRIDE_PORT to the app, then re-run stride ci-gate with your test command (do not invoke agent-hook.sh directly)."
 fi
 case "$(jq -r '.exit_code' "$report")" in
   0) allow ;;
@@ -161,7 +161,7 @@ block "$(jq -r '
   def more($n; $what): if $n > 5 then "  ...and \($n - 5) more \($what)" else empty end;
   .violating_chain_ranks as $bad
   | [.audit.chains[] | select(.rank as $r | $bad | index($r))] as $chains
-  | "STRIDE: \(.verdict | clean). Fix the cause in the code, then run it again until it exits 0.",
+  | "STRIDE: \(.verdict | clean). Fix the cause in the code, then re-run stride ci-gate with your test command (do not invoke agent-hook.sh directly) until it exits 0.",
     ($chains[:5][]
       | "- N+1 \(.join_key | clean): 1 parent query led to \(.observed_child_queries) child queries.",
         "    parent: \(.parent_sql | clean)",
