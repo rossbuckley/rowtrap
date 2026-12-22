@@ -57,7 +57,7 @@ Bind the metrics/control listener to a private interface or set `--control-token
 
 ## `stride audit` and the executive report
 
-Passive mode: every query is forwarded unmodified, and STRIDE reports what collapsing *would* do.
+Passive mode: every query is forwarded unmodified, and STRIDE reports the N+1s it sees and what batching them *would* save.
 
 ```bash
 stride audit --listen 0.0.0.0:6432 --upstream db.internal:5432 \
@@ -68,8 +68,21 @@ On shutdown it writes a single-file HTML report with no scripts, fonts or extern
 print-ready, plus a JSON version. Both contain:
 - intercepted vs projected queries, collapse ratio and QPS reduction
 - latency saved at `--est-rtt-ms`
+- a waste summary: each chain's share of the observed queries and of the time they waited for PostgreSQL, measured on
+  the wire, plus its call site if the SQL has [comments that name one](../README.md#what-the-waste-summary-shows)
 - the top N+1 chains with formatted parent and child SQL plus the join key
 - savings estimates for RDS Multi-AZ (instance-class downsize heuristic) and Aurora Serverless v2
+
+**Loops over a connection pool.** From v1.3.0 on, `stride audit` matches queries across connections, with the same index,
+rules and [limits](../README.md#limits) as `ci-gate`. Two things follow from that:
+- **The proxy can't make those savings.** It batches the queries of one connection. The projected totals and savings
+  estimates include every N+1, so the report says how many of the eliminated queries can only be saved by fixing the code
+  (`queries_eliminated_across_connections` in the JSON).
+- **On live traffic, unrelated requests can look like one loop.** If one request lists authors while at least 3 others each
+  load the books of one of them within 500 ms, that is reported as an N+1. Check a chain in the code before you act on it.
+
+`--burst-gap-ms` sets the longest pause within a loop. The default is 15 ms on one connection, as in the proxy, and 500 ms
+across connections, as in `ci-gate`.
 
 Every Aurora input is a flag and is printed in the report: `--aurora-io-per-query`, `--aurora-io-usd-per-million` (0.20),
 `--aurora-acu-seconds-per-query`, `--aurora-acu-hour-usd`, `--production-qps`. They are projections from observed traffic,

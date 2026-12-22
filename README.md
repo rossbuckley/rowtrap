@@ -12,7 +12,7 @@
 
 **The gate runs in CI and local dev only, never in front of production.** It makes **no outbound requests** and has no telemetry. It forwards your tests' queries unchanged and sends none of its own.
 
-**It reads the wire, not your code,** so there is no plugin and nothing to change in your app. Tested with Go (`pgxpool`), Node (`pg`, Prisma) and Python (Django, SQLAlchemy / FastAPI).
+**It reads the wire, not your code,** so there is no plugin and nothing to change in your app. If your queries already carry SQL comments that say where they come from, the report [names the call site](#what-the-waste-summary-shows) too. Tested with Go (`pgxpool`), Node (`pg`, Prisma) and Python (Django, SQLAlchemy / FastAPI).
 
 **Free** locally and on public repositories. Private repositories: **$499 per organisation per year**, flat.
 
@@ -25,7 +25,7 @@
 **In GitHub Actions,** replace your test step with this:
 
 ```yaml
-- uses: rossbuckley/stride@v1.2.0
+- uses: rossbuckley/stride@v1.3.0
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -91,7 +91,7 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements.txt
 
-      - uses: rossbuckley/stride@v1.2.0
+      - uses: rossbuckley/stride@v1.3.0
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
         with:
@@ -107,7 +107,7 @@ jobs:
 If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 
 ```yaml
-- uses: rossbuckley/stride@v1.2.0
+- uses: rossbuckley/stride@v1.3.0
   env:
     DB_HOST: "127.0.0.1"
   with:
@@ -121,7 +121,7 @@ If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 Turn on `block-unsafe-ddl` in the step that runs your migrations:
 
 ```yaml
-- uses: rossbuckley/stride@v1.2.0
+- uses: rossbuckley/stride@v1.3.0
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -147,14 +147,14 @@ The hook can't trap the agent in a loop: it steps in once per turn in Claude Cod
 
 ## What a failure looks like
 
-These are unedited v1.2.0 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
+These are unedited v1.3.0 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
 
 **N+1**, from [`lazy_n1_test.py`](tests/ci_gate_fixtures/lazy_n1_test.py), a test that passes while running 51 queries:
 
 ````markdown
 ## ❌ STRIDE Gate: FAIL: N+1 policy violation
 
-`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.2.0
+`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.3.0
 
 | Policy | Limit | Observed | Result |
 |---|---:|---:|:---:|
@@ -162,6 +162,17 @@ These are unedited v1.2.0 reports. Values are hidden by default: strings show as
 | `max-unbounded-rows` | 1000 | none | pass |
 
 **51 queries intercepted → 5 with STRIDE** (46 eliminated, 10.20x collapse, 90.2% fewer backend round trips; ~92.0 ms saved at 2.0 ms RTT).
+
+### Waste summary
+
+**1 N+1 chain took 98.0% of all queries and 75.4% of the DB time.** 46 of these 50 queries are avoidable.
+
+| Chain | Origin | Queries | DB Time | Share of Total |
+|---|---|---:|---:|---|
+| `orders.id -> order_items.order_id` | - | 50 | 5.1 ms | 75.4% of DB time, 98.0% of queries |
+| **Whole run** | | 51 | 6.7 ms | |
+
+_DB time is the round trip of each query, measured on the wire and added up over all connections._
 
 ### Detected N+1 waterfall chains
 
@@ -214,6 +225,14 @@ CREATE INDEX idx_t_ref ON stride_gate_fixture.t (ref)
 _Fix: Use CREATE INDEX CONCURRENTLY, outside a transaction._
 ````
 
+### What the waste summary shows
+
+For each N+1, the report gives its share of all queries and of the time spent waiting for PostgreSQL. The chain that costs the most time comes first. STRIDE times each query on the wire, from sending it to PostgreSQL until the answer is complete, and sends no queries of its own to do so.
+
+- **The numbers describe what STRIDE saw:** your test run in `ci-gate`, or the observed traffic in `stride audit`. Test databases are small and close by, so a share of a test run is not a share of production load, p99 latency or your RDS bill.
+- **They change from run to run,** so they never affect the verdict and are never written to a baseline.
+- **Origin is the call site,** if your SQL says so. STRIDE reads [SQLCommenter](https://google.github.io/sqlcommenter/) and Marginalia comments, and plain ones like `/* app/views.py:42 */`. The report then shows the most common one for each N+1 and unbounded `SELECT`, for example `app/views.py:42 (/authors)`. Without comments, it shows `-`. Comments never change what is found, or a baseline.
+
 The same results are written as JUnit XML, JSON and a self-contained HTML page. The file paths and exit code are also available as step outputs, including when the gate fails the build.
 
 ## Already have problems?
@@ -236,10 +255,10 @@ Unmodified open-source projects, with the default settings:
 | Project | Stack | Tests | Queries | N+1 chains reported |
 |---|---|---:|---:|---|
 | [healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 pass | 56,317 | 0 in each of 3 runs |
-| [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLAlchemy, psycopg 3 | 58 of 58 pass | 581 | 0 |
+| [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLAlchemy, psycopg 3 | 58 of 58 pass | about 580 | 0 |
 | [Umami](https://github.com/umami-software/umami) API suite | Next.js, Prisma | 278 of 279 pass; the other also fails without STRIDE | about 4,980 | 0 in 11 of 12 runs; [one false positive](docs/FAQ.md#will-it-spam-our-ci-with-false-positives) in the other |
 
-Healthchecks and FastAPI ran on the published v1.2.0 binary, and Umami on a build of the same Rust code. No unbounded `SELECT`s were reported. These projects are not affiliated with STRIDE.
+Healthchecks and FastAPI ran on a v1.3.0 build, and Umami on a build of the v1.2.0 code. No unbounded `SELECT`s were reported. These projects are not affiliated with STRIDE.
 
 A clean result means little if the gate can't fail, so [this repository's smoke test](.github/workflows/smoke.yml) checks that the published action still blocks an N+1, an unbounded `SELECT` and five unsafe migration statements.
 
@@ -261,7 +280,9 @@ A clean result means little if the gate can't fail, so [this repository's smoke 
 - **N+1: loops that also write are missed.** A write on the same connection between the reads resets detection, because those reads can't safely be batched. Across connections, writes don't reset it, so such a loop can be reported.
 - **Unbounded `SELECT`: your test data has to reach the threshold.** STRIDE counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
 - **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. STRIDE can't know how big your production table is, so it also flags changes that would be quick on a small one.
-- **Query-heavy suites run slower.** The healthchecks suite (56,317 queries) took about 19% longer behind STRIDE: 12.9 s instead of 10.8 s, the average of three runs each on an Apple M5 laptop.
+- **Query-heavy suites run slower.** The healthchecks suite (56,317 queries) took about 16% longer behind STRIDE: 12.6 s instead of 10.9 s, the average of three runs each on an Apple M5 laptop.
+- **Waste summary: some queries fit two N+1s.** The table then counts them in both, the headline once, and the report says so. It can tell for the first 4,096 different child queries of a run. The terminal lists the 5 most expensive chains and says how many more there are; the job summary and the JSON report list all of them.
+- **Call sites depend on your comments.** STRIDE shows only what they say, which can be a controller and route without a file or line. It reads nine keys (`action`, `application`, `controller`, `db_driver`, `file`, `framework`, `job`, `line`, `route`) and ignores the rest. A comment over 2,048 bytes is not read. Values are cut to 80 characters, and file paths to their last 120. For each finding, it remembers the first 64 different call sites and shows the most common of those.
 - **Plain connections only.** The tap doesn't offer TLS to your tests, so `sslmode=require` in `DATABASE_URL` fails, with a hint. Use `sslmode=disable` for this step.
 - **Reports list at most 500 unbounded `SELECT`s and 500 migration statements.** If there are more, the report says so and gives the total.
 - **Projected savings can shift by a query or two between runs** on a busy machine, so prefer `max-n1-chains` over exact query budgets.
@@ -302,13 +323,13 @@ Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. 
 Local runs are free and need no key. On a Mac with Apple Silicon:
 
 ```bash
-sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.2.0/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
+sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.3.0/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
 
 On x86-64 Linux, download the static binary from [Releases](https://github.com/rossbuckley/stride/releases/latest). Anywhere else, including Intel Macs, build it (needs Rust, a C toolchain and cmake):
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.2.0 stride-cli
+cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.3.0 stride-cli
 ```
 
 Then run your tests behind it:
@@ -348,7 +369,7 @@ gh attestation verify stride-macos-arm64.tar.gz --repo rossbuckley/stride
 The same binary includes two other commands that can sit in front of a live database, but only if you deploy them there yourself. `ci-gate` never rewrites a query. Both are open source and never ask for a licence; architecture, benchmarks and supported drivers are in [docs/PROXY.md](docs/PROXY.md).
 
 - `stride proxy` collapses N+1s at runtime, with no application code changes. A **commercial production sidecar** is in early access at **$249/month per cluster**: a 14-day read-only shadow-mode ROI report, fail-open guardrails and commercial support. Email ross.buckley@icloud.com to join.
-- `stride audit` forwards every query unchanged, and reports what the proxy would save.
+- `stride audit` forwards every query unchanged, and reports the N+1s in the traffic it sees, with a waste summary and projected savings. Like `ci-gate`, it follows loops across a connection pool, and says which savings need a code fix because the proxy can't make them. [What to know on live traffic](docs/PROXY.md#stride-audit-and-the-executive-report).
 
 The `pgwire` v3 engine, written in Rust, is also available for commercial OEM licensing.
 

@@ -9,9 +9,14 @@ One page. Every claim below can be checked in this repository's source.
   update check. The GitHub Action downloads one thing, the STRIDE release itself, unless you
   supply your own binary with `stride-bin`.
 - **Values are removed from SQL before it is recorded.** In `ci-gate` and `audit`, string literals
-  become `'?'`, numbers become `?`, and comments are dropped. This applies to the console output
+  become `'?'`, numbers become `?`, and comments are removed. This applies to the console output
   and to the Markdown, JSON, JUnit and HTML reports. `--show-sql-literals` turns it off for local
   debugging. The action has no input for it.
+- **Call sites are read from SQL comments.** If a comment names one, the reports show it. STRIDE
+  reads nine keys, such as `controller`, `route`, `file` and `line`, and drops everything else in
+  the comment, trace ids included. Values that look like ids, tokens or email addresses are dropped
+  or replaced by `:id`, and home folders are cut from paths. It can't recognise every sensitive
+  value, so don't put one in those keys.
 - **What is still visible.** Reports contain table, column and constraint names, the shape of the
   flagged queries, and the test command you configured. Your tests' own output is passed through
   unchanged: STRIDE does not filter it.

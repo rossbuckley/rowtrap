@@ -1,6 +1,6 @@
 name: Release
 
-# Tag a release (e.g. v1.2.0) to build the static Linux binary the composite action downloads, so
+# Tag a release (e.g. v1.3.0) to build the static Linux binary the composite action downloads, so
 # customer PRs never compile Rust, and a macOS binary for local runs on Apple Silicon. Nothing is
 # published unless both builds pass. Third-party actions are pinned to commits.
 on:
