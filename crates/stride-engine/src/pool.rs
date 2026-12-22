@@ -29,12 +29,15 @@ use crate::telemetry::{ChainChild, Telemetry};
 
 /// An N+1 needs this many different parent keys. Smaller results are never published.
 const MIN_DISTINCT_KEYS: usize = 3;
-/// Parent results kept for the whole run, over all databases. The oldest go first.
+/// Parent results kept for the whole run, over all databases and users. Results are dropped in the
+/// order they arrived: being matched does not protect one, and old results are not removed early.
+/// Losing one can hide a chain, lower its count, or credit another recent query on the same table.
 pub const MAX_POOL_PARENTS: usize = 256;
-/// Estimated size of those results.
+/// Estimated size of those results. A single result over this empties the index.
 pub const MAX_POOL_BYTES: usize = 16 * 1024 * 1024;
 const SHARDS: usize = 16;
-/// Bursts tracked per shard.
+/// Bursts tracked per shard. Expired ones go first, then the least recently used. A chain that is
+/// already reported stays reported.
 const MAX_BURSTS_PER_SHARD: usize = 256;
 
 /// The database a connection uses. Connections only ever see parents of the same scope.
@@ -807,6 +810,27 @@ mod tests {
         let huge: Arc<str> = Arc::from("x".repeat(MAX_POOL_BYTES + 1));
         parent(&a, &huge, "authors", 1..=5);
         assert_eq!(run.index.parents.read().unwrap().parents.len(), 0);
+    }
+
+    #[test]
+    fn the_oldest_parent_goes_first_even_while_it_is_matched() {
+        let found_after = |others: usize| {
+            let run = Run::new(WINDOW);
+            let [a, mut b, mut c] = run.conns();
+            let other_database = run.conn("other", "app");
+            parent(&a, "p", "authors", 1..=6);
+            run.child(&mut b, "books", "author_id", 1);
+            run.child(&mut c, "books", "author_id", 2);
+            for _ in 0..others {
+                parent(&other_database, "q", "tags", 1..=3);
+            }
+            for id in 3..=6 {
+                run.child(if id % 2 == 0 { &mut c } else { &mut b }, "books", "author_id", id);
+            }
+            run.parents()
+        };
+        assert_eq!(found_after(MAX_POOL_PARENTS - 1), ["authors"]);
+        assert!(found_after(MAX_POOL_PARENTS).is_empty());
     }
 
     #[test]

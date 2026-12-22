@@ -201,7 +201,8 @@ struct AuditBurst {
     amounts: Contribution,
 }
 
-/// Bursts tracked per connection. They are dropped at every burst gap and write anyway.
+/// Bursts tracked per connection. They are dropped at every burst gap and write anyway. At the limit
+/// all of them are dropped at once: chains already reported stay, and later keys start a new burst.
 const MAX_AUDIT_BURSTS: usize = 512;
 /// A better-fitting parent only beats a more recent one if at most this many results lie between
 /// them: a small table read long ago fits by coincidence.
