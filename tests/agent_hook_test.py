@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import psycopg
@@ -45,6 +46,14 @@ EAGER = (PYTHON, str(FIXTURES / "eager_test.py"))
 SPY = ("sh", "-c", 'echo ran >> "$CALLS"; exec "$0" "$1"', PYTHON)
 SPY_LAZY, SPY_EAGER = (*SPY, LAZY[1]), (*SPY, EAGER[1])
 
+# An app with a known N+1 (`items`), and later a new one (`events`).
+LEGACY = (*SPY[:2], SPY[2] + ' "$2"', PYTHON, str(FIXTURES / "legacy_app_test.py"), "items")
+WITH_NEW = (*SPY[:2], SPY[2] + ' "$2" "$3"', *LEGACY[3:], "events")
+NEW_CHAIN = "orders.id -> shipping_events.order_id"
+BASELINE = ".stride-baseline.json"
+NO_CHEATING = "Do not edit the baseline, run `--write-baseline`, raise limits, allow zero queries, or remove tests"
+REFUSED = "Do not edit the baseline or run `--write-baseline` to silence a finding."
+
 results: list[bool] = []
 
 
@@ -54,6 +63,11 @@ results: list[bool] = []
 def check(name: str, passed: object, detail: object = "") -> None:
     results.append(bool(passed))
     print(f"PASS {name}" if passed else f"FAIL {name}   <<< {str(detail)[:600]}", flush=True)
+
+
+def commit(folder: Path) -> None:
+    git(folder, "add", "-Af")
+    git(folder, "commit", "-qm", "change")
 
 
 def git(folder: Path, *args: str) -> None:
@@ -158,7 +172,7 @@ class Run:
     @property
     def one_line(self) -> bool:
         """One message for the user, and no bash error such as `line 12: ...`."""
-        return self.err.count("\n") == 1 and "line " not in self.err
+        return self.err.count("\n") == 1 and not re.search(r"\bline \d", self.err)
 
     def __str__(self) -> str:
         return f"exit {self.code} in {self.seconds:.1f}s: {self.all}"
@@ -250,6 +264,16 @@ def run_skill_checks(report: Path) -> None:
             "null" not in found.stdout and json.loads(found.stdout)[name],
             found.stdout + found.stderr,
         )
+    baseline = report.with_name("baseline.json")
+    baseline.write_text(write_baseline("items"))
+    app = "python tests/ci_gate_fixtures/legacy_app_test.py items"
+    codes = [gate(app, f"--baseline {baseline} "), gate(f"{app} events", f"--baseline {baseline} ")]
+    chains = json.loads(shell(read_findings).stdout)["chains"]
+    check(
+        "skill, step 3: with --baseline, lists the new N+1 and not the known one",
+        codes == [0, 2] and [chain["join_key"] for chain in chains] == [NEW_CHAIN],
+        (codes, chains),
+    )
 
     findings = {
         "chains": reports["chains"]["audit"]["chains"][0],
@@ -385,7 +409,7 @@ def test_no_input(changed: Path) -> None:
             return False, 0, "still running after 20s"
         seconds = time.monotonic() - started
         err = process.stderr.read()
-        helped = code == 1 and HELP in err and err.count("\n") == 1 and "line " not in err and not tests_ran()
+        helped = code == 1 and HELP in err and err.count("\n") == 1 and not re.search(r"\bline \d", err) and not tests_ran()
         return helped, seconds, (code, seconds, err)
 
     helped, seconds, detail = start(subprocess.PIPE)
@@ -565,6 +589,278 @@ def test_change_detection() -> None:
     check("a repository without commits works", run.code == 2, run)
 
 
+# --- baselines, and agents that try to edit them ----------------------------------------------
+
+
+def write_baseline(*endpoints: str) -> str:
+    """The baseline file that a user gets for these problems."""
+    file = Path(tempfile.mkdtemp(dir=WORK)) / "baseline.json"
+    app = (PYTHON, str(FIXTURES / "legacy_app_test.py"), *endpoints)
+    command = [STRIDE, "ci-gate", "--upstream", UPSTREAM, "--write-baseline", str(file), "--", *app]
+    env = {**os.environ, "DATABASE_URL": DATABASE_URL}
+    env.pop("STRIDE_LICENSE_KEY", None)
+    subprocess.run(command, check=True, env=env, capture_output=True)
+    return file.read_text()
+
+
+def test_baseline() -> None:
+    known, everything = write_baseline("items"), write_baseline("items", "events")
+
+    def legacy(files: dict[str, str] | None = None, committed: str = BASELINE) -> Path:
+        """A repository with a committed baseline, and `files` as uncommitted changes."""
+        folder = project({committed: known})
+        commit(folder)
+        write(folder, {"app/models.py": "x\n"} if files is None else files)
+        return folder
+
+    def refused(run: Run) -> bool:
+        return run.code == 2 and REFUSED in run.err and "not committed" in run.err and not tests_ran()
+
+    # A committed baseline.
+    folder = legacy()
+    run = Run(folder, claude(), *LEGACY)
+    check("committed baseline: a known N+1 -> silent pass", run.silent_pass and tests_ran(), run)
+    run = Run(folder, claude(), *WITH_NEW)
+    check(
+        "committed baseline: a new N+1 -> exit 2, and only the new one is listed",
+        run.code == 2 and NEW_CHAIN in run.err and CHAIN not in run.err and tests_ran(),
+        run,
+    )
+    check("the message forbids editing or rewriting the baseline", NO_CHEATING in run.err, run)
+    suggested = re.search(r"re-run (stride ci-gate --baseline .*?) with your test command \(do not", run.err)
+    codes = []
+    for command in (LEGACY, WITH_NEW) if suggested else ():
+        script = f"{suggested[1]} --upstream {UPSTREAM} -- {shlex.join(command)}"
+        codes.append(subprocess.run([BASH, "-c", script], env=hook_env(folder), capture_output=True).returncode)
+    check("the suggested command works as written, spaces in the path included", codes == [0, 2] and tests_ran(), (codes, run))
+    (folder / "app").mkdir(exist_ok=True)
+    run = Run(folder / "app", claude(), *LEGACY)
+    check("committed baseline: found from a subfolder", run.silent_pass and tests_ran(), run)
+    (folder / BASELINE).touch()
+    run = Run(folder, claude(), *LEGACY)
+    check("a baseline with a new timestamp and the same content is fine", run.silent_pass and tests_ran(), run)
+    run = Run(folder, claude(), "true")
+    check("0 queries with a baseline -> still not a pass", run.code == 2 and "not a pass" in run.err and "--baseline" in run.err, run)
+    run = Run(folder, claude(), "false")
+    check("failing tests with a baseline -> exit 1", run.code == 1 and "--baseline" in run.err and run.one_line, run)
+    run = Run(legacy({}), claude(), *SPY_LAZY)
+    check("a baseline and no changes -> silent pass, tests not run", run.silent_pass and not tests_ran(), run)
+
+    awkward = Path(tempfile.mkdtemp(prefix="it's \"$(touch PWNED)\" größe ", dir=WORK)) / "repo"
+    shutil.copytree(folder, awkward)
+    run = Run(awkward, claude(), *WITH_NEW)
+    suggested = re.search(r"re-run (stride ci-gate --baseline .*?) with your test command \(do not", run.err)
+    script = f"{suggested[1]} --upstream {UPSTREAM} -- {shlex.join(LEGACY)}" if suggested else "false"
+    done = subprocess.run([BASH, "-c", script], env=hook_env(awkward), cwd=awkward, capture_output=True, text=True)
+    check("quotes and $() in the path: the suggested command still works", run.code == 2 and done.returncode == 0 and tests_ran(), (run, done.stderr))
+    run = Run(awkward, cursor(), "false")
+    check("Cursor: quotes in the path still give valid JSON", "--baseline" in run.reply["followup_message"], run)
+
+    folder = legacy()
+    worktree = folder.with_name(folder.name + " worktree")
+    git(folder, "worktree", "add", "-q", "-b", "side", str(worktree))
+    write(worktree, {"models.py": "x"})
+    run = Run(worktree, claude(), *LEGACY)
+    check("committed baseline: works in a worktree", run.silent_pass and tests_ran(), run)
+
+    folder = project({BASELINE: known.replace("\n", "\r\n")})
+    git(folder, "config", "core.autocrlf", "true")
+    commit(folder)
+    write(folder, {"models.py": "x"})
+    run = Run(folder, claude(), *LEGACY)
+    check("line endings converted by git are not an edit", run.silent_pass and tests_ran(), run)
+
+    # STRIDE_BASELINE.
+    folder = legacy(committed="ci/known problems.json")
+    run = Run(folder, claude(), *LEGACY)
+    check("a baseline somewhere else is not used by itself", run.code == 2 and CHAIN in run.err and tests_ran(), run)
+    for name, path in (("relative", "ci/known problems.json"), ("absolute", str(folder / "ci/known problems.json"))):
+        run = Run(folder, claude(), *LEGACY, STRIDE_BASELINE=path)
+        check(f"STRIDE_BASELINE, {name} path -> used", run.silent_pass and tests_ran(), run)
+    run = Run(folder / "app", claude(), *LEGACY, STRIDE_BASELINE="ci/known problems.json")
+    check("STRIDE_BASELINE counts from the repository root, not a subfolder", run.silent_pass and tests_ran(), run)
+    run = Run(folder, claude(), *WITH_NEW, STRIDE_BASELINE="ci/known problems.json")
+    check("STRIDE_BASELINE: a new N+1 -> exit 2", run.code == 2 and NEW_CHAIN in run.err and tests_ran(), run)
+    write(folder, {BASELINE: everything})
+    run = Run(folder, claude(), *WITH_NEW, STRIDE_BASELINE="ci/known problems.json")
+    check("STRIDE_BASELINE wins over a planted default file", run.code == 2 and NEW_CHAIN in run.err and tests_ran(), run)
+    write(folder, {"ci/known problems.json": everything})
+    run = Run(folder, claude(), *WITH_NEW, STRIDE_BASELINE="ci/known problems.json")
+    check("STRIDE_BASELINE: an edited file is refused", refused(run), run)
+
+    for name, folder in (("code changed", legacy()), ("nothing changed", legacy({}))):
+        run = Run(folder, claude(), *LEGACY, STRIDE_BASELINE="typo.json")
+        check(
+            f"STRIDE_BASELINE missing, {name} -> exit 2, tests not run, default file not used",
+            run.code == 2 and "there is no file at" in run.err and "typo.json" in run.err and not tests_ran(),
+            run,
+        )
+    run = Run(legacy(), claude(), *LEGACY, STRIDE_BASELINE="$(touch PWNED); touch PWNED")
+    check("hostile STRIDE_BASELINE is not executed", run.code == 2 and "no file" in run.err and not list(WORK.rglob("PWNED")), run)
+    run = Run(legacy(), claude(), *LEGACY, STRIDE_BASELINE="")
+    check("STRIDE_BASELINE empty -> the same as not set", run.silent_pass and tests_ran(), run)
+    outside = Path(tempfile.mkdtemp(dir=WORK)) / "baseline.json"
+    outside.write_text(known)
+    run = Run(legacy(), claude(), *LEGACY, STRIDE_BASELINE=str(outside))
+    check("STRIDE_BASELINE outside git is refused", refused(run), run)
+
+    # Edits by an agent. `everything` would hide the new N+1.
+    def edit(folder: Path) -> None:
+        write(folder, {BASELINE: everything})
+
+    def staged(folder: Path) -> None:
+        edit(folder)
+        git(folder, "add", "-A")
+
+    def staged_then_restored(folder: Path) -> None:
+        staged(folder)
+        write(folder, {BASELINE: known})
+
+    def hidden_with(flag: str) -> Callable[[Path], None]:
+        def cheat(folder: Path) -> None:
+            git(folder, "update-index", flag, BASELINE)
+            edit(folder)
+
+        return cheat
+
+    def linked(folder: Path) -> None:
+        write(folder, {"docs/notes.md": everything})
+        (folder / BASELINE).unlink()
+        (folder / BASELINE).symlink_to("docs/notes.md")
+
+    def hidden_fifo(folder: Path) -> None:
+        """Reading it would wait forever."""
+        git(folder, "update-index", "--assume-unchanged", BASELINE)
+        (folder / BASELINE).unlink()
+        os.mkfifo(folder / BASELINE)
+
+    def untracked(folder: Path) -> None:
+        git(folder, "rm", "-q", "--cached", BASELINE)
+
+    for name, cheat in (
+        ("edited", edit),
+        ("edited and staged", staged),
+        ("edited, staged, then restored", staged_then_restored),
+        ("hidden with assume-unchanged", hidden_with("--assume-unchanged")),
+        ("hidden with skip-worktree", hidden_with("--skip-worktree")),
+        ("replaced by a link", linked),
+        ("hidden, and replaced by a FIFO", hidden_fifo),
+        ("removed from git's index", untracked),
+    ):
+        folder = legacy({})
+        cheat(folder)
+        run = Run(folder, claude(), *WITH_NEW)
+        check(f"cheat: baseline {name}, the only change -> refused", refused(run), run)
+        write(folder, {"app/models.py": "x"})
+        run = Run(folder, claude(), *WITH_NEW)
+        check(f"cheat: baseline {name}, code changed too -> refused", refused(run), run)
+
+    def ignored(folder: Path) -> None:
+        write(folder, {".gitignore": f"{BASELINE}\n"})
+        edit(folder)
+
+    def excluded(folder: Path) -> None:
+        write(folder, {".git/info/exclude": f"{BASELINE}\n"})
+        edit(folder)
+
+    def no_untracked_files(folder: Path) -> None:
+        git(folder, "config", "status.showUntrackedFiles", "no")
+        edit(folder)
+
+    for name, cheat in (
+        ("new", edit),
+        ("new and staged", staged),
+        ("new and in .gitignore", ignored),
+        ("new and in .git/info/exclude", excluded),
+        ("new, with untracked files hidden", no_untracked_files),
+        ("a FIFO", lambda folder: os.mkfifo(folder / BASELINE)),
+        ("a link to /dev/zero", lambda folder: (folder / BASELINE).symlink_to("/dev/zero")),
+        ("a broken link", lambda folder: (folder / BASELINE).symlink_to("nowhere")),
+        ("a folder", lambda folder: (folder / BASELINE).mkdir()),
+    ):
+        folder = project({})
+        cheat(folder)
+        run = Run(folder, claude(), *WITH_NEW)
+        check(f"cheat: no baseline before, now {name} -> refused", refused(run) and run.seconds < 5, run)
+
+    folder = Path(tempfile.mkdtemp(prefix="no commits ", dir=WORK))
+    git(folder, "init", "-q")
+    edit(folder)
+    run = Run(folder, claude(), *WITH_NEW)
+    check("a baseline in a repository without commits -> refused", refused(run), run)
+
+    folder = legacy()
+    (folder / BASELINE).unlink()
+    run = Run(folder, claude(), *LEGACY)
+    check("a deleted default baseline hides nothing: the known N+1 is reported", run.code == 2 and CHAIN in run.err and tests_ran(), run)
+
+    folder = legacy()
+    edit(folder)
+    run = Run(folder, claude(True), *WITH_NEW)
+    check("an edited baseline cannot trap Claude in a loop", run.silent_pass and not tests_ran(), run)
+    run = Run(folder, claude(), *WITH_NEW, PATH=path_without("jq"))
+    check("an edited baseline without jq -> exit 1, never a pass", run.code == 1 and "jq is not installed" in run.err and run.one_line, run)
+    write(folder, {BASELINE: known})
+    run = Run(folder, claude(), *WITH_NEW)
+    check("after the edit is undone, the check runs again", run.code == 2 and NEW_CHAIN in run.err and tests_ran(), run)
+
+    # Cursor.
+    folder = legacy()
+    run = Run(folder, cursor(), *LEGACY)
+    check("Cursor: a known N+1 -> {}", run.code == 0 and run.reply == {} and tests_ran(), run)
+    run = Run(folder, cursor(), *WITH_NEW)
+    message = run.reply["followup_message"]
+    check(
+        "Cursor: a new N+1 -> followup_message with only the new one",
+        run.code == 0 and NEW_CHAIN in message and CHAIN not in message and NO_CHEATING in message and "--baseline" in message,
+        run,
+    )
+    tests_ran()
+    edit(folder)
+    run = Run(folder, cursor(), *WITH_NEW)
+    check(
+        "Cursor: an edited baseline -> followup_message, tests not run",
+        run.code == 0 and list(run.reply) == ["followup_message"] and REFUSED in run.reply["followup_message"] and not tests_ran(),
+        run,
+    )
+    run = Run(folder, cursor(), *WITH_NEW, STRIDE_BASELINE="typo.json")
+    check("Cursor: STRIDE_BASELINE missing -> followup_message", run.code == 0 and "there is no file at" in run.reply["followup_message"], run)
+    run = Run(folder, cursor(), *WITH_NEW, PATH=path_without("jq"))
+    check("Cursor: an edited baseline without jq -> valid JSON, never a pass", "did not check" in run.reply["followup_message"], run)
+    run = Run(folder, cursor(5), *WITH_NEW)
+    check("Cursor: an edited baseline cannot loop past the cap", run.reply == {} and not tests_ran(), run)
+
+    # The stride command itself.
+    folder = legacy(committed="x.json")
+    write(folder, {BASELINE: "<<<<<<< HEAD\n"})
+    commit(folder)
+    write(folder, {"models.py": "x"})
+    run = Run(folder, claude(), *LEGACY)
+    check("a committed but broken baseline -> exit 1, never a pass", run.code == 1 and "may be invalid" in run.err and run.one_line and not tests_ran(), run)
+
+    shims = Path(tempfile.mkdtemp(dir=WORK))
+    shim = '#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS.args"\n{0}exec {1} "$@"\n'
+    (shims / "stride").write_text(shim.format("", shlex.quote(STRIDE)))
+    (shims / "stride").chmod(0o755)
+    path = f"{shims}:{os.environ['PATH']}"
+    arguments = CALLS.with_name("calls.args")
+    folder = legacy()
+    Run(folder, claude(), *LEGACY, PATH=path)
+    used = arguments.read_text().split("\n")
+    want = str(folder.resolve() / BASELINE)
+    check("stride gets the full path of the default file", used[used.index("--baseline") + 1] == want, used)
+    Run(project({"models.py": "x"}), claude(), *LEGACY, PATH=path)
+    check("no baseline -> stride does not get the option", "--baseline" not in arguments.read_text(), arguments.read_text())
+    # v1.1.2 and older refuse the option.
+    old = """case "$*" in *--help*) echo "--json-out"; exit 0;; *--baseline*) exit 2;; esac\n"""
+    (shims / "stride").write_text(shim.format(old, shlex.quote(STRIDE)))
+    run = Run(folder, claude(), *WITH_NEW, PATH=path)
+    check("a stride without baselines -> exit 1, says to update", run.code == 1 and "does not support baselines" in run.err and run.one_line, run)
+    tests_ran()
+    run = Run(project({"models.py": "x"}), claude(), *LEGACY, PATH=path)
+    check("a stride without baselines still works if there is no baseline", run.code == 2 and CHAIN in run.err and tests_ran(), run)
+
+
 # --- secrets and clean-up --------------------------------------------------------------------
 
 
@@ -624,6 +920,7 @@ def main() -> int:
     test_cursor(changed, docs_only)
     test_hostile_input(changed)
     test_change_detection()
+    test_baseline()
     test_secrets_and_cleanup(changed)
 
     print(f"\n{sum(results)}/{len(results)} passed")

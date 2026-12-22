@@ -7,6 +7,9 @@
 # Optional environment variables:
 #   STRIDE_UPSTREAM            PostgreSQL host:port the tests use, if not stride's own default
 #   STRIDE_BLOCK_UNSAFE_DDL=1  also check migration locks, when the command runs migrations
+#   STRIDE_BASELINE            file of known findings to ignore, absolute or from the repository
+#                              root. If not set, .stride-baseline.json in the root is used if it
+#                              exists. Either one must be committed, so the agent can't edit it.
 #
 # Needs stride, git, jq and bash 3.2+. The test command runs from the repository root, exactly as
 # given, never through `eval`.
@@ -23,6 +26,9 @@ DB_CONTENT='select[[:space:]].*from|insert[[:space:]]+into|delete[[:space:]]+fro
 
 agent=claude
 followups=0
+top=
+baseline=
+rerun="re-run stride ci-gate with your test command (do not invoke agent-hook.sh directly)"
 
 # --- answers to the agent --------------------------------------------------------------------
 
@@ -48,9 +54,16 @@ cannot_check() {
   printf 'STRIDE did not check this change. %s\n' "$1" >&2
   if [ "$agent" != cursor ]; then exit 1; fi
   if [ "$followups" -gt 0 ]; then allow; fi
-  # Built without jq, which may be what is missing. No message here contains quotes or backslashes.
-  printf '{"followup_message":"STRIDE did not check this change. %s Tell the user, and do not claim the change was checked."}\n' "$1"
+  local message="STRIDE did not check this change. $1 Tell the user, and do not claim the change was checked."
+  # Without jq, the message is one of the fixed ones below. None has double quotes or backslashes.
+  jq -cn --arg message "$message" '{followup_message: $message}' 2>/dev/null ||
+    printf '{"followup_message":"%s"}\n' "$message"
   exit 0
+}
+
+need_jq() {
+  command -v jq >/dev/null 2>&1 ||
+    cannot_check "jq is not installed. Install it with 'brew install jq' or 'sudo apt-get install jq'."
 }
 
 # --- what changed ----------------------------------------------------------------------------
@@ -79,6 +92,44 @@ database_code_changed() {
   return 1
 }
 
+# --- the baseline ----------------------------------------------------------------------------
+
+# Is this file exactly what the last commit has? `git status` alone doesn't show files that are
+# ignored, or hidden with `git update-index`, so compare the content as well.
+committed() {
+  local folder="${1%/*}/" name="${1##*/}" want status
+  if [ ! -f "$1" ]; then return 1; fi
+  want="$(git -C "$folder" rev-parse -q --verify "HEAD:./$name" 2>/dev/null)" || return 1
+  status="$(git -C "$folder" --literal-pathspecs status --porcelain -- "$name" 2>/dev/null)" || return 1
+  if [ -n "$status" ]; then return 1; fi
+  # Git may convert line endings on checkout. Accept the file with or without that.
+  [ "$(git -C "$folder" hash-object -- "$name" 2>/dev/null)" = "$want" ] ||
+    [ "$(git -C "$folder" hash-object --no-filters -- "$name" 2>/dev/null)" = "$want" ]
+}
+
+# Sets `baseline` if there is one. An agent must not decide which findings are known, so a file that
+# is missing or not committed stops the check here. It is never used, and never left out silently.
+find_baseline() {
+  if [ -n "${STRIDE_BASELINE:-}" ]; then
+    case "$STRIDE_BASELINE" in
+      /*) baseline="$STRIDE_BASELINE" ;;
+      *) baseline="$PWD/$STRIDE_BASELINE" ;;
+    esac
+    if [ ! -e "$baseline" ]; then
+      need_jq
+      block "STRIDE did not run: STRIDE_BASELINE is set, but there is no file at $baseline. If you moved or deleted it, put it back. If you did not, ask the user to correct STRIDE_BASELINE. Do not create the file yourself or run \`--write-baseline\`."
+    fi
+  elif [ -n "$top" ] && { [ -e .stride-baseline.json ] || [ -L .stride-baseline.json ]; }; then
+    baseline="$PWD/.stride-baseline.json"
+  else
+    return
+  fi
+  if ! committed "$baseline"; then
+    need_jq
+    block "STRIDE did not run: the baseline file $baseline has changes that are not committed to git, or is not in git at all. Do not edit the baseline or run \`--write-baseline\` to silence a finding. If you changed or created this file, undo that, fix the query in the application code, then $rerun. If you did not, leave the file alone and ask the user to review and commit it."
+  fi
+}
+
 # --- main ------------------------------------------------------------------------------------
 
 # Both agents send their input at once. Started any other way, there may be nothing to read, ever.
@@ -103,7 +154,8 @@ if [ "$followups" -ge 5 ]; then
 fi
 
 if command -v jq >/dev/null 2>&1; then
-  if ! printf '%s' "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
+  # Compare the output: `jq -e` in jq 1.6 also succeeds when there is no JSON at all.
+  if [ "$(printf '%s' "$input" | jq -rs 'map(type) | join(" ")' 2>/dev/null)" != object ]; then
     cannot_check "The hook input is not a JSON object."
   fi
   if [ "$agent" = cursor ]; then
@@ -119,11 +171,12 @@ fi
 # Without git there is no way to tell what changed, so check every time.
 if top="$(git rev-parse --show-toplevel 2>/dev/null)"; then
   cd "$top" 2>/dev/null || cannot_check "Cannot open the repository root."
-  if ! database_code_changed; then allow; fi
 fi
+# Before looking at what changed: the baseline may be the only file the agent edited.
+find_baseline
+if [ -n "$top" ] && ! database_code_changed; then allow; fi
 
-command -v jq >/dev/null 2>&1 ||
-  cannot_check "jq is not installed. Install it with 'brew install jq' or 'sudo apt-get install jq'."
+need_jq
 command -v stride >/dev/null 2>&1 ||
   cannot_check "The stride command was not found. Install it from $INSTALL and make sure it is on the PATH."
 [ "$#" -gt 0 ] ||
@@ -137,6 +190,11 @@ report="$work/report.json"
 flags=(ci-gate --json-out "$report")
 if [ -n "${STRIDE_UPSTREAM:-}" ]; then flags+=(--upstream "$STRIDE_UPSTREAM"); fi
 if [ "${STRIDE_BLOCK_UNSAFE_DDL:-}" = 1 ]; then flags+=(--block-unsafe-ddl); fi
+if [ -n "$baseline" ]; then
+  flags+=(--baseline "$baseline")
+  quoted="$(jq -rn --arg path "$baseline" '$path | if test("^[A-Za-z0-9_./-]+$") then . else @sh end')"
+  rerun="re-run stride ci-gate --baseline $quoted with your test command (do not invoke agent-hook.sh directly)"
+fi
 
 # Test output is discarded: it can hold anything, and the report has all the agent needs.
 stride "${flags[@]}" -- "$@" </dev/null >/dev/null 2>&1
@@ -146,15 +204,23 @@ if ! jq -e '.exit_code' "$report" >/dev/null 2>&1; then
   if [ "$code" -eq 3 ]; then
     cannot_check "STRIDE rejected the licence key. Local runs need none: unset STRIDE_LICENSE_KEY."
   fi
+  if [ -n "$baseline" ]; then
+    if ! stride ci-gate --help 2>/dev/null </dev/null | grep -q -e '--baseline'; then
+      cannot_check "This version of stride does not support baselines. Update it to v1.2.0 or later: $INSTALL"
+    fi
+    if [ "$code" -eq 4 ]; then
+      cannot_check "stride exited 4 without a report. The baseline file $baseline may be invalid. Run stride ci-gate by hand to see why."
+    fi
+  fi
   cannot_check "stride exited $code without a report. Run stride ci-gate by hand to see why."
 fi
 
 tests="$(jq -r '.test_exit_code' "$report")"
 if [ "$tests" != 0 ]; then
-  cannot_check "The test command failed (exit $tests). Fix the tests, then re-run stride ci-gate with your test command (do not invoke agent-hook.sh directly)."
+  cannot_check "The test command failed (exit $tests). Fix the tests, then $rerun."
 fi
 if [ "$(jq -r '.tap_bypassed' "$report")" = true ]; then
-  block "STRIDE saw 0 queries, so nothing was checked. This is not a pass. Export DATABASE_URL in the hook's environment, or pass DB_PORT=\$STRIDE_PORT to the app, then re-run stride ci-gate with your test command (do not invoke agent-hook.sh directly)."
+  block "STRIDE saw 0 queries, so nothing was checked. This is not a pass. Export DATABASE_URL in the hook's environment, or pass DB_PORT=\$STRIDE_PORT to the app, then $rerun."
 fi
 case "$(jq -r '.exit_code' "$report")" in
   0) allow ;;
@@ -162,12 +228,12 @@ case "$(jq -r '.exit_code' "$report")" in
   *) cannot_check "stride exited $code. Run it by hand to see why." ;;
 esac
 
-block "$(jq -r '
+block "$(jq -r --arg rerun "$rerun" '
   def clean: tostring | gsub("[[:cntrl:]]+"; " ") | if length > 600 then .[0:600] + "..." else . end;
   def more($n; $what): if $n > 5 then "  ...and \($n - 5) more \($what)" else empty end;
   .violating_chain_ranks as $bad
   | [.audit.chains[] | select(.rank as $r | $bad | index($r))] as $chains
-  | "STRIDE: \(.verdict | clean). Fix the cause in the code, then re-run stride ci-gate with your test command (do not invoke agent-hook.sh directly) until it exits 0.",
+  | "STRIDE: \(.verdict | clean). Fix the cause in the code, then \($rerun) until it exits 0.",
     ($chains[:5][]
       | "- N+1 \(.join_key | clean): 1 parent query led to \(.observed_child_queries) child queries.",
         "    parent: \(.parent_sql | clean)",
@@ -183,5 +249,5 @@ block "$(jq -r '
         "    risk: \(.lock_risk | clean)",
         "    fix: \(.fix | clean)"),
     more(.safety.unsafe_ddl_total; "migration statements"),
-    "Do not raise limits, allow zero queries, or remove tests to make this pass."
+    "Do not edit the baseline, run `--write-baseline`, raise limits, allow zero queries, or remove tests to make this pass."
 ' "$report")"

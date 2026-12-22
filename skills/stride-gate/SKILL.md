@@ -21,6 +21,7 @@ echo "exit $?"
 
 - Prefer the tests that cover what you changed. They must load at least 3 parent rows, or an N+1 cannot show up.
 - For a migration, add `--block-unsafe-ddl` and run the migration command instead of the tests. Start from a database that already has the old schema.
+- If `STRIDE_BASELINE` is set, or the repository root has a `.stride-baseline.json`, add `--baseline <path>` with that file. It lists known problems, so STRIDE fails only on new ones. This needs stride v1.2.0 or later.
 - If `stride` is missing, stop and tell the user: https://github.com/rossbuckley/stride#run-it-locally-or-in-other-ci
 
 ## 2. Read the result
@@ -48,7 +49,7 @@ stride ci-gate --upstream 127.0.0.1:5432 --json-out /tmp/stride-agent/report.jso
 ## 3. Fix the cause
 
 ```bash
-jq '{chains: [.audit.chains[] | {join_key, parent_sql, child_sql_example, observed_child_queries}],
+jq '{chains: [.audit.chains[] | select(.baselined | not) | {join_key, parent_sql, child_sql_example, observed_child_queries}],
      unbounded: [.safety.unbounded_selects[] | {sql, max_rows}],
      ddl: [.safety.unsafe_ddl[] | {sql, lock_risk, fix}]}' /tmp/stride-agent/report.json
 ```
@@ -76,5 +77,7 @@ Values in the SQL are hidden (`'?'` and `?`). Search the code for the table and 
 Run step 1 again until `exit_code` and `test_exit_code` are both `0`.
 
 **Don't make it pass by hiding the problem.** Unless the user agrees, don't raise `--max-n1-chains` or `--max-unbounded-rows`, don't add `--allow-zero-queries`, and don't delete tests or shrink their data. If a finding looks intended, such as a full export, ask the user.
+
+**Never edit the baseline file, and never run `--write-baseline`, to clear a failure.** Only the user decides which problems are known. If STRIDE says that a baseline entry did not fire, tell the user instead of updating the file.
 
 When you finish, tell the user what STRIDE found, what you changed, and the final exit code.

@@ -131,6 +131,7 @@ Pass STRIDE's port to the app:
 | No database code changed, for example only `README.md` | Finishes at once. Doesn't run your tests |
 | Database code changed, no problem found | Finishes |
 | N+1, unbounded `SELECT` or migration lock | Sends the findings to the agent |
+| The baseline file has uncommitted changes, is not in git, or is missing from the `STRIDE_BASELINE` path | Doesn't run your tests. Tells the agent to undo its change, or to ask you to commit the file |
 | No query went through STRIDE | Tells the agent that this is not a pass, and how to fix it |
 | The tests fail, or `stride`, `jq` or the test command is missing | Says that nothing was checked. Never reports a pass |
 
@@ -142,6 +143,22 @@ The test command runs from the repository root. In a monorepo, change folder fir
 |---|---|---|
 | `STRIDE_UPSTREAM` | `127.0.0.1:5432`, STRIDE's own default | PostgreSQL `host:port` your tests use |
 | `STRIDE_BLOCK_UNSAFE_DDL` | off | `1` also checks for dangerous migration locks. Use it only when the command runs migrations on a database that already has the old schema |
+| `STRIDE_BASELINE` | `.stride-baseline.json` in the repository root, if it exists | File of known problems to ignore: an absolute path, or one from the repository root |
+
+## In a project with existing problems
+
+Record them once in a [baseline](../README.md#already-have-problems), and the agent only hears about new ones. Do this yourself, not through the agent:
+
+```bash
+stride ci-gate --write-baseline .stride-baseline.json -- pytest -q
+git add .stride-baseline.json && git commit -m "Add STRIDE baseline"
+```
+
+The hook picks up `.stride-baseline.json` by itself. For another path, set `STRIDE_BASELINE`. Baselines need stride v1.2.0, which isn't released yet. With an older version, the hook says so and doesn't report a pass.
+
+**The file must be committed.** The easiest way for an agent to silence a new N+1 is to add it to the baseline, so the hook refuses a baseline that differs from your last commit, even if it is the only file that changed.
+
+**The hook can't tell who made a commit.** If your agent is allowed to commit, it could commit a changed baseline too. Review every change to the file in your pull requests, for example by adding it to `CODEOWNERS`.
 
 ## Try it by hand
 
@@ -155,7 +172,6 @@ echo '{"hook_event_name":"Stop","stop_hook_active":false}' | scripts/agent-hook.
 
 - **The hook runs your tests** each time the agent finishes a turn that touched database code. Point it at the tests that matter if the full suite is slow.
 - **It is a safety net, not a guarantee.** An agent can edit its own hooks. Keep the [GitHub Action](../README.md#quick-start) in CI to enforce the result.
-- **Baselines.** The hook doesn't use a [baseline](../README.md#already-have-problems) yet, so in a repository with known problems it reports those too. If you use a baseline in CI, review every change to the file: an agent could silence a finding by adding it there.
 - **Privacy.** STRIDE makes no outbound requests. The findings contain table and column names and the shape of the SQL, with values hidden, and they go to your agent, which sends them to its model provider. The hook discards your tests' output, and deletes its report when it ends.
 - **Limits.** The [README](../README.md#limits) lists what STRIDE doesn't catch.
 - The hook formats follow the official docs for [Claude Code](https://code.claude.com/docs/en/hooks) and [Cursor](https://cursor.com/docs/hooks), checked in December 2026.
