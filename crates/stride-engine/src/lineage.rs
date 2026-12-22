@@ -1137,6 +1137,21 @@ pub(crate) fn fk_affinity_tier(
     }
 }
 
+/// Whether a lookup reads rows of the parent again by the column the parent listed them by:
+/// `users.id -> users.id`. A primary key may be listed under an alias, `users.id AS user_id`.
+/// A self-referencing key (`categories.id -> categories.parent_id`) is another column.
+pub(crate) fn is_same_column(parent_table: &str, parent_col: &str, child_table: &str, child_col: &str) -> bool {
+    if parent_table.is_empty() || parent_table != child_table {
+        return false;
+    }
+    let pc = parent_col.to_ascii_lowercase();
+    pc.eq_ignore_ascii_case(child_col)
+        || child_col.eq_ignore_ascii_case("id")
+            && pc.strip_suffix("_id").is_some_and(|base| {
+                singular_forms(&parent_table.to_ascii_lowercase()).iter().any(|form| form == base)
+            })
+}
+
 /// Whether a role-named FK and a table end in the same word, although that word is only part of the
 /// table's last one: `group_id` and `ipam_fhrpgroup`. Too weak to be a match by itself.
 fn name_hint(child_col: &str, parent_table: &str) -> bool {
@@ -1223,6 +1238,19 @@ mod tests {
             }
         }
         b.freeze()
+    }
+
+    #[test]
+    fn only_a_reread_is_the_same_column() {
+        for (parent, child) in [("id", "id"), ("ID", "id"), ("user_id", "user_id"), ("user_id", "id"), ("parent_id", "parent_id")] {
+            assert!(is_same_column("users", parent, "users", child), "{parent} -> {child}");
+        }
+        // Self-references, also those that contain the table's name.
+        for (parent, child) in [("id", "parent_id"), ("manager_id", "id"), ("parent_user_id", "id"), ("id", "parent_user_id")] {
+            assert!(!is_same_column("users", parent, "users", child), "{parent} -> {child}");
+        }
+        assert!(!is_same_column("users", "id", "orders", "id"));
+        assert!(!is_same_column("", "id", "", "id"));
     }
 
     #[test]

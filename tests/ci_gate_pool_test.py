@@ -38,6 +38,8 @@ CREATE TABLE dcim_interface (id int PRIMARY KEY, name text NOT NULL);
 CREATE TABLE ipam_fhrpgroup (id int PRIMARY KEY);
 CREATE TABLE ipam_ipaddress (id int PRIMARY KEY, assigned_object_id int NOT NULL, group_id int NOT NULL);
 CREATE TABLE accounts (id uuid PRIMARY KEY);
+CREATE TABLE member (member_id uuid PRIMARY KEY);
+CREATE TABLE categories (id uuid PRIMARY KEY, parent_id uuid);
 CREATE TABLE invoices (id int PRIMARY KEY, number int NOT NULL, payer_id uuid NOT NULL);
 INSERT INTO authors SELECT g, 'author ' || g FROM generate_series(1, 50) g;
 INSERT INTO books SELECT g, 1 + g % 50, 'book ' || g FROM generate_series(1, 200) g;
@@ -46,6 +48,9 @@ INSERT INTO dcim_interface SELECT g, 'eth' || g FROM generate_series(1, 50) g;
 INSERT INTO ipam_fhrpgroup SELECT generate_series(1, 5);
 INSERT INTO ipam_ipaddress SELECT g, 1 + g % 5, 1 + g % 5 FROM generate_series(1, 50) g;
 INSERT INTO accounts SELECT gen_random_uuid() FROM generate_series(1, 6);
+INSERT INTO member SELECT id FROM accounts;
+INSERT INTO categories SELECT gen_random_uuid() FROM generate_series(1, 5);
+INSERT INTO categories SELECT gen_random_uuid(), id FROM categories;
 INSERT INTO invoices SELECT row_number() OVER (), 1, id FROM accounts;
 """
 
@@ -114,6 +119,9 @@ def test_pooled_n1_is_found() -> None:
         ("connections that have seen other tables with the same ids", "pooled_again", AUTHORS, None),
         ("many-to-one", "many_to_one", "books.author_id -> authors.id", None),
         ("role-named key with UUIDs", "uuid_role", "accounts.id -> invoices.payer_id", None),
+        ("self-referencing key: the children of each row", "tree_down", "categories.id -> categories.parent_id", 5),
+        ("self-referencing key: the parent of each row", "tree_up", "categories.parent_id -> categories.id", 5),
+        ("one connection re-reading its own rows by id", "reread_single", "accounts.id -> accounts.id", None),
         ("all children on a second connection while the first waits", "held", AUTHORS, 6),
         ("the first connection moving on does not undo the finding", "held_then_busy", AUTHORS, None),
         ("a new connection for every query", "reconnect", AUTHORS, None),
@@ -126,6 +134,11 @@ def test_no_false_positives() -> None:
         ("2 parent rows are not enough", "pooled_two"),
         ("eager loading over two connections", "eager"),
         ("a role-named key with small ids", "role_small_ids"),
+        ("requests that re-read listed rows by id, UUIDs", "reread_uuid"),
+        ("requests that re-read listed rows by id, small ids", "reread_small_ids"),
+        ("requests that re-read listed rows by a key named after the table", "reread_named_key"),
+        ("requests that re-read rows listed under an alias", "reread_alias"),
+        ("requests that all use a second connection", "reread_held"),
         ("a parent query 1 second earlier", "seconds_apart"),
         ("a parent query in another database", "other_database"),
     )

@@ -24,6 +24,7 @@ use stride_wire::{
 use crate::lineage::{
     AFFINITY_LOOSE, AFFINITY_PREFIXED, Contribution, MAX_LINEAGE_ROWS_PER_SOURCE, ParentLabel,
     SLOW_START_WINDOWS, extract_primary_table_name, fits_better, fk_affinity_tier,
+    is_same_column,
 };
 use crate::telemetry::{ChainChild, Telemetry};
 
@@ -323,8 +324,8 @@ pub struct PoolMember {
     scope: Arc<PoolScope>,
     conn_id: u64,
     turns: Arc<AtomicU64>,
-    /// (parent column, child column) -> how well their names match.
-    tiers: HashMap<(u64, u64), u8>,
+    /// (parent column, child column) -> how well their names match, and whether they are the same.
+    tiers: HashMap<(u64, u64), (u8, bool)>,
 }
 
 impl Drop for PoolMember {
@@ -412,23 +413,31 @@ impl PoolMember {
             self.tiers.clear();
         }
         // Most results in a row come from a few queries.
-        let mut last = (0, 0);
+        let mut last = (0, (0, false));
         let Ok(ring) = self.index.parents.read() else {
             return found;
         };
         for (seq, parent) in ring.parents.iter().rev() {
+            let elsewhere = parent.conn_id != self.conn_id;
             // The first column wins, as on a single connection.
             let mut best: Option<PoolCandidate> = None;
             for (col, shared) in parent.columns.iter().enumerate() {
                 if last.0 != shared.name_hash {
-                    let tier = *self
+                    let relation = *self
                         .tiers
                         .entry((shared.name_hash, child_hash))
-                        .or_insert_with(|| fk_affinity_tier(&parent.table, &shared.name, table, column));
-                    last = (shared.name_hash, tier);
+                        .or_insert_with(|| {
+                            (
+                                fk_affinity_tier(&parent.table, &shared.name, table, column),
+                                is_same_column(&parent.table, &shared.name, table, column),
+                            )
+                        });
+                    last = (shared.name_hash, relation);
                 }
-                let tier = last.1;
-                if tier < AFFINITY_LOOSE {
+                let (tier, same_column) = last.1;
+                // Reading listed rows again from another connection is what unrelated requests do,
+                // for example to check who is signed in.
+                if tier < AFFINITY_LOOSE || (elsewhere && same_column) {
                     continue;
                 }
                 let Some(key) = keys.iter().find(|k| shared.holds(k)) else {

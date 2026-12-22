@@ -88,6 +88,56 @@ def uuid_role(s: Any) -> None:
     pool.spread("SELECT id FROM invoices WHERE payer_id = %s", ids, (2, 3, 4))
 
 
+def _requests(s: Any, listing: str, reread: str, conns: Iterable[int] = (1, 2, 3, 4)) -> None:
+    """A list, then requests that each load their own row again, as sign-in checks do."""
+    pool = Pool(s, 4)
+    ids = [r[0] for r in pool.run(1, listing)]
+    pool.spread(reread, ids * 4, conns)
+
+
+ACCOUNT = "SELECT id FROM accounts WHERE id = %s"
+
+
+def reread_uuid(s: Any) -> None:
+    _requests(s, "SELECT id FROM accounts ORDER BY id", ACCOUNT)
+
+
+def reread_small_ids(s: Any) -> None:
+    _requests(s, "SELECT id FROM authors ORDER BY id LIMIT 6", "SELECT name FROM authors WHERE id = %s")
+
+
+def reread_named_key(s: Any) -> None:
+    """`user.user_id`, the way Umami names its keys."""
+    _requests(s, "SELECT member_id FROM member ORDER BY 1", "SELECT member_id FROM member WHERE member_id = %s")
+
+
+def reread_alias(s: Any) -> None:
+    """SQLAlchemy can select `accounts.id AS accounts_id`."""
+    _requests(s, "SELECT accounts.id AS accounts_id FROM accounts ORDER BY 1", ACCOUNT)
+
+
+def reread_held(s: Any) -> None:
+    _requests(s, "SELECT id FROM accounts ORDER BY id", ACCOUNT, (2,))
+
+
+def reread_single(s: Any) -> None:
+    pool = Pool(s, 1)
+    for (account,) in pool.run(1, "SELECT id FROM accounts ORDER BY id"):
+        pool.run(1, ACCOUNT, account)
+
+
+def tree_down(s: Any) -> None:
+    pool = Pool(s, 4)
+    ids = [r[0] for r in pool.run(1, "SELECT id FROM categories WHERE parent_id IS NULL ORDER BY id")]
+    pool.spread("SELECT id FROM categories WHERE parent_id = %s", ids, (2, 3, 4))
+
+
+def tree_up(s: Any) -> None:
+    pool = Pool(s, 4)
+    ids = [r[1] for r in pool.run(1, "SELECT id, parent_id FROM categories WHERE parent_id IS NOT NULL ORDER BY id")]
+    pool.spread("SELECT id FROM categories WHERE id = %s", ids, (2, 3, 4))
+
+
 def held(s: Any) -> None:
     """Go's `for rows.Next() { db.Query(...) }`: connection 1 waits, all children use connection 2."""
     pool = Pool(s, 2)
