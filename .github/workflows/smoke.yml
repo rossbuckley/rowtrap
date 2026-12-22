@@ -85,6 +85,11 @@ jobs:
           test-command: "python tests/ci_gate_fixtures/unbounded_select_test.py"
           report-dir: ${{ runner.temp }}/unbounded
 
+      - name: Create the tables that the migration changes (outside the gate)
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+        run: python tests/ci_gate_fixtures/migration_test.py setup
+
       - name: Unsafe migration (the gate is expected to fail this step)
         id: migration
         continue-on-error: true

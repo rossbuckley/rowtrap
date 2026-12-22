@@ -11,13 +11,29 @@ There are two parts. Use either one, or both:
 
 ## Before you start
 
-You need `stride` v1.1.1 or later on your `PATH`, plus `git`, `jq` and a local PostgreSQL that your tests use. To install `stride` on macOS or Linux (needs Rust, a C toolchain and cmake):
+You need `stride` on your `PATH`, plus `git`, `jq` and a local PostgreSQL that your tests use.
+
+**Mac with Apple Silicon:** install the prebuilt binary. No Rust or cmake needed.
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.1.1 stride-cli
+sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.1.2/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
 
-On x86-64 Linux you can [download the static binary](https://github.com/rossbuckley/stride/releases/latest) instead. Check who built it before you unpack it:
+Before you run it, you can check that it was built by this repository's public workflow (needs the [GitHub CLI](https://cli.github.com), signed in):
+
+```bash
+gh attestation verify /usr/local/bin/stride --repo rossbuckley/stride
+```
+
+Use `curl` as shown, not a browser: macOS blocks unnotarised programs that a browser downloaded.
+
+**Intel Mac, or building from source** (needs Rust, a C toolchain and cmake):
+
+```bash
+cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.1.2 stride-cli
+```
+
+**x86-64 Linux:** [download the static binary](https://github.com/rossbuckley/stride/releases/latest). Check who built it before you unpack it:
 
 ```bash
 gh attestation verify stride-linux-x86_64.tar.gz --repo rossbuckley/stride

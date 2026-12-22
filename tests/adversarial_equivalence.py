@@ -1709,6 +1709,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
 
     # Migration locks: opt-in, one finding per dangerous statement, silent on the safe equivalents.
     migration = [sys.executable, os.path.join(fixtures, "migration_test.py")]
+    subprocess.run([*migration, "setup"], env=env, check=True)
     unsafe = gate([*migration, "unsafe"], "--block-unsafe-ddl")
     assert unsafe.returncode == 2, f"unsafe DDL must exit 2: rc={unsafe.returncode}\n{unsafe.stderr[-1500:]}"
     locks = json.load(open(js))["safety"]["unsafe_ddl"]
@@ -1722,10 +1723,12 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     assert locks[0]["sql"] == "CREATE INDEX idx_t_ref ON stride_gate_fixture.t (ref)", locks[0]
     for report in (md, xml_path):
         assert locks[0]["sql"] in open(report).read(), report
+    subprocess.run([*migration, "setup"], env=env, check=True)
     assert gate([*migration, "unsafe"]).returncode == 0, "the migration check must be opt-in"
+    subprocess.run([*migration, "setup"], env=env, check=True)
     safe = gate([*migration, "safe"], "--block-unsafe-ddl")
     assert safe.returncode == 0, f"safe DDL must pass: rc={safe.returncode}\n{safe.stderr[-1500:]}"
-    assert json.load(open(js))["safety"]["ddl_on_new_tables"] == 1 and "1 statement(s) were not counted" in safe.stderr
+    assert json.load(open(js))["safety"]["ddl_on_new_tables"] == 2 and "2 statement(s) were not counted" in safe.stderr
 
     # Red team: values inside flagged SQL must not reach any output, whatever the characters.
     secret_script = os.path.join(fixtures, "secrets_in_sql_test.py")
@@ -1853,6 +1856,7 @@ esac
         rc, outputs, summary = run_action(f"{sys.executable} {os.path.join(fixtures, fixture)}")
         assert (rc, outputs["exit-code"]) == (want, str(want)), (fixture, rc, outputs)
         assert "STRIDE Gate" in summary, "the job summary must carry the report"
+    subprocess.run([*migration, "setup"], env=env, check=True)
     for command, ddl, text in (
         (" ".join(export), "false", "Unbounded SELECTs"),
         (" ".join([*migration, "unsafe"]), "true", "Dangerous migration locks"),

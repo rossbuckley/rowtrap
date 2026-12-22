@@ -317,7 +317,7 @@ const RULE_DDL: &str = "block-unsafe-ddl";
 /// Explains statements the migration check deliberately let through.
 pub fn new_table_note(n: u64) -> String {
     format!(
-        "{n} statement(s) were not counted because their table was created in the same transaction, where the lock cannot block anyone. If you are replaying old migrations on an empty database, apply those first and gate only the new ones."
+        "{n} statement(s) were not counted because their table was created earlier in this run, so your deployed app cannot be using it yet. On an empty database that is true of every table: to check new migrations, apply your main branch's migrations first and gate only the new ones."
     )
 }
 const UNBOUNDED_FIX: &str = "Add a LIMIT and paginate, or stream the rows with a cursor. The result grows with the table, so production returns far more than the test data does.";

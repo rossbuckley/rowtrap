@@ -11,7 +11,6 @@ import psycopg
 
 SECRET, EMAIL, CARD = "sk_live_51_PLANTED", "alice.private@corp.example", 4111222233334444
 NAMES = "Müller 日本語 ✅"
-T = "stride_gate_secrets"
 
 
 def main() -> int:
@@ -26,10 +25,11 @@ def main() -> int:
             (NAMES, CARD),
         )
         cur.fetchall()
-        cur.execute(f"DROP TABLE IF EXISTS {T}")
-        cur.execute(f"CREATE TABLE {T} (größe text)")
-        cur.execute(f"ALTER TABLE {T} ADD CONSTRAINT c CHECK (größe NOT IN ('{SECRET}', '{EMAIL}', $${NAMES}$$, '{CARD}'))")
-        cur.execute(f"DROP TABLE {T}")
+        # On a table from before the run, and undone again.
+        with conn.transaction(force_rollback=True):
+            cur.execute(
+                f"ALTER TABLE users ADD CONSTRAINT größe CHECK (email NOT IN ('{SECRET}', '{EMAIL}', $${NAMES}$$, '{CARD}'))"
+            )
     print("secrets fixture OK")
     return 0
 

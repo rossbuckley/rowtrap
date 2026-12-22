@@ -1,7 +1,8 @@
 name: Release
 
-# Tag a release (e.g. v1.1.1) to build the static Linux binary the composite action downloads, so
-# customer PRs never compile Rust. Third-party actions are pinned to commits.
+# Tag a release (e.g. v1.1.2) to build the static Linux binary the composite action downloads, so
+# customer PRs never compile Rust, and a macOS binary for local runs on Apple Silicon. Nothing is
+# published unless both builds pass. Third-party actions are pinned to commits.
 on:
   push:
     tags:
@@ -10,15 +11,14 @@ on:
 permissions:
   contents: read
 
-env:
-  TARGET: x86_64-unknown-linux-musl
-
 jobs:
   build-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      TARGET: x86_64-unknown-linux-musl
     permissions:
-      contents: write # create the release
+      contents: read
       id-token: write # sign the provenance attestation
       attestations: write # store the provenance attestation
     steps:
@@ -75,16 +75,116 @@ jobs:
             stride-linux-x86_64.tar.gz
             dist/stride
 
-      - name: Upload release assets
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x86_64
+          path: stride-linux-x86_64.tar.gz*
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-15 # Apple Silicon
+    env:
+      TARGET: aarch64-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: "11.0" # the first macOS for Apple Silicon
+    permissions:
+      contents: read
+      id-token: write # sign the provenance attestation
+      attestations: write # store the provenance attestation
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "${TARGET}" --no-self-update
+          rustup default stable
+
+      - name: Test
+        run: RUSTFLAGS="-D warnings" cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: RUSTFLAGS="-D warnings" cargo build --release --locked --target "${TARGET}" -p stride-cli -p stride-license
+
+      - name: Licence bypass regression check
+        run: ./scripts/check_license_bypass.sh "target/${TARGET}/release"
+
+      # Apple Silicon only runs signed code. An ad-hoc signature is enough for files fetched with curl.
+      - name: Sign
+        run: |
+          mkdir -p dist
+          cp "target/${TARGET}/release/stride" dist/stride
+          codesign --force --sign - dist/stride
+          codesign --verify --strict --verbose=2 dist/stride
+
+      - name: Check that the binary needs nothing but macOS
+        run: |
+          test "$(lipo -archs dist/stride)" = "arm64"
+          otool -L dist/stride
+          if otool -L dist/stride | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+            echo "::error::stride links to a library that is not part of macOS"
+            exit 1
+          fi
+          vtool -show-build dist/stride | grep -E 'minos 11\.0$'
+
+      # Owned by root, so that unpacking with sudo does not give the file to another user.
+      - name: Package
+        env:
+          COPYFILE_DISABLE: "1" # no ._ files
+        run: |
+          tar --uid 0 --gid 0 --uname root --gname wheel -czf stride-macos-arm64.tar.gz -C dist stride
+          shasum -a 256 stride-macos-arm64.tar.gz > stride-macos-arm64.tar.gz.sha256
+          ls -lh stride-macos-arm64.tar.gz*
+
+      - name: Check the packaged binary the way a user gets it
+        run: |
+          mkdir unpacked
+          curl -fsSL "file://${PWD}/stride-macos-arm64.tar.gz" | tar -xz -C unpacked
+          test "$(ls -A unpacked)" = "stride"
+          codesign --verify --strict unpacked/stride
+          version="$(./unpacked/stride --version)"
+          echo "${version}"
+          test "${version}" = "stride ${GITHUB_REF_NAME#v}"
+          shasum -a 256 -c stride-macos-arm64.tar.gz.sha256
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            stride-macos-arm64.tar.gz
+            dist/stride
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: stride-macos-arm64.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Check the checksums
+        working-directory: assets
+        run: |
+          ls -l
+          files=(./*)
+          test "${#files[@]}" -eq 4
+          sha256sum -c ./*.sha256
+
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            stride-linux-x86_64.tar.gz \
-            stride-linux-x86_64.tar.gz.sha256 \
+          gh release create "${GITHUB_REF_NAME}" assets/* \
+            --verify-tag \
             --title "STRIDE ${GITHUB_REF_NAME}" \
-            --generate-notes \
-          || gh release upload "${GITHUB_REF_NAME}" \
-            stride-linux-x86_64.tar.gz \
-            stride-linux-x86_64.tar.gz.sha256 \
-            --clobber
+            --generate-notes

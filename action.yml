@@ -41,7 +41,7 @@ inputs:
     required: false
     default: "false"
   version:
-    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.1.1). Empty = the ref this action was used at, else v1.1.1."
+    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.1.2). Empty = the ref this action was used at, else v1.1.2."
     required: false
     default: ""
   stride-bin:
@@ -103,7 +103,7 @@ runs:
         if [ -z "${VERSION}" ]; then
           case "${ACTION_REF}" in
             v*) VERSION="${ACTION_REF}" ;;
-            *)  VERSION="v1.1.1" ;;
+            *)  VERSION="v1.1.2" ;;
           esac
         fi
 

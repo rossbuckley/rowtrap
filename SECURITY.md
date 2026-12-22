@@ -48,6 +48,9 @@ One page. Every claim below can be checked in this repository's source.
   gh attestation verify stride-linux-x86_64.tar.gz --repo rossbuckley/stride
   ```
 
+  The macOS binary (`stride-macos-arm64.tar.gz`, from v1.1.2 on) is attested the same way. Its code
+  signature is ad-hoc: it says nothing about who built it, so rely on the attestation.
+
 - **Pinning:** a commit SHA pins the action's code, not the binary it downloads. The checksum comes
   from the same release as the binary, so it catches corruption, not a replaced release. For a
   fully fixed input, verify the binary once with the command above, store it yourself, and pass its

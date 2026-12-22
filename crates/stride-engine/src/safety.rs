@@ -17,6 +17,8 @@ use crate::redact::redact_sql;
 /// Distinct findings listed per category. Further ones are counted, and the reports say so.
 pub const MAX_FINDINGS: usize = 500;
 const MAX_SQL_CHARS: usize = 4000;
+/// Schema of an unqualified name until the client changes its `search_path`.
+const DEFAULT_SCHEMA: &str = "public";
 
 /// Relations whose presence marks a query as catalog introspection rather than application SQL.
 const CATALOG_NAMES: [&str; 22] = [
@@ -111,7 +113,7 @@ impl DdlRule {
                 "Takes an ACCESS EXCLUSIVE lock: reads and writes wait while every existing row is checked."
             }
             Self::AlterColumnType => {
-                "Takes an ACCESS EXCLUSIVE lock: reads and writes wait, and most type changes rewrite the whole table."
+                "Takes an ACCESS EXCLUSIVE lock: reads and writes wait. It may also rewrite the whole table, depending on the types: widening a varchar does not, int to bigint does."
             }
         }
     }
@@ -128,7 +130,7 @@ impl DdlRule {
                 "Add the constraint with NOT VALID, then run VALIDATE CONSTRAINT in a later transaction."
             }
             Self::AlterColumnType => {
-                "Add a new column, backfill it in batches, then switch over."
+                "If it rewrites the table, add a new column, backfill it in batches, then switch over."
             }
         }
     }
@@ -147,8 +149,8 @@ pub struct UnsafeDdl {
 pub struct SafetyFindings {
     pub unbounded_selects: Vec<UnboundedSelect>,
     pub unsafe_ddl: Vec<UnsafeDdl>,
-    /// Statements that match a rule but only lock a table created in the same transaction, which
-    /// no other session can see yet. Reported so that a clean result is never misread.
+    /// Statements that match a rule but only lock a table created earlier in this run, which the
+    /// deployed application cannot be using yet. Reported so that a clean result is never misread.
     pub ddl_on_new_tables: u64,
     /// Distinct findings seen, including any beyond [`MAX_FINDINGS`] that are not listed.
     pub unbounded_selects_total: u64,
@@ -184,6 +186,59 @@ struct LogState {
     /// Fingerprint hash -> position in the list (`None` once the list is full).
     select_index: HashMap<u64, Option<usize>>,
     ddl_seen: HashSet<(DdlRule, u64)>,
+    /// Committed by any connection of the run.
+    relations: RunRelations,
+    /// The run created a database, so its connections may not all use the same one: a table that is
+    /// new in a shadow or test database says nothing about its namesake elsewhere.
+    several_databases: bool,
+}
+
+/// Tables and indexes created since the gate started. Every name carries its schema.
+#[derive(Debug, Clone, Default)]
+struct RunRelations {
+    created: HashSet<TableName>,
+    /// Names that belonged to a relation from before the run. The application may be using them, so
+    /// a new table that takes one over is treated like the old one.
+    replaced: HashSet<TableName>,
+}
+
+impl RunRelations {
+    fn apply(&mut self, change: &Change) {
+        match change {
+            Change::Create(name) => {
+                if !self.replaced.contains(name) {
+                    self.created.insert(name.clone());
+                }
+            }
+            Change::CreateIndex { index, table } => {
+                if self.created.contains(table) && !self.replaced.contains(index) {
+                    self.created.insert(index.clone());
+                }
+            }
+            Change::Drop(name) => {
+                if !self.created.remove(name) {
+                    self.replaced.insert(name.clone());
+                }
+            }
+            Change::Rename { from, to } => {
+                if !self.created.remove(from) {
+                    self.replaced.insert(from.clone());
+                    self.created.remove(to);
+                } else if !self.replaced.contains(to) {
+                    self.created.insert(to.clone());
+                }
+            }
+        }
+    }
+}
+
+/// One schema change, with every name resolved to its schema.
+#[derive(Debug, Clone)]
+enum Change {
+    Create(TableName),
+    CreateIndex { index: TableName, table: TableName },
+    Drop(TableName),
+    Rename { from: TableName, to: TableName },
 }
 
 impl SafetyLog {
@@ -250,6 +305,27 @@ impl SafetyLog {
                 executions: 1,
             });
         }
+    }
+
+    /// Makes a connection's committed changes visible to the others.
+    fn publish(&self, changes: &[Change]) {
+        if let Ok(mut state) = self.state.lock() {
+            for change in changes {
+                state.relations.apply(change);
+            }
+        }
+    }
+
+    fn database_created(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.several_databases = true;
+        }
+    }
+
+    /// Relations created by the whole run, or `None` if connections cannot be compared.
+    fn shared_relations(&self) -> Option<RunRelations> {
+        let state = self.state.lock().ok()?;
+        (!state.several_databases).then(|| state.relations.clone())
     }
 
     fn record_ddl_on_new_table(&self) {
@@ -542,6 +618,35 @@ impl Cursor<'_> {
         hit
     }
 
+    fn name(&mut self) -> Option<String> {
+        let name = self.rest.first()?.name()?.to_owned();
+        self.rest = &self.rest[1..];
+        Some(name)
+    }
+
+    /// `a, b.c, ...`
+    fn tables(&mut self) -> Vec<TableName> {
+        let mut names = Vec::new();
+        while let Some(name) = self.table() {
+            names.push(name);
+            if self.rest.first() != Some(&Token::Punct(',')) {
+                break;
+            }
+            self.rest = &self.rest[1..];
+        }
+        names
+    }
+
+    /// The new name in `... RENAME TO name`; renamed columns and constraints do not count.
+    fn renames_to(&self) -> Option<String> {
+        match self.rest {
+            [rename, to, name, ..] if rename.is("rename") && to.is("to") => {
+                name.name().map(str::to_owned)
+            }
+            _ => None,
+        }
+    }
+
     fn table(&mut self) -> Option<TableName> {
         let mut parts = vec![self.rest.first()?.name()?.to_owned()];
         self.rest = &self.rest[1..];
@@ -557,12 +662,35 @@ impl Cursor<'_> {
     }
 }
 
+/// What a statement changes about later ones, with names as they are written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Effect {
+    CreateTable(TableName),
+    CreateTempTable(TableName),
+    CreateIndex(String),
+    Drop(Vec<TableName>),
+    RenameTo(String),
+    CreateDatabase,
+    Savepoint(String),
+    RollbackTo(String),
+    /// First schema on the new `search_path`, or `None` if it cannot be read from the statement.
+    SearchPath(Option<String>),
+}
+
+impl From<Effect> for Ddl {
+    fn from(effect: Effect) -> Self {
+        Self {
+            effect: Some(effect),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Ddl {
     rules: Vec<DdlRule>,
     table: Option<TableName>,
-    creates: Option<TableName>,
-    temporary: bool,
+    effect: Option<Effect>,
     /// `IF [NOT] EXISTS` can turn the whole statement into a no-op, announced by a notice.
     skippable: bool,
 }
@@ -575,7 +703,8 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
             let concurrently = c.eat("concurrently");
             let skippable = c.eat_all(&["if", "not", "exists"]);
             let on = c.rest.iter().position(|t| t.is("on"))?;
-            c.rest = &c.rest[on + 1..];
+            let index = if on > 0 { c.name() } else { None };
+            c.rest = &c.rest[on.saturating_sub(usize::from(index.is_some())) + 1..];
             c.eat("only");
             return Some(Ddl {
                 rules: if concurrently {
@@ -584,18 +713,25 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
                     vec![DdlRule::CreateIndexWithoutConcurrently]
                 },
                 table: c.table(),
+                effect: index.map(Effect::CreateIndex),
                 skippable,
-                ..Ddl::default()
             });
+        }
+        if c.eat("database") {
+            return Some(Effect::CreateDatabase.into());
         }
         let _ = c.eat("global") || c.eat("local");
         let temporary = c.eat("temp") || c.eat("temporary");
         c.eat("unlogged");
         if c.eat("table") || c.eat_all(&["materialized", "view"]) {
             let skippable = c.eat_all(&["if", "not", "exists"]);
+            let effect = if temporary {
+                Effect::CreateTempTable
+            } else {
+                Effect::CreateTable
+            };
             return Some(Ddl {
-                creates: c.table(),
-                temporary,
+                effect: c.table().map(effect),
                 skippable,
                 ..Ddl::default()
             });
@@ -611,6 +747,22 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
                 vec![DdlRule::DropIndexWithoutConcurrently]
             },
             skippable: c.eat_all(&["if", "exists"]),
+            effect: Some(Effect::Drop(c.tables())),
+            table: None,
+        });
+    }
+    if c.eat_all(&["drop", "table"]) || c.eat_all(&["drop", "materialized", "view"]) {
+        return Some(Ddl {
+            skippable: c.eat_all(&["if", "exists"]),
+            effect: Some(Effect::Drop(c.tables())),
+            ..Ddl::default()
+        });
+    }
+    if c.eat_all(&["alter", "index"]) {
+        c.eat_all(&["if", "exists"]);
+        return Some(Ddl {
+            table: c.table(),
+            effect: c.renames_to().map(Effect::RenameTo),
             ..Ddl::default()
         });
     }
@@ -618,6 +770,7 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
         c.eat_all(&["if", "exists"]);
         c.eat("only");
         let table = c.table();
+        let effect = c.renames_to().map(Effect::RenameTo);
         let mut rules: Vec<DdlRule> = Vec::new();
         for action in split_actions(c.rest) {
             if let Some(rule) = alter_action_rule(&action) {
@@ -629,10 +782,53 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
         return Some(Ddl {
             rules,
             table,
-            ..Ddl::default()
+            effect,
+            skippable: false,
         });
     }
+    classify_session_control(c).map(Ddl::from)
+}
+
+/// Statements that decide whether earlier changes last, and which schema a bare name means.
+fn classify_session_control(mut c: Cursor) -> Option<Effect> {
+    if c.eat("savepoint") {
+        return c.name().map(Effect::Savepoint);
+    }
+    if c.eat("rollback") {
+        let _ = c.eat("work") || c.eat("transaction");
+        if !c.eat("to") {
+            return None;
+        }
+        c.eat("savepoint");
+        return c.name().map(Effect::RollbackTo);
+    }
+    if c.eat("reset") || c.eat("discard") {
+        return (c.eat("all") || c.eat("search_path"))
+            .then(|| Effect::SearchPath(Some(DEFAULT_SCHEMA.to_owned())));
+    }
+    if c.eat("set") {
+        // `SET LOCAL` ends with the transaction, so names are not resolved after it.
+        let local = c.eat("local");
+        c.eat("session");
+        if !c.eat("search_path") {
+            return None;
+        }
+        let first = c.rest[c.rest.len().min(1)..]
+            .iter()
+            .find(|t| !matches!(t, Token::Punct(',')) && t.name() != Some("$user"));
+        let schema = match first {
+            Some(t) if t.is("default") => Some(DEFAULT_SCHEMA.to_owned()),
+            Some(t) => t.name().map(str::to_owned),
+            None => None,
+        };
+        return Some(Effect::SearchPath(schema.filter(|_| !local)));
+    }
     None
+}
+
+/// `SELECT set_config('search_path', ...)`: the new path is a value, so it is not read.
+fn sets_path_by_function(sql: &str, tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| t.is("set_config")) && sql.contains("search_path")
 }
 
 /// `ALTER TABLE` actions: the comma-separated parts outside parentheses, without the nested tokens.
@@ -691,7 +887,9 @@ fn classify(sql: &str) -> Vec<Arc<Statement>> {
                     String::new()
                 },
                 unbounded_select,
-                ddl: classify_ddl(&tokens),
+                ddl: classify_ddl(&tokens).or_else(|| {
+                    sets_path_by_function(text, &tokens).then(|| Effect::SearchPath(None).into())
+                }),
             })
         })
         .collect()
@@ -789,6 +987,17 @@ struct SafetyInspector {
     /// Tables created in the open transaction: no other session can see or wait on them.
     new_tables: Vec<TableName>,
     temp_tables: Vec<TableName>,
+    /// Schema changes of the open transaction: they count for the run once it commits.
+    changes: Vec<Change>,
+    /// Savepoint names, with the number of changes made before each.
+    savepoints: Vec<(String, usize)>,
+    /// Committed by this connection.
+    relations: RunRelations,
+    /// Schema that unqualified names refer to, or `None` when that is not known.
+    search_path: Option<String>,
+    path_changed: bool,
+    /// A statement failed since the last synchronization point.
+    failed: bool,
 }
 
 impl SafetyInspector {
@@ -804,6 +1013,104 @@ impl SafetyInspector {
             skipped: false,
             new_tables: Vec::new(),
             temp_tables: Vec::new(),
+            changes: Vec::new(),
+            savepoints: Vec::new(),
+            relations: RunRelations::default(),
+            search_path: Some(DEFAULT_SCHEMA.to_owned()),
+            path_changed: false,
+            failed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        let changes = std::mem::take(&mut self.changes);
+        if !changes.is_empty() {
+            for change in &changes {
+                self.relations.apply(change);
+            }
+            self.log.publish(&changes);
+        }
+        self.savepoints.clear();
+        self.path_changed = false;
+    }
+
+    fn roll_back(&mut self) {
+        self.changes.clear();
+        self.savepoints.clear();
+        if std::mem::take(&mut self.path_changed) {
+            self.search_path = None;
+        }
+    }
+
+    fn resolve(&self, name: &TableName) -> Option<TableName> {
+        let schema = name.schema.as_ref().or(self.search_path.as_ref())?;
+        Some(TableName {
+            schema: Some(schema.clone()),
+            name: name.name.clone(),
+        })
+    }
+
+    /// Whether every one of `names` was created during this run.
+    fn created_in_run(&self, names: &[TableName]) -> bool {
+        let mut relations = self
+            .log
+            .shared_relations()
+            .unwrap_or_else(|| self.relations.clone());
+        for change in &self.changes {
+            relations.apply(change);
+        }
+        !names.is_empty()
+            && names
+                .iter()
+                .all(|n| self.resolve(n).is_some_and(|n| relations.created.contains(&n)))
+    }
+
+    fn apply_effect(&mut self, ddl: &Ddl) {
+        let Some(effect) = &ddl.effect else {
+            return;
+        };
+        let table = ddl.table.as_ref().and_then(|t| self.resolve(t));
+        // An index, or a renamed relation, stays in the schema of its table.
+        let beside = |table: &TableName, name: &String| TableName {
+            schema: table.schema.clone(),
+            name: name.clone(),
+        };
+        match effect {
+            Effect::CreateTable(name) => {
+                self.new_tables.push(name.clone());
+                self.changes.extend(self.resolve(name).map(Change::Create));
+            }
+            Effect::CreateTempTable(name) => self.temp_tables.push(name.clone()),
+            Effect::CreateIndex(name) => self.changes.extend(table.map(|table| {
+                Change::CreateIndex {
+                    index: beside(&table, name),
+                    table,
+                }
+            })),
+            Effect::Drop(names) => {
+                let dropped: Vec<Change> = names
+                    .iter()
+                    .filter_map(|n| self.resolve(n))
+                    .map(Change::Drop)
+                    .collect();
+                self.changes.extend(dropped);
+            }
+            Effect::RenameTo(name) => self.changes.extend(table.map(|from| Change::Rename {
+                to: beside(&from, name),
+                from,
+            })),
+            Effect::CreateDatabase => self.log.database_created(),
+            Effect::Savepoint(name) => self.savepoints.push((name.clone(), self.changes.len())),
+            Effect::RollbackTo(name) => {
+                if let Some(at) = self.savepoints.iter().rposition(|(s, _)| s == name) {
+                    self.changes.truncate(self.savepoints[at].1);
+                    self.savepoints.truncate(at + 1);
+                }
+            }
+            Effect::SearchPath(schema) => {
+                self.search_path = schema.clone();
+                self.path_changed = true;
+            }
         }
     }
 
@@ -873,8 +1180,19 @@ impl SafetyInspector {
                     },
                     _ => None,
                 };
+                let rolls_back_to_savepoint = done
+                    .as_ref()
+                    .and_then(|s| s.ddl.as_ref())
+                    .is_some_and(|d| matches!(d.effect, Some(Effect::RollbackTo(_))));
                 if let Some(stmt) = done {
                     self.completed(&stmt);
+                }
+                // The server's answer, not the statement: `COMMIT` of a failed transaction
+                // reports `ROLLBACK`.
+                match payload.as_ref() {
+                    b"COMMIT\0" => self.commit(),
+                    b"ROLLBACK\0" if !rolls_back_to_savepoint => self.roll_back(),
+                    _ => {}
                 }
                 self.rows = 0;
                 self.skipped = false;
@@ -892,6 +1210,7 @@ impl SafetyInspector {
                 if let Some(Pending::Simple(stmts)) = self.pending.front_mut() {
                     stmts.clear();
                 }
+                self.failed = true;
                 self.rows = 0;
                 self.skipped = false;
             }
@@ -903,7 +1222,14 @@ impl SafetyInspector {
                 }
                 if payload.first() == Some(&b'I') {
                     self.new_tables.clear();
+                    // Outside a transaction block, an error undoes the whole message.
+                    if self.failed {
+                        self.roll_back();
+                    } else {
+                        self.commit();
+                    }
                 }
+                self.failed = false;
                 self.rows = 0;
             }
             _ => {}
@@ -921,29 +1247,37 @@ impl SafetyInspector {
         let Some(ddl) = &stmt.ddl else {
             return;
         };
-        if !policy.block_unsafe_ddl || (ddl.skippable && self.skipped) {
+        if !policy.block_unsafe_ddl {
             return;
         }
-        if let Some(table) = &ddl.creates {
-            if ddl.temporary {
-                self.temp_tables.push(table.clone());
-            } else {
-                self.new_tables.push(table.clone());
+        if ddl.skippable && self.skipped {
+            // `DROP ... IF EXISTS a, b` may still have dropped one of them.
+            if matches!(&ddl.effect, Some(Effect::Drop(names)) if names.len() > 1) {
+                self.apply_effect(ddl);
+            }
+            return;
+        }
+        if !ddl.rules.is_empty() {
+            let new = match (&ddl.table, &ddl.effect) {
+                (Some(table), _) => {
+                    self.new_tables
+                        .iter()
+                        .chain(&self.temp_tables)
+                        .any(|n| n.same_as(table))
+                        || self.created_in_run(std::slice::from_ref(table))
+                }
+                (None, Some(Effect::Drop(indexes))) => self.created_in_run(indexes),
+                _ => false,
+            };
+            for &rule in &ddl.rules {
+                if new {
+                    self.log.record_ddl_on_new_table();
+                } else {
+                    self.log.record_ddl(rule, ddl.table.as_ref(), &stmt.sql);
+                }
             }
         }
-        let private = ddl.table.as_ref().is_some_and(|t| {
-            self.new_tables
-                .iter()
-                .chain(&self.temp_tables)
-                .any(|n| n.same_as(t))
-        });
-        for &rule in &ddl.rules {
-            if private {
-                self.log.record_ddl_on_new_table();
-            } else {
-                self.log.record_ddl(rule, ddl.table.as_ref(), &stmt.sql);
-            }
-        }
+        self.apply_effect(ddl);
     }
 }
 
@@ -962,7 +1296,7 @@ impl WireObserver for SafetyInspector {
         let mut reader = std::mem::take(&mut self.to_client);
         reader.feed(
             bytes,
-            |tag| matches!(tag, b'N' | b'Z'),
+            |tag| matches!(tag, b'N' | b'Z' | b'C'),
             |tag, payload| self.server_frame(tag, &payload),
         );
         self.to_client = reader;
@@ -1095,7 +1429,9 @@ mod tests {
         for sql in [
             "", ";", "'", "\"", "$", "$$", "$a$ x", "/*", "/* /* */", "E'\\", "CREATE INDEX",
             "ALTER TABLE", "ALTER TABLE t ADD", "ALTER TABLE t ALTER", "é'ü", "SELECT 1 LIMIT",
-            "CREATE INDEX i ON", "CREATE TABLE a.", "(", ")))", "--",
+            "CREATE INDEX i ON", "CREATE TABLE a.", "CREATE INDEX", "DROP INDEX", "DROP TABLE a,",
+            "ALTER TABLE t RENAME TO", "ALTER INDEX", "SET search_path", "SET search_path TO", "SAVEPOINT",
+            "ROLLBACK TO", "CREATE INDEX ( ON t", "(", ")))", "--",
         ] {
             let _ = classify(sql);
         }
@@ -1151,8 +1487,33 @@ mod tests {
             self.client(b'Q', format!("{sql}\0").as_bytes());
             self.server(b'T', b"\0\0");
             self.rows(rows);
-            self.server(b'C', b"OK\0");
+            let tag = match sql.split(' ').next() {
+                Some(end @ ("COMMIT" | "ROLLBACK")) => end,
+                _ => "OK",
+            };
+            self.server(b'C', format!("{tag}\0").as_bytes());
             self.server(b'Z', &[status]);
+        }
+
+        /// Statements outside a transaction block, each in its own message.
+        fn migrate(&mut self, statements: &[&str]) {
+            for sql in statements {
+                self.query(sql, 0, b'I');
+            }
+        }
+
+        /// Another connection of the same gate run.
+        fn connect(&self) -> Self {
+            let tap = self.log.observer().expect("a check is enabled");
+            Self {
+                log: self.log.clone(),
+                tap,
+                chunk: self.chunk,
+            }
+        }
+
+        fn exempt(&self) -> u64 {
+            self.log.findings().ddl_on_new_tables
         }
 
         fn execute(&mut self, max_rows: i32) {
@@ -1254,13 +1615,185 @@ mod tests {
         w.query("CREATE INDEX j ON old (id)", 0, b'T');
         assert_eq!(w.ddl(), vec![CreateIndexWithoutConcurrently]);
         w.query("COMMIT", 0, b'I');
-        // Once committed, others can see the table.
-        w.query("CREATE INDEX k ON n (id)", 0, b'I');
-        assert_eq!(w.ddl().len(), 2);
         let last = w.log.findings().unsafe_ddl.pop().unwrap();
-        assert_eq!(last.sql, "CREATE INDEX k ON n (id)");
-        assert_eq!(last.table.as_deref(), Some("n"));
+        assert_eq!(last.sql, "CREATE INDEX j ON old (id)");
+        assert_eq!(last.table.as_deref(), Some("old"));
         assert!(last.lock_risk.contains("SHARE lock"));
+    }
+
+    const FK: &str = "ALTER TABLE n ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES old (id)";
+
+    #[test]
+    fn table_created_by_an_earlier_migration_of_the_run_is_exempt() {
+        // Migration 1 commits, then migration 2 changes its table: same connection or a new one.
+        for reconnect in [false, true] {
+            for chunk in [1, 4096] {
+                let mut one = Wire::new(0, true, chunk);
+                one.query("BEGIN", 0, b'T');
+                one.query("CREATE TABLE \"n\" (id int, a int)", 0, b'T');
+                one.query("CREATE INDEX ia ON n (a)", 0, b'T');
+                one.query("COMMIT", 0, b'I');
+                let mut two = if reconnect { one.connect() } else { one };
+                two.migrate(&[
+                    "CREATE INDEX i ON \"public\".\"n\" (id)",
+                    FK,
+                    "ALTER TABLE n ADD CONSTRAINT c CHECK (a > 0)",
+                    "ALTER TABLE n ALTER COLUMN a TYPE bigint",
+                    "DROP INDEX ia",
+                ]);
+                assert_eq!(two.ddl(), vec![], "reconnect={reconnect}");
+                assert_eq!(two.exempt(), 6);
+            }
+        }
+    }
+
+    #[test]
+    fn table_from_before_the_run_is_always_flagged() {
+        let mut w = Wire::new(0, true, 4096);
+        w.migrate(&[
+            "CREATE TABLE n (id int, a int)",
+            "CREATE INDEX i ON old (id)",
+            "ALTER TABLE old ADD FOREIGN KEY (a) REFERENCES n (id)",
+            "ALTER TABLE old ALTER COLUMN a TYPE bigint",
+            "DROP INDEX old_idx",
+            // One of the two is from before.
+            "CREATE INDEX i2 ON n (id)",
+            "DROP INDEX i2, old_idx2",
+            // Same name in another schema.
+            "CREATE TABLE tenant.old (id int)",
+            "CREATE INDEX i3 ON old (id)",
+        ]);
+        assert_eq!(w.ddl().len(), 6, "{:?}", w.log.findings().unsafe_ddl);
+        assert_eq!(w.exempt(), 1);
+    }
+
+    #[test]
+    fn new_table_that_takes_over_a_live_name_is_flagged() {
+        let index = "CREATE INDEX i ON live (id)";
+        for swap in [
+            &["CREATE TABLE n (id int)", "DROP TABLE live", "ALTER TABLE n RENAME TO live"][..],
+            &["CREATE TABLE n (id int)", "ALTER TABLE live RENAME TO old", "ALTER TABLE n RENAME TO live"],
+            &["DROP TABLE IF EXISTS live CASCADE", "CREATE TABLE live (id int)"],
+            // The new table moved away, and an old one took its name.
+            &["CREATE TABLE live (id int)", "ALTER TABLE live RENAME TO n", "ALTER TABLE old RENAME TO live"],
+            &["CREATE TABLE live (id int)", "DROP TABLE live", "ALTER TABLE old RENAME TO live"],
+        ] {
+            let mut w = Wire::new(0, true, 4096);
+            w.migrate(swap);
+            w.migrate(&[index]);
+            assert_eq!(w.ddl(), vec![CreateIndexWithoutConcurrently], "{swap:?}");
+        }
+        // Renaming or recreating a table of this run keeps it exempt.
+        let mut w = Wire::new(0, true, 4096);
+        w.migrate(&[
+            "CREATE TABLE n (id int)",
+            "ALTER TABLE n RENAME COLUMN id TO live",
+            "ALTER TABLE n RENAME TO live",
+            index,
+            "ALTER INDEX i RENAME TO j",
+            "DROP INDEX j",
+            "DROP TABLE live",
+            "CREATE TABLE live (id int)",
+            index,
+        ]);
+        assert_eq!((w.ddl(), w.exempt()), (vec![], 3));
+    }
+
+    #[test]
+    fn rolled_back_tables_do_not_count_as_new() {
+        let index = "CREATE INDEX i ON n (id)";
+        let swapped = "ALTER TABLE old RENAME TO n";
+        let flagged = |w: &mut Wire, case: &str| {
+            w.migrate(&[index]);
+            assert_eq!(w.ddl(), vec![CreateIndexWithoutConcurrently], "{case}");
+        };
+
+        let mut w = Wire::new(0, true, 4096);
+        w.query("BEGIN", 0, b'T');
+        w.query("DROP TABLE n", 0, b'T');
+        w.query("CREATE TABLE n (id int)", 0, b'T');
+        w.query("ROLLBACK", 0, b'I');
+        flagged(&mut w, "ROLLBACK");
+
+        // `COMMIT` after an error rolls back, and the server says so.
+        let mut w = Wire::new(0, true, 4096);
+        w.query("BEGIN", 0, b'T');
+        w.query("CREATE TABLE n (id int)", 0, b'T');
+        w.client(b'Q', b"SELECT 1/0\0");
+        w.server(b'E', b"SERROR\0C22012\0\0");
+        w.server(b'Z', b"E");
+        w.client(b'Q', b"COMMIT\0");
+        w.server(b'C', b"ROLLBACK\0");
+        w.server(b'Z', b"I");
+        flagged(&mut w, "failed transaction");
+
+        // An error undoes the whole multi-statement message.
+        let mut w = Wire::new(0, true, 4096);
+        w.client(b'Q', b"CREATE TABLE n (id int); SELECT 1/0\0");
+        w.server(b'C', b"CREATE TABLE\0");
+        w.server(b'E', b"SERROR\0C22012\0\0");
+        w.server(b'Z', b"I");
+        flagged(&mut w, "implicit transaction");
+
+        // Rolled back to a savepoint: `a` stays, `n` goes.
+        let mut w = Wire::new(0, true, 4096);
+        for sql in [
+            "BEGIN",
+            "CREATE TABLE a (id int)",
+            "SAVEPOINT \"s1\"",
+            "CREATE TABLE n (id int)",
+            "ROLLBACK TO SAVEPOINT \"s1\"",
+        ] {
+            w.query(sql, 0, b'T');
+        }
+        w.query("COMMIT", 0, b'I');
+        w.migrate(&["CREATE INDEX ia ON a (id)", swapped]);
+        assert_eq!((w.ddl(), w.exempt()), (vec![], 1));
+        flagged(&mut w, "savepoint");
+    }
+
+    #[test]
+    fn unqualified_names_follow_the_search_path() {
+        let index = "CREATE INDEX i ON n (id)";
+        for (path, exempt) in [
+            ("SET search_path TO tenant, public", true),
+            ("SET SESSION search_path = \"$user\", \"tenant\"", true),
+            ("SET search_path TO DEFAULT", false),
+            ("RESET ALL", false),
+            // Unknown: stay strict.
+            ("SET search_path = 'tenant'", false),
+            ("SET LOCAL search_path TO tenant", false),
+            ("SELECT set_config('search_path', 'tenant', false)", false),
+        ] {
+            let mut w = Wire::new(0, true, 4096);
+            w.migrate(&["CREATE TABLE tenant.n (id int)", path, index]);
+            assert_eq!(w.exempt() == 1, exempt, "{path}");
+            assert_eq!(w.ddl().is_empty(), exempt, "{path}");
+        }
+        let mut w = Wire::new(0, true, 4096);
+        w.migrate(&["CREATE TABLE n (id int)", "SELECT set_config('app.user', '1', false)", index]);
+        assert_eq!((w.ddl(), w.exempt()), (vec![], 1));
+    }
+
+    #[test]
+    fn tables_of_another_database_are_not_confused() {
+        // Prisma replays every migration in a shadow database, then migrates the real one.
+        let mut admin = Wire::new(0, true, 4096);
+        admin.migrate(&["CREATE DATABASE shadow"]);
+        let mut shadow = admin.connect();
+        shadow.migrate(&["CREATE TABLE n (id int)", "CREATE INDEX i ON n (id)"]);
+        assert_eq!((shadow.ddl(), shadow.exempt()), (vec![], 1));
+        let mut real = admin.connect();
+        real.migrate(&["CREATE INDEX i ON n (id)"]);
+        assert_eq!(real.ddl(), vec![CreateIndexWithoutConcurrently]);
+    }
+
+    #[test]
+    fn column_type_finding_does_not_promise_a_rewrite() {
+        assert_eq!(rules("ALTER TABLE t ALTER COLUMN a TYPE varchar(200)"), vec![AlterColumnType]);
+        assert!(AlterColumnType.risk().contains("ACCESS EXCLUSIVE"));
+        assert!(AlterColumnType.risk().contains("may also rewrite"));
+        assert!(AlterColumnType.fix().starts_with("If it rewrites"));
     }
 
     #[test]

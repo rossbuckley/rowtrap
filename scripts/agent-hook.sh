@@ -81,7 +81,13 @@ database_code_changed() {
 
 # --- main ------------------------------------------------------------------------------------
 
-if [ -t 0 ]; then input='{}'; else input="$(cat)"; fi
+# Both agents send their input at once. Started any other way, there may be nothing to read, ever.
+first=
+if [ ! -t 0 ]; then IFS= read -r -t 2 -n 1 -d '' first; fi
+if [ -z "$first" ]; then
+  cannot_check "agent-hook.sh is started by Claude Code or Cursor, and got no hook input. To check by hand, run: stride ci-gate -- your test command"
+fi
+input="$first$(cat)"
 
 # Cursor's payload has `loop_count`; Claude Code's has `stop_hook_active`.
 if [[ "$input" =~ \"loop_count\"[[:space:]]*:[[:space:]]*([0-9]{1,6}) ]]; then

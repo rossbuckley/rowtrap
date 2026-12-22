@@ -23,7 +23,7 @@ Each failure shows the SQL, with values hidden, and says how to fix it. There is
 Replace your test step with this:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.1
+- uses: rossbuckley/stride@v1.1.2
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -66,7 +66,7 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements.txt
 
-      - uses: rossbuckley/stride@v1.1.1
+      - uses: rossbuckley/stride@v1.1.2
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
         with:
@@ -82,7 +82,7 @@ jobs:
 If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.1
+- uses: rossbuckley/stride@v1.1.2
   env:
     DB_HOST: "127.0.0.1"
   with:
@@ -96,7 +96,7 @@ If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 Turn on `block-unsafe-ddl` in the step that runs your migrations:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.1
+- uses: rossbuckley/stride@v1.1.2
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -108,7 +108,7 @@ Turn on `block-unsafe-ddl` in the step that runs your migrations:
 
 It flags `CREATE INDEX` and `DROP INDEX` without `CONCURRENTLY`, `FOREIGN KEY` and `CHECK` constraints added without `NOT VALID`, and `ALTER COLUMN … TYPE`.
 
-**Start from a database that already has your main branch's schema**, so that only the new migrations are checked. Replaying the full history on an empty database checks every old migration again. It can also hide problems: a table created earlier in the same transaction is exempt, because no one else can be using it yet. The report says how many statements were exempt.
+**Start from a database that already has your main branch's schema**, so that the new migrations are checked against tables your app already uses. A table created earlier in the same run is exempt, because no deployed code can be using it yet. If you replay your full history on an empty database, that is every table: the step passes, but it has checked nothing. The report says how many statements were exempt.
 
 ## Self-Healing Loop for Claude Code & Cursor (Grok Build)
 
@@ -118,14 +118,14 @@ Local agent runs are free and need no licence key. STRIDE makes no outbound requ
 
 ## What a failure looks like
 
-These are unedited v1.1.1 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
+These are unedited v1.1.2 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
 
 **N+1**, from [`lazy_n1_test.py`](tests/ci_gate_fixtures/lazy_n1_test.py), a test that passes while running 51 queries:
 
 ````markdown
 ## ❌ STRIDE Gate: FAIL: N+1 policy violation
 
-`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.1.1
+`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.1.2
 
 | Policy | Limit | Observed | Result |
 |---|---:|---:|:---:|
@@ -219,7 +219,7 @@ No test broke and there were no wire errors. The planted N+1s were a role-named 
 - **N+1: some query forms are not matched:** `IN (…)` or `= ANY(…)` with a single id, `SELECT EXISTS (…)`, `SELECT … FOR UPDATE`, SQL-level `PREPARE`/`EXECUTE`, and one `INSERT` per row.
 - **N+1: loops that also write are missed.** A write on the same connection between the reads resets detection, because those reads can't safely be batched.
 - **Unbounded `SELECT`: your test data has to reach the threshold.** STRIDE counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
-- **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. STRIDE can't know how big your production table is, so it also flags changes that would be quick on a small one.
+- **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. STRIDE can't know how big your production table is, so it also flags changes that would be quick on a small one.
 - **Large, query-heavy suites run slower.** The healthchecks suite (about 56,000 queries) took roughly 45% longer behind STRIDE, measured on v1.0.1 on a laptop. The FastAPI suite showed no measurable change.
 - **Plain connections only.** The tap doesn't offer TLS to your tests, so `sslmode=require` in `DATABASE_URL` fails, with a hint. Use `sslmode=disable` for this step.
 - **Reports list at most 500 unbounded `SELECT`s and 500 migration statements.** If there are more, the report says so and gives the total.
@@ -256,11 +256,19 @@ Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. 
 
 ## Run it locally or in other CI
 
-Local runs are free and need no key. Download the Linux binary from [Releases](https://github.com/rossbuckley/stride/releases/latest), or build it (Rust, a C toolchain and cmake):
+Local runs are free and need no key. On a Mac with Apple Silicon:
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.1.1 stride-cli
+sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.1.2/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
+
+On x86-64 Linux, download the static binary from [Releases](https://github.com/rossbuckley/stride/releases/latest). Anywhere else, including Intel Macs, build it (needs Rust, a C toolchain and cmake):
+
+```bash
+cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.1.2 stride-cli
+```
+
+Then run your tests behind it:
 
 ```bash
 stride ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
@@ -270,7 +278,8 @@ stride ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
 
 **Free:** local runs, Claude Code and Cursor (Grok Build) agent runs, and public repositories. You get the full gate and full reports, with no licence key.
 
-- **Private-repo CI gate: $499/org/year** (+ applicable tax; one-time annual payment, no auto-renewal; Stripe checkout billed by Crucible Governance). One flat price covers unlimited private repositories. [Buy with Stripe](https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00). You get an offline Ed25519 licence key by email within 24 hours, an automatic PDF invoice from Stripe, and support by email at ross.buckley@icloud.com: best effort, no SLA.
+- **Private-repo CI gate: $499/org/year** (+ applicable tax; one-time annual payment, no auto-renewal; Stripe checkout billed by Crucible Governance). One flat price covers unlimited private repositories. [Buy with Stripe](https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00). You get an offline Ed25519 licence key by email, an automatic PDF invoice from Stripe, and support by email at ross.buckley@icloud.com: best effort, no SLA.
+  Keys usually arrive within a few hours (24 hours at most). **Try it first:** email ross.buckley@icloud.com for a free 14-day evaluation key for your private repos. If you buy and STRIDE doesn't work on your stack, you get a full refund within 14 days.
 - **Active production proxy (early access): $249/month per cluster.** `stride proxy` in this repo is open source (Apache-2.0) and free to run yourself: see [docs/PROXY.md](docs/PROXY.md). It rewrites N+1 queries as they run, with no application code changes. Early access is for the upcoming **commercial production sidecar**: a 14-day read-only shadow-mode ROI report, fail-open guardrails and commercial support. Email ross.buckley@icloud.com to join.
 - **OEM / engine licensing.** The underlying `pgwire` v3 engine, written in Rust, is available for commercial OEM licensing.
 
@@ -289,6 +298,7 @@ To check that a downloaded release was built by this repository's public workflo
 
 ```bash
 gh attestation verify stride-linux-x86_64.tar.gz --repo rossbuckley/stride
+gh attestation verify stride-macos-arm64.tar.gz --repo rossbuckley/stride
 ```
 
 ## Also in this repo
