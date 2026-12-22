@@ -31,10 +31,11 @@ use crate::buffer::{
     BufferKey, DEFAULT_MAX_BUFFER_BYTES, MicroBuffer, RESULT_FMT_ALL_TEXT, compute_result_format_tag, hash_non_target_params,
 };
 use crate::lineage::{MAX_LINEAGE_ROWS_PER_SOURCE, MissedSlotQuery, WaterfallDetector};
-use crate::pool::{OwnMatch, PoolCandidate, PoolIndex, PoolLookup, PoolMember, PoolScope};
+use crate::origin::{Origin, split_comments};
+use crate::pool::{Observed, OwnMatch, PendingLookup, PoolCandidate, PoolIndex, PoolLookup, PoolMember, PoolScope};
 use crate::safety::SafetyLog;
 use crate::telemetry::{
-    ChainBatchEvent, ChainChild, IsolationPolicy, ProxyMode, Telemetry, chain_parent_key,
+    ChainBatchEvent, ChainChild, ChainId, IsolationPolicy, ProxyMode, Telemetry, chain_parent_key,
 };
 
 const INTERNAL_BATCH_PORTAL: &str = "__stride_bp";
@@ -71,7 +72,12 @@ pub struct EngineConfig {
 #[derive(Debug, Clone)]
 struct TrackedStatement {
     name: String,
+    /// As the client sent it. Whatever goes to the server is made from this.
     sql_arc: Arc<str>,
+    /// The same without comments in audit mode: what findings are matched and labelled by.
+    label_sql: Arc<str>,
+    /// The call site that a comment names (audit mode only).
+    origin: Option<Arc<Origin>>,
     analysis: Arc<StatementAnalysis>,
     declared_param_oids: Vec<u32>,
     resolved_param_oids: Option<Vec<u32>>,
@@ -122,6 +128,18 @@ struct SingleCacheCtx {
     non_target_hash: u64,
 }
 
+/// Audit mode: what the query that is running now belongs to.
+#[derive(Default)]
+struct RunningQuery {
+    origin: Option<Arc<Origin>>,
+    /// The chain this connection counted it in.
+    chain: Option<ChainId>,
+    /// The bursts that the pool counted it in.
+    pooled: Vec<PendingLookup>,
+    /// Its child templates, if it asked for the key of a known parent.
+    lookups: Vec<u64>,
+}
+
 pub struct ConnectionSession {
     client: PgStream,
     upstream: PgStream,
@@ -148,6 +166,7 @@ pub struct ConnectionSession {
     /// `--pgbouncer-compat` cache of specialized batch SQL keyed by logical statement name.
     compat_sql_cache: HashMap<Arc<str>, Arc<str>>,
     pool: Option<PoolMember>,
+    running: RunningQuery,
 }
 
 pub async fn handle_client_connection(
@@ -268,6 +287,7 @@ pub async fn handle_client_connection(
         pending_stmt_closes: Vec::new(),
         compat_sql_cache: HashMap::new(),
         pool,
+        running: RunningQuery::default(),
     };
 
     session.run_main_loop().await
@@ -659,6 +679,8 @@ impl ConnectionSession {
                             self.unnamed_stmt = Some(Arc::new(TrackedStatement {
                                 name: String::new(),
                                 sql_arc: el.original_sql.clone(),
+                                label_sql: el.original_sql.clone(),
+                                origin: None,
                                 analysis,
                                 declared_param_oids: decl_vec,
                                 resolved_param_oids: Some(dmeta.param_oids.clone()),
@@ -834,6 +856,8 @@ impl ConnectionSession {
             self.unnamed_stmt = Some(Arc::new(TrackedStatement {
                 name: String::new(),
                 sql_arc: analyzed.original_sql.clone(),
+                label_sql: analyzed.original_sql.clone(),
+                origin: None,
                 analysis: analysis.clone(),
                 declared_param_oids: decl_vec,
                 resolved_param_oids: None,
@@ -1465,16 +1489,48 @@ impl ConnectionSession {
         (found, overruled)
     }
 
+    /// Returns true if the pool keeps counting the lookup before this batch.
     fn observe_pooled(
-        &self,
+        &mut self,
         analyzed: &AnalyzedSelect,
         cand: &ExtractedSlotCandidate<'_>,
         candidates: &[PoolCandidate],
         own: OwnMatch,
-    ) {
-        if let Some(pool) = &self.pool {
-            pool.observe(&pool_lookup(analyzed, cand), candidates, own, &self.telemetry);
+    ) -> bool {
+        let observed = match &self.pool {
+            Some(pool) => pool.observe(&pool_lookup(analyzed, cand), candidates, own, &self.telemetry),
+            None => Observed::default(),
+        };
+        if self.config.mode == ProxyMode::Audit && (own != OwnMatch::None || !observed.pending.is_empty()) {
+            self.running.lookups.push(cand.slot.template_hash);
         }
+        self.running.pooled.extend(observed.pending);
+        observed.keeps_seed
+    }
+
+    /// The query that was sent last has finished after `db_ns`. Runs before the client gets the end
+    /// of the answer, so that a report made as soon as the client is done is complete.
+    fn finish_query(&mut self, db_ns: u64) {
+        if self.config.mode != ProxyMode::Audit {
+            return;
+        }
+        self.telemetry.db_wait_ns.fetch_add(db_ns, Ordering::Relaxed);
+        let origin = self.running.origin.take();
+        let chain = self.running.chain.take();
+        if self.running.lookups.is_empty() {
+            return;
+        }
+        self.detector.finish_lookup(db_ns);
+        self.telemetry.finish_lookup(&self.running.lookups, chain, db_ns, origin.as_ref());
+        self.running.lookups.clear();
+        if let Some(pool) = &self.pool {
+            pool.finish(&mut self.running.pooled, db_ns, origin.as_ref(), &self.telemetry);
+        }
+    }
+
+    /// Audit mode: the SQL without comments and the call site they name, if it has any comments.
+    fn split_comments(&self, sql: &str) -> Option<(String, Option<Arc<Origin>>)> {
+        (self.config.mode == ProxyMode::Audit).then(|| split_comments(sql))?
     }
 
     /// Moves findings to the parent that turned out to explain them better.
@@ -1500,6 +1556,14 @@ impl ConnectionSession {
             .fetch_add(1, Ordering::Relaxed);
 
         let t_ast = Instant::now();
+        let split = self.split_comments(sql);
+        let sql = match &split {
+            Some((clean, origin)) => {
+                self.running.origin.clone_from(origin);
+                clean.as_str()
+            }
+            None => sql,
+        };
         let (analysis, norm_int_opt) = match try_lookup_simple_eq_int_cached(sql) {
             Some((a, v)) => (a, Some(v)),
             None => (analyze_sql_cached(sql), None),
@@ -1669,10 +1733,12 @@ impl ConnectionSession {
                                             0,
                                         )
                                         .unwrap_or(chain_key);
-                                    self.telemetry
+                                    self.running.chain = self
+                                        .telemetry
                                         .record_prefetch_hit(chain_key, cand.slot.template_hash);
                                 } else if let Some(mp) = &matched_parent {
-                                    self.telemetry
+                                    self.running.chain = self
+                                        .telemetry
                                         .record_repeat_hit(mp, cand.slot.template_hash);
                                 }
                                 let audit_link = matched_parent.map(|mp| {
@@ -1716,7 +1782,7 @@ impl ConnectionSession {
                         self.observe_pooled(analyzed, cand, &pooled, OwnMatch::None);
                         continue;
                     }
-                    let (plan, matched, credit_hit) = self.detector.evaluate_miss_for_slot(
+                    let (mut plan, matched, credit_hit) = self.detector.evaluate_miss_for_slot(
                         &MissedSlotQuery {
                             template_hash: cand.slot.template_hash,
                             slot_id: cand.slot.slot_id,
@@ -1737,14 +1803,17 @@ impl ConnectionSession {
                         (None, Some(_), None) => OwnMatch::Seed,
                         (None, None, None) => OwnMatch::None,
                     };
-                    self.observe_pooled(analyzed, cand, &pooled, own);
+                    let pool_keeps_seed = self.observe_pooled(analyzed, cand, &pooled, own);
                     if let Some(mp) = credit_hit {
-                        self.telemetry.record_prefetch_hit(
+                        self.running.chain = self.telemetry.record_prefetch_hit(
                             chain_parent_key(&mp.parent_sql, &mp.parent_col_name),
                             cand.slot.template_hash,
                         );
                     }
                     if let Some(m) = matched {
+                        if let Some(plan) = plan.as_mut().filter(|_| pool_keeps_seed) {
+                            plan.first_lookup_ns = None;
+                        }
                         chosen_match = Some((cand_idx, plan, m));
                         break;
                     }
@@ -1766,7 +1835,21 @@ impl ConnectionSession {
                         child_table: &analyzed.primary_table,
                         child_column: &cand.slot.column_name,
                         batch_keys_len: plan.batch_keys.len() as u64,
+                        first_lookup_ns: plan.first_lookup_ns,
                     });
+                    if let Some(ns) = plan.first_lookup_ns {
+                        self.detector.count_first_lookup(
+                            cand.slot.template_hash,
+                            cand.slot.slot_id,
+                            cand.non_target_params_hash,
+                            ns,
+                        );
+                    }
+                    self.running.chain = Some(ChainId::new(
+                        &plan.parent_sql,
+                        &plan.parent_col_name,
+                        cand.slot.template_hash,
+                    ));
 
                     if self.config.mode == ProxyMode::Audit {
                         if let Some(meta) = self.template_meta.get(&cand.slot.template_hash) {
@@ -1925,6 +2008,7 @@ impl ConnectionSession {
         let mut captured_rd: Option<RowDescription> = None;
         let mut captured_rows: Vec<Bytes> = Vec::new();
         let mut saw_error = false;
+        let mut client_wait = Duration::ZERO;
 
         loop {
             let Some(bframe) = read_raw_frame(&mut self.upstream, &mut self.upstream_buf).await?
@@ -1939,7 +2023,7 @@ impl ConnectionSession {
                     self.telemetry
                         .stage_upstream_exec_ns
                         .fetch_add(t_up.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    return self.relay_copy_subprotocol(bframe).await;
+                    return self.relay_timed_copy(bframe, t_up).await;
                 }
                 b'T' if capture_lineage || cache_single_ctx.is_some() => {
                     if let Ok(rd) = RowDescription::parse(bframe.payload.clone()) {
@@ -1964,14 +2048,18 @@ impl ConnectionSession {
 
             bframe.encode_into(&mut self.write_buf);
             if self.write_buf.len() >= 65536 {
+                let t_client = Instant::now();
                 self.client.write_all(&self.write_buf).await?;
+                client_wait += t_client.elapsed();
                 self.write_buf.clear();
             }
         }
 
+        let upstream_time = t_up.elapsed();
         self.telemetry
             .stage_upstream_exec_ns
-            .fetch_add(t_up.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            .fetch_add(upstream_time.as_nanos() as u64, Ordering::Relaxed);
+        self.finish_query(upstream_time.saturating_sub(client_wait).as_nanos() as u64);
 
         if let (Some(pool), Some(rd), true) = (&self.pool, &captured_rd, capture_lineage && !saw_error) {
             pool.publish(origin_sql, primary_table, rd, &captured_rows);
@@ -2084,6 +2172,8 @@ impl ConnectionSession {
                                     Arc::new(TrackedStatement {
                                         name: stmt_name.clone(),
                                         sql_arc: el.original_sql.clone(),
+                                        label_sql: el.original_sql.clone(),
+                                        origin: None,
                                         analysis,
                                         declared_param_oids: param_oids.clone(),
                                         resolved_param_oids: Some(dmeta.param_oids.clone()),
@@ -2180,8 +2270,10 @@ impl ConnectionSession {
                 param_oids,
             } = &pipeline[p_idx].1
             {
-                let analysis = analyze_sql_cached(query);
-                let (sql_arc, cached_rd) = match analysis.as_ref() {
+                let split = self.split_comments(query);
+                let clean = split.as_ref().map_or(query.as_str(), |(clean, _)| clean);
+                let analysis = analyze_sql_cached(clean);
+                let (label_sql, cached_rd): (Arc<str>, _) = match analysis.as_ref() {
                     StatementAnalysis::Eligible(el) => {
                         let rd = if describe_stmt_idx.is_some() {
                             el.slots
@@ -2193,13 +2285,19 @@ impl ConnectionSession {
                         };
                         (el.original_sql.clone(), rd)
                     }
-                    _ => (Arc::from(query.as_str()), None),
+                    _ => (Arc::from(clean), None),
+                };
+                let (sql_arc, origin) = match split {
+                    Some((_, origin)) => (Arc::from(query.as_str()), origin),
+                    None => (label_sql.clone(), None),
                 };
                 self.put_stmt(
                     stmt_name,
                     Arc::new(TrackedStatement {
                         name: stmt_name.clone(),
                         sql_arc,
+                        label_sql,
+                        origin,
                         analysis,
                         declared_param_oids: param_oids.clone(),
                         resolved_param_oids: None,
@@ -2229,6 +2327,7 @@ impl ConnectionSession {
                 .passthrough_extended_single_counted(&pipeline, false, None)
                 .await;
         };
+        self.running.origin.clone_from(&tracked_stmt.origin);
 
         let can_synthesize_describe_stmt = match describe_stmt_idx {
             None => true,
@@ -2261,7 +2360,7 @@ impl ConnectionSession {
                     plan_hygiene,
                 );
                 let capture =
-                    self.audit_can_track_rows(&tracked_stmt.sql_arc, *mutates_session_state);
+                    self.audit_can_track_rows(&tracked_stmt.label_sql, *mutates_session_state);
                 self.passthrough_extended_single_counted(&pipeline, capture, None)
                     .await
             }
@@ -2381,10 +2480,12 @@ impl ConnectionSession {
                                             cand.non_target_params_hash,
                                         )
                                         .unwrap_or(chain_key);
-                                    self.telemetry
+                                    self.running.chain = self
+                                        .telemetry
                                         .record_prefetch_hit(chain_key, cand.slot.template_hash);
                                 } else if let Some(mp) = &matched_parent {
-                                    self.telemetry
+                                    self.running.chain = self
+                                        .telemetry
                                         .record_repeat_hit(mp, cand.slot.template_hash);
                                 }
                                 let audit_link = matched_parent.map(|mp| {
@@ -2422,7 +2523,7 @@ impl ConnectionSession {
                         self.observe_pooled(analyzed, cand, &pooled, OwnMatch::None);
                         continue;
                     }
-                    let (plan, matched, credit_hit) = self.detector.evaluate_miss_for_slot(
+                    let (mut plan, matched, credit_hit) = self.detector.evaluate_miss_for_slot(
                         &MissedSlotQuery {
                             template_hash: cand.slot.template_hash,
                             slot_id: cand.slot.slot_id,
@@ -2443,14 +2544,17 @@ impl ConnectionSession {
                         (None, Some(_), None) => OwnMatch::Seed,
                         (None, None, None) => OwnMatch::None,
                     };
-                    self.observe_pooled(analyzed, cand, &pooled, own);
+                    let pool_keeps_seed = self.observe_pooled(analyzed, cand, &pooled, own);
                     if let Some(mp) = credit_hit {
-                        self.telemetry.record_prefetch_hit(
+                        self.running.chain = self.telemetry.record_prefetch_hit(
                             chain_parent_key(&mp.parent_sql, &mp.parent_col_name),
                             cand.slot.template_hash,
                         );
                     }
                     if let Some(m) = matched {
+                        if let Some(plan) = plan.as_mut().filter(|_| pool_keeps_seed) {
+                            plan.first_lookup_ns = None;
+                        }
                         chosen_match = Some((cand_idx, plan, m));
                         break;
                     }
@@ -2472,7 +2576,21 @@ impl ConnectionSession {
                         child_table: &analyzed.primary_table,
                         child_column: &cand.slot.column_name,
                         batch_keys_len: plan.batch_keys.len() as u64,
+                        first_lookup_ns: plan.first_lookup_ns,
                     });
+                    if let Some(ns) = plan.first_lookup_ns {
+                        self.detector.count_first_lookup(
+                            cand.slot.template_hash,
+                            cand.slot.slot_id,
+                            cand.non_target_params_hash,
+                            ns,
+                        );
+                    }
+                    self.running.chain = Some(ChainId::new(
+                        &plan.parent_sql,
+                        &plan.parent_col_name,
+                        cand.slot.template_hash,
+                    ));
 
                     if self.config.mode == ProxyMode::Audit {
                         if let Some(meta) = self.template_meta.get(&cand.slot.template_hash) {
@@ -2818,6 +2936,7 @@ impl ConnectionSession {
         let mut captured_rd: Option<RowDescription> = None;
         let mut captured_rows: Vec<Bytes> = Vec::new();
         let mut saw_error = false;
+        let mut client_wait = Duration::ZERO;
 
         loop {
             let Some(bframe) = read_raw_frame(&mut self.upstream, &mut self.upstream_buf).await?
@@ -2841,7 +2960,7 @@ impl ConnectionSession {
                     self.telemetry
                         .stage_upstream_exec_ns
                         .fetch_add(t_up.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    return self.relay_copy_subprotocol(bframe).await;
+                    return self.relay_timed_copy(bframe, t_up).await;
                 }
                 b't' => {
                     if let Ok(oids) = parse_parameter_description(&bframe.payload) {
@@ -2875,14 +2994,18 @@ impl ConnectionSession {
 
             bframe.encode_into(&mut self.write_buf);
             if self.write_buf.len() >= 65536 {
+                let t_client = Instant::now();
                 self.client.write_all(&self.write_buf).await?;
+                client_wait += t_client.elapsed();
                 self.write_buf.clear();
             }
         }
 
+        let upstream_time = t_up.elapsed();
         self.telemetry
             .stage_upstream_exec_ns
-            .fetch_add(t_up.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            .fetch_add(upstream_time.as_nanos() as u64, Ordering::Relaxed);
+        self.finish_query(upstream_time.saturating_sub(client_wait).as_nanos() as u64);
 
         let effective_rd: Option<Arc<RowDescription>> = captured_rd.map(Arc::new).or_else(|| {
             self.get_stmt(&active_stmt_name)
@@ -2891,7 +3014,7 @@ impl ConnectionSession {
         });
         if let (Some(pool), Some(rd), true) = (&self.pool, &effective_rd, capture_lineage && !saw_error) {
             if let Some(st) = self.get_stmt(&active_stmt_name) {
-                pool.publish(&st.sql_arc, st.analysis.primary_table(), rd, &captured_rows);
+                pool.publish(&st.label_sql, st.analysis.primary_table(), rd, &captured_rows);
             }
         }
 
@@ -2911,7 +3034,7 @@ impl ConnectionSession {
                 let t_lin = Instant::now();
                 let (origin_sql, primary_table): (Arc<str>, String) = self
                     .get_stmt(&active_stmt_name)
-                    .map(|st| (st.sql_arc.clone(), st.analysis.primary_table().to_owned()))
+                    .map(|st| (st.label_sql.clone(), st.analysis.primary_table().to_owned()))
                     .unwrap_or_else(|| (Arc::from(""), String::new()));
 
                 let link = cache_single_ctx.as_ref().and_then(|ctx| {
@@ -2984,7 +3107,9 @@ impl ConnectionSession {
                     query,
                     param_oids,
                 } => {
-                    let analysis = analyze_sql_cached(query);
+                    let split = self.split_comments(query);
+                    let clean = split.as_ref().map_or(query.as_str(), |(clean, _)| clean);
+                    let analysis = analyze_sql_cached(clean);
                     if let StatementAnalysis::FailClosed {
                         invalidate_buffer,
                         mutates_session_state,
@@ -3010,11 +3135,18 @@ impl ConnectionSession {
                             _ => {}
                         }
                     }
+                    let sql_arc: Arc<str> = Arc::from(query.as_str());
+                    let (label_sql, origin) = match split {
+                        Some((clean, origin)) => (Arc::from(clean), origin),
+                        None => (sql_arc.clone(), None),
+                    };
                     self.put_stmt(
                         stmt_name,
                         Arc::new(TrackedStatement {
                             name: stmt_name.clone(),
-                            sql_arc: Arc::from(query.as_str()),
+                            sql_arc,
+                            label_sql,
+                            origin,
                             analysis,
                             declared_param_oids: param_oids.clone(),
                             resolved_param_oids: None,
@@ -3127,6 +3259,7 @@ impl ConnectionSession {
                 .fetch_add(execute_count, Ordering::Relaxed);
         }
 
+        let t_up = Instant::now();
         self.sleep_sim_rtt().await;
         self.upstream.write_all(&upstream_out).await?;
         self.upstream.flush().await?;
@@ -3156,7 +3289,7 @@ impl ConnectionSession {
                     continue;
                 }
                 if matches!(bframe.tag, b'G' | b'H' | b'W') {
-                    return self.relay_copy_subprotocol(bframe).await;
+                    return self.relay_timed_copy(bframe, t_up).await;
                 }
                 self.capture_queued_describe_metadata(&mut pending_describe_stmts, &bframe);
                 if bframe.tag == b'Z' && !bframe.payload.is_empty() {
@@ -3184,7 +3317,7 @@ impl ConnectionSession {
                     continue;
                 }
                 if matches!(bframe.tag, b'G' | b'H' | b'W') {
-                    return self.relay_copy_subprotocol(bframe).await;
+                    return self.relay_timed_copy(bframe, t_up).await;
                 }
                 self.capture_queued_describe_metadata(&mut pending_describe_stmts, &bframe);
                 match bframe.tag {
@@ -3200,6 +3333,7 @@ impl ConnectionSession {
                 bframe.encode_into(&mut self.write_buf);
             }
         }
+        self.finish_query(t_up.elapsed().as_nanos() as u64);
 
         if !self.write_buf.is_empty() {
             self.client.write_all(&self.write_buf).await?;
@@ -3713,6 +3847,7 @@ impl ConnectionSession {
         for f in frames {
             f.encode_into(&mut out);
         }
+        let t_up = Instant::now();
         self.sleep_sim_rtt().await;
         self.upstream.write_all(&out).await?;
         self.upstream.flush().await?;
@@ -3724,7 +3859,7 @@ impl ConnectionSession {
                 return Ok(());
             };
             if matches!(bframe.tag, b'G' | b'H' | b'W') {
-                return self.relay_copy_subprotocol(bframe).await;
+                return self.relay_timed_copy(bframe, t_up).await;
             }
             if bframe.tag == b'Z' && !bframe.payload.is_empty() {
                 self.tx_status = bframe.payload[0];
@@ -3733,11 +3868,20 @@ impl ConnectionSession {
             }
             bframe.encode_into(&mut self.write_buf);
         }
+        self.finish_query(t_up.elapsed().as_nanos() as u64);
         self.client.write_all(&self.write_buf).await?;
         if self.client.is_tls() {
             self.client.flush().await?;
         }
         Ok(())
+    }
+
+    /// A `COPY` counts with everything it waited for, the client included, so that the share of the
+    /// other queries is never overstated.
+    async fn relay_timed_copy(&mut self, first: RawFrame, t_up: Instant) -> Result<(), WireError> {
+        let result = self.relay_copy_subprotocol(first).await;
+        self.finish_query(t_up.elapsed().as_nanos() as u64);
+        result
     }
 
     /// Dedicated streaming passthrough for PostgreSQL `COPY` subprotocol (`CopyInResponse 'G'`,

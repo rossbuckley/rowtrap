@@ -319,6 +319,7 @@ mod tests {
                     // Any number will do: rows are not part of an entry.
                     max_rows: shape.len() as u64,
                     executions: 1,
+                    origin: None,
                 })
                 .collect(),
             unbounded_selects_total: shapes.len() as u64,

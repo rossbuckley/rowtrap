@@ -12,8 +12,10 @@ use serde::Serialize;
 use stride_ast::fast_hash64;
 use stride_wire::{FrontendMsg, RawFrame, WireObserver, parse_error_sqlstate};
 
+use crate::origin::{Origin, OriginTally, split_comments};
 use crate::redact::redact_sql;
 use crate::shape::sql_shape;
+use crate::telemetry::origin_label;
 
 /// Distinct findings listed per category. Further ones are counted, and the reports say so.
 pub const MAX_FINDINGS: usize = 500;
@@ -79,6 +81,9 @@ pub struct UnboundedSelect {
     pub max_rows: u64,
     /// Executions that reached the threshold (literal values are ignored when grouping).
     pub executions: u64,
+    /// Where most of these executions came from, if their SQL has comments that say so.
+    #[serde(serialize_with = "origin_label", skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Arc<Origin>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -189,6 +194,8 @@ struct LogState {
     findings: SafetyFindings,
     /// Fingerprint hash -> position in the list (`None` once the list is full).
     select_index: HashMap<u64, Option<usize>>,
+    /// For each listed `SELECT`, in the same order.
+    select_origins: Vec<OriginTally>,
     ddl_seen: HashSet<(DdlRule, u64)>,
     /// Committed by any connection of the run.
     relations: RunRelations,
@@ -264,10 +271,16 @@ impl SafetyLog {
         let mut findings = self
             .state
             .lock()
-            .map(|s| SafetyFindings {
-                unbounded_selects_total: s.select_index.len() as u64,
-                unsafe_ddl_total: s.ddl_seen.len() as u64,
-                ..s.findings.clone()
+            .map(|s| {
+                let mut findings = SafetyFindings {
+                    unbounded_selects_total: s.select_index.len() as u64,
+                    unsafe_ddl_total: s.ddl_seen.len() as u64,
+                    ..s.findings.clone()
+                };
+                for (select, origins) in findings.unbounded_selects.iter_mut().zip(&s.select_origins) {
+                    select.origin = origins.most_common().cloned();
+                }
+                findings
             })
             .unwrap_or_default();
         findings
@@ -297,6 +310,7 @@ impl SafetyLog {
                 let found = &mut state.findings.unbounded_selects[i];
                 found.executions += 1;
                 found.max_rows = found.max_rows.max(rows);
+                state.select_origins[i].add(stmt.origin.as_ref());
             }
         } else {
             state.select_index.insert(key, (next < MAX_FINDINGS).then_some(next));
@@ -308,7 +322,11 @@ impl SafetyLog {
                 shape: sql_shape(&stmt.sql),
                 max_rows: rows,
                 executions: 1,
+                origin: None,
             });
+            let mut origins = OriginTally::default();
+            origins.add(stmt.origin.as_ref());
+            state.select_origins.push(origins);
         }
     }
 
@@ -876,14 +894,20 @@ struct Statement {
     /// Token text with literals removed, so one query with different values is one finding.
     fingerprint: String,
     unbounded_select: bool,
+    /// Only read for an unbounded `SELECT`.
+    origin: Option<Arc<Origin>>,
     ddl: Option<Ddl>,
 }
 
 fn classify(sql: &str) -> Vec<Arc<Statement>> {
-    lex(sql)
+    let statements = lex(sql);
+    let is_only_one = statements.len() == 1;
+    statements
         .into_iter()
         .map(|(text, tokens)| {
             let unbounded_select = is_unbounded_select(&tokens);
+            // Some tools put the comment after the final semicolon.
+            let commented = if is_only_one { sql } else { text };
             Arc::new(Statement {
                 sql: text.to_owned(),
                 fingerprint: if unbounded_select {
@@ -892,6 +916,7 @@ fn classify(sql: &str) -> Vec<Arc<Statement>> {
                     String::new()
                 },
                 unbounded_select,
+                origin: unbounded_select.then(|| split_comments(commented)?.1).flatten(),
                 ddl: classify_ddl(&tokens).or_else(|| {
                     sets_path_by_function(text, &tokens).then(|| Effect::SearchPath(None).into())
                 }),
@@ -1875,5 +1900,18 @@ mod tests {
         let mut w = Wire::new(0, true, 64);
         w.query("SELECT * FROM t", 5000, b'I');
         assert!(w.log.findings().unbounded_selects.is_empty());
+    }
+
+    #[test]
+    fn comments_name_the_call_site_and_nothing_else() {
+        let mut w = Wire::new(1, true, 64);
+        w.query("SELECT * FROM t /*file='a.py',line='1'*/", 5, b'I');
+        w.query("SELECT * FROM t /*file='b.py',line='2'*/;", 5, b'I');
+        w.query("SELECT * FROM t; /* b.py:2 */", 5, b'I');
+        w.query("SELECT * FROM t", 5, b'I');
+        let found = w.log.findings().unbounded_selects;
+        assert_eq!((found.len(), found[0].executions), (1, 4));
+        assert_eq!(found[0].origin.as_ref().unwrap().label(), "b.py:2");
+        assert_eq!(found[0].shape, sql_shape("SELECT * FROM t"));
     }
 }

@@ -77,6 +77,8 @@ struct EdgeState {
     /// Last parent key this edge matched, and whether two different ones have been seen.
     last_key: Option<CompactKey>,
     has_distinct_keys: bool,
+    /// Time the last lookup before the first batch took, until that batch counts it.
+    first_lookup_ns: Option<u64>,
 }
 
 impl EdgeState {
@@ -93,6 +95,7 @@ impl EdgeState {
             batch_opened_at: Instant::now(),
             last_key: None,
             has_distinct_keys: false,
+            first_lookup_ns: None,
         }
     }
 
@@ -117,6 +120,9 @@ pub struct BatchPlan {
     pub family: KeyFamily,
     /// Compact keys to dispatch in `unnest($1::<type>[])`, guaranteed `batch_keys[0] == current_key`.
     pub batch_keys: Vec<CompactKey>,
+    /// Audit mode: set for the first batch of a loop. The lookup before it, which nothing has counted
+    /// yet, waited this many nanoseconds.
+    pub first_lookup_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +148,10 @@ pub struct Contribution {
     pub prefetched: u64,
     pub eliminated: u64,
     pub prefetch_hits: u64,
+    /// Lookups that came before the first batch of their loop. They are not part of `observed`.
+    pub first_lookups: u64,
+    /// Time all of these lookups waited for PostgreSQL.
+    pub db_ns: u64,
 }
 
 impl std::ops::AddAssign for Contribution {
@@ -151,6 +161,8 @@ impl std::ops::AddAssign for Contribution {
         self.prefetched += other.prefetched;
         self.eliminated += other.eliminated;
         self.prefetch_hits += other.prefetch_hits;
+        self.first_lookups += other.first_lookups;
+        self.db_ns += other.db_ns;
     }
 }
 
@@ -164,6 +176,8 @@ impl std::ops::Sub for Contribution {
             prefetched: self.prefetched.saturating_sub(other.prefetched),
             eliminated: self.eliminated.saturating_sub(other.eliminated),
             prefetch_hits: self.prefetch_hits.saturating_sub(other.prefetch_hits),
+            first_lookups: self.first_lookups.saturating_sub(other.first_lookups),
+            db_ns: self.db_ns.saturating_sub(other.db_ns),
         }
     }
 }
@@ -241,6 +255,14 @@ pub struct WaterfallDetector {
     /// Audit mode only: (child template, slot, other parameters) -> its current burst.
     audit_bursts: HashMap<(u64, usize, u64), AuditBurst>,
     reattributions: Vec<Reattribution>,
+    /// Audit mode: where the time of the query that is running now belongs.
+    running: Option<RunningLookup>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RunningLookup {
+    BeforeFirstBatch(EdgeKey),
+    InBurst((u64, usize, u64)),
 }
 
 impl Default for WaterfallDetector {
@@ -262,6 +284,33 @@ impl WaterfallDetector {
             blacklisted_templates: HashSet::new(),
             audit_bursts: HashMap::new(),
             reattributions: Vec::new(),
+            running: None,
+        }
+    }
+
+    /// Audit mode: the lookup matched last has finished after `ns`.
+    pub fn finish_lookup(&mut self, ns: u64) {
+        match self.running.take() {
+            Some(RunningLookup::BeforeFirstBatch(edge)) => {
+                if let Some(state) = self.edges.get_mut(&edge) {
+                    state.first_lookup_ns = Some(ns);
+                }
+            }
+            Some(RunningLookup::InBurst(key)) => {
+                if let Some(burst) = self.audit_bursts.get_mut(&key).filter(|b| b.amounts.batches > 0) {
+                    burst.amounts.db_ns += ns;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Audit mode: the lookup before a loop's first batch is counted on this connection.
+    pub fn count_first_lookup(&mut self, template_hash: u64, slot_id: usize, non_target_params_hash: u64, ns: u64) {
+        let key = (template_hash, slot_id, non_target_params_hash);
+        if let Some(burst) = self.audit_bursts.get_mut(&key).filter(|b| b.amounts.batches > 0) {
+            burst.amounts.first_lookups += 1;
+            burst.amounts.db_ns += ns;
         }
     }
 
@@ -289,9 +338,11 @@ impl WaterfallDetector {
         slot_id: usize,
         non_target_params_hash: u64,
     ) -> Option<u64> {
+        let key = (template_hash, slot_id, non_target_params_hash);
+        self.running = Some(RunningLookup::InBurst(key));
         let burst = self
             .audit_bursts
-            .get_mut(&(template_hash, slot_id, non_target_params_hash))
+            .get_mut(&key)
             .filter(|b| b.amounts.batches > 0)?;
         burst.amounts.observed += 1;
         burst.amounts.eliminated += 1;
@@ -854,6 +905,9 @@ impl WaterfallDetector {
             if let Some(state) = self.edges.get_mut(&edge_key) {
                 state.total_consumed_in_loop += 1;
             }
+            if q.is_audit_mode {
+                self.running = Some(RunningLookup::BeforeFirstBatch(edge_key));
+            }
             return (None, Some((parent_source_id, matched_key)), None);
         }
 
@@ -890,7 +944,9 @@ impl WaterfallDetector {
             batch_keys.push(candidate.clone());
         }
 
+        let mut first_lookup_ns = None;
         if let Some(state) = self.edges.get_mut(&edge_key) {
+            first_lookup_ns = state.first_lookup_ns.take();
             // Advancing to the next window in the SAME loop implies the prior sub-window in this loop completed
             if !state.active_batch_closed && state.active_batch_prefetched > 0 {
                 state.active_batch_closed = true;
@@ -924,6 +980,9 @@ impl WaterfallDetector {
             burst.amounts.batches += 1;
             burst.amounts.prefetched += batch_keys.len() as u64;
         }
+        if q.is_audit_mode {
+            self.running = Some(RunningLookup::InBurst(burst_key));
+        }
 
         let plan = BatchPlan {
             parent_source_id,
@@ -933,6 +992,7 @@ impl WaterfallDetector {
             slot_id: q.slot_id,
             family: key_family,
             batch_keys,
+            first_lookup_ns,
         };
         (Some(plan), Some((parent_source_id, matched_key)), None)
     }

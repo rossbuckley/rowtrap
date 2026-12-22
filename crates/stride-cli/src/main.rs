@@ -1434,13 +1434,18 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         );
     }
     for s in report.safety.unbounded_selects.iter().take(5) {
-        eprintln!("  - unbounded SELECT: {} rows: {}", s.max_rows, s.sql);
+        let origin = s.origin.as_ref().map(|o| format!(" (called from {})", o.label()));
+        eprintln!("  - unbounded SELECT: {} rows: {}{}", s.max_rows, s.sql, origin.unwrap_or_default());
     }
     if report.safety.ddl_on_new_tables > 0 {
         eprintln!("  - migration check: {}", new_table_note(report.safety.ddl_on_new_tables));
     }
     for d in report.safety.unsafe_ddl.iter().take(5) {
         eprintln!("  - {}: {} ({})", d.rule.title(), d.sql, d.lock_risk);
+    }
+    let waste = report.audit.waste_summary();
+    if !waste.is_empty() {
+        eprint!("\n{waste}");
     }
     ExitCode::from(u8::try_from(report.exit_code.clamp(0, 255)).unwrap_or(1))
 }

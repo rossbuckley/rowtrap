@@ -4,10 +4,12 @@
 //! scripts, no fonts, no images and no external URLs, so it renders identically air-gapped and
 //! prints cleanly.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde::Serialize;
-use stride_engine::{SafetyFindings, DetectedChainSummary, MetricsSnapshot, ProxyMode};
+use stride_engine::waste::{ChainCost, DB_TIME_NOTE, RunCost, headline, overlap_note, render_waste_summary, share, total};
+use stride_engine::{DetectedChainSummary, MetricsSnapshot, ProxyMode, SafetyFindings, telemetry};
 use stride_license::{LicenseStatus, format_unix_date};
 
 use crate::baseline::BaselineReport;
@@ -65,6 +67,38 @@ pub struct AuroraEstimate {
     pub annual_usd: f64,
 }
 
+/// What child queries cost, as a part of the whole run. Information only: it differs from run to
+/// run, so no policy and no baseline may depend on it.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Waste {
+    /// Time the queries waited for PostgreSQL.
+    pub db_time_ms: f64,
+    pub share_of_queries_pct: f64,
+    pub share_of_db_time_pct: f64,
+}
+
+impl Waste {
+    fn new(queries: u64, db_time_ms: f64, run: RunCost) -> Self {
+        let round = |v: f64| (v * 1000.0).round() / 1000.0;
+        Self {
+            db_time_ms: round(db_time_ms),
+            share_of_queries_pct: round(share(queries as f64, run.queries as f64)),
+            share_of_db_time_pct: round(share(db_time_ms, run.db_time_ms)),
+        }
+    }
+}
+
+/// All N+1 chains of the run together, including those in a baseline. A query that is in two chains
+/// counts once.
+#[derive(Debug, Clone, Serialize)]
+pub struct WasteReport {
+    /// Time all queries of the run waited for PostgreSQL, added up over all connections.
+    pub total_db_time_ms: f64,
+    pub n1_queries: u64,
+    /// The time and the shares of these queries.
+    pub n1: Waste,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChainReport {
     pub rank: usize,
@@ -82,6 +116,15 @@ pub struct ChainReport {
     pub projected_batched_queries: u64,
     pub queries_eliminated: u64,
     pub amplification: f64,
+    /// Not measured in proxy mode.
+    #[serde(flatten)]
+    pub waste: Option<Waste>,
+    /// Where most of the child queries came from, if their SQL has comments that say so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The fields of that comment: file, line, controller, action, route and so on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_tags: BTreeMap<&'static str, String>,
     /// Listed in the `--baseline` file, so it does not count.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub baselined: bool,
@@ -92,6 +135,8 @@ pub struct ChainReport {
     pub parents: Vec<ParentQuery>,
     #[serde(skip)]
     pub child_shape: String,
+    #[serde(skip)]
+    pub all_lookups: (u64, u64, f64),
 }
 
 /// A parent query of a chain, as a baseline identifies it.
@@ -128,6 +173,9 @@ pub struct AuditReport {
     pub assumptions: CostAssumptions,
     pub rds_multi_az: RdsEstimate,
     pub aurora_serverless_v2: AuroraEstimate,
+    /// Not measured in proxy mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waste: Option<WasteReport>,
     pub chains: Vec<ChainReport>,
 }
 
@@ -183,23 +231,10 @@ fn aurora_estimate(
 }
 
 fn join_key(parent_table: &str, c: &DetectedChainSummary) -> String {
-    let side = |table: &str, fallback: &str| {
-        if table.is_empty() {
-            fallback.to_owned()
-        } else {
-            table.to_owned()
-        }
-    };
-    format!(
-        "{}.{} -> {}.{}",
-        side(parent_table, "parent"),
-        c.parent_column,
-        side(&c.child_table, "child"),
-        c.child_column
-    )
+    telemetry::join_key(parent_table, &c.parent_column, &c.child_table, &c.child_column)
 }
 
-fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
+fn chain_report(rank: usize, c: &DetectedChainSummary, run: Option<RunCost>) -> ChainReport {
     ChainReport {
         rank,
         parent_sql: c.parent_sql.clone(),
@@ -214,7 +249,10 @@ fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
         projected_child_queries: c.projected_child_queries(),
         projected_batched_queries: c.collapsed_batches,
         queries_eliminated: c.queries_eliminated,
-        amplification: c.amplification(),
+        amplification: c.policy_amplification(),
+        waste: run.map(|run| Waste::new(c.observed_child_queries, c.db_time_ms, run)),
+        origin: c.origin.as_ref().map(|o| o.label().to_owned()),
+        origin_tags: c.origin.as_ref().map(|o| o.tags().clone()).unwrap_or_default(),
         baselined: false,
         more_new_parents: Vec::new(),
         parents: c
@@ -228,6 +266,7 @@ fn chain_report(rank: usize, c: &DetectedChainSummary) -> ChainReport {
             })
             .collect(),
         child_shape: c.child_shape.clone(),
+        all_lookups: c.all_lookups,
     }
 }
 
@@ -281,6 +320,19 @@ impl AuditReport {
         } else {
             0.0
         };
+        let run = (snap.mode == ProxyMode::Audit).then_some(RunCost {
+            queries: intercepted,
+            db_time_ms: snap.db_time_ms,
+        });
+        let waste = run.map(|run| {
+            let costs: Vec<ChainCost<'_>> = snap.chains.iter().map(|c| c.cost("")).collect();
+            let sum = total(&costs);
+            WasteReport {
+                total_db_time_ms: (run.db_time_ms * 1000.0).round() / 1000.0,
+                n1_queries: sum.queries,
+                n1: Waste::new(sum.queries, sum.db_time_ms, run),
+            }
+        });
         Self {
             report_version: 1,
             generated_at_utc: format_utc_now(),
@@ -313,14 +365,126 @@ impl AuditReport {
                 secs,
                 assumptions,
             ),
+            waste,
             chains: snap
                 .chains
                 .iter()
                 .enumerate()
-                .map(|(i, c)| chain_report(i + 1, c))
+                .map(|(i, c)| chain_report(i + 1, c, run))
                 .collect(),
         }
     }
+
+    fn run_cost(&self) -> RunCost {
+        RunCost {
+            queries: self.intercepted_queries,
+            db_time_ms: self.waste.as_ref().map_or(0.0, |w| w.total_db_time_ms),
+        }
+    }
+
+    /// What the chains outside the baseline cost.
+    fn costs(&self) -> Vec<ChainCost<'_>> {
+        self.chains
+            .iter()
+            .filter(|c| !c.baselined)
+            .filter_map(|c| {
+                Some(ChainCost {
+                    join_key: &c.join_key,
+                    origin: c.origin.as_deref(),
+                    queries: c.observed_child_queries,
+                    avoidable: c.queries_eliminated,
+                    db_time_ms: c.waste?.db_time_ms,
+                    all_lookups: c.all_lookups,
+                })
+            })
+            .collect()
+    }
+
+    /// The waste summary for the terminal. Empty without chains outside the baseline.
+    pub fn waste_summary(&self) -> String {
+        render_waste_summary(&self.costs(), self.run_cost())
+    }
+}
+
+/// `1.5 ms`
+fn ms(value: f64) -> String {
+    format!("{value:.1} ms")
+}
+
+/// `91.0% of DB time, 95.2% of queries`
+fn shares(c: &ChainCost<'_>, run: RunCost) -> String {
+    format!(
+        "{:.1}% of DB time, {:.1}% of queries",
+        share(c.db_time_ms, run.db_time_ms),
+        share(c.queries as f64, run.queries as f64)
+    )
+}
+
+/// `380 of these 400 queries are avoidable.`, or why the numbers in the table don't add up.
+fn avoidable(costs: &[ChainCost<'_>]) -> String {
+    if let Some(note) = overlap_note(costs) {
+        return note.to_owned();
+    }
+    let sum = |f: fn(&ChainCost<'_>) -> u64| costs.iter().map(f).sum::<u64>();
+    format!("{} of these {} queries are avoidable.", sum(|c| c.avoidable), sum(|c| c.queries))
+}
+
+fn waste_markdown(md: &mut String, a: &AuditReport) {
+    let (costs, run) = (a.costs(), a.run_cost());
+    if costs.is_empty() {
+        return;
+    }
+    let _ = writeln!(md, "### Waste summary\n");
+    let _ = writeln!(md, "**{}.** {}\n", headline(&costs, run), avoidable(&costs));
+    let _ = writeln!(md, "| Chain | Origin | Queries | DB Time | Share of Total |");
+    let _ = writeln!(md, "|---|---|---:|---:|---|");
+    for c in &costs {
+        let _ = writeln!(
+            md,
+            "| `{}` | {} | {} | {} | {} |",
+            md_inline(c.join_key),
+            c.origin.map_or_else(|| "-".to_owned(), |o| format!("`{}`", md_inline(o))),
+            c.queries,
+            ms(c.db_time_ms),
+            shares(c, run),
+        );
+    }
+    let _ = writeln!(
+        md,
+        "| **Whole run** | | {} | {} | |\n\n_{DB_TIME_NOTE}_\n",
+        run.queries,
+        ms(run.db_time_ms)
+    );
+}
+
+fn waste_html(h: &mut String, a: &AuditReport) {
+    let (costs, run) = (a.costs(), a.run_cost());
+    if costs.is_empty() {
+        return;
+    }
+    let _ = write!(
+        h,
+        "<h2>Waste summary</h2><p><strong>{}.</strong> {}</p><table><tr><th>Chain</th><th>Origin</th><th class=\"n\">Queries</th><th class=\"n\">DB time</th><th>Share of total</th></tr>",
+        headline(&costs, run),
+        avoidable(&costs)
+    );
+    for c in costs.iter().take(25) {
+        let _ = write!(
+            h,
+            "<tr><td>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td></tr>",
+            html_escape(c.join_key),
+            html_escape(c.origin.unwrap_or("-")),
+            c.queries,
+            ms(c.db_time_ms),
+            shares(c, run),
+        );
+    }
+    let _ = write!(
+        h,
+        "<tr><td>Whole run</td><td></td><td class=\"n\">{}</td><td class=\"n\">{}</td><td></td></tr></table><p class=\"note\">{DB_TIME_NOTE}</p>",
+        run.queries,
+        ms(run.db_time_ms)
+    );
 }
 
 // -------------------------------------------------------------------------------------------
@@ -598,6 +762,7 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
             let _ = writeln!(md);
         }
     }
+    waste_markdown(&mut md, a);
     if a.chains.is_empty() {
         let _ = writeln!(md, "No N+1 waterfall chains detected.");
     } else if r.new_chains().next().is_none() {
@@ -628,6 +793,9 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
                 c.amplification,
                 c.queries_eliminated
             );
+            if let Some(origin) = &c.origin {
+                let _ = writeln!(md, "\nMost often called from `{}`", md_inline(origin));
+            }
             let _ = writeln!(md);
             let _ = writeln!(md, "Parent:");
             let _ = writeln!(md, "{}", md_sql(&pretty_sql(&c.parent_sql)));
@@ -656,6 +824,9 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
                 "**{} rows returned without a `LIMIT`** ({} execution(s) at or above the threshold)",
                 s.max_rows, s.executions
             );
+            if let Some(origin) = &s.origin {
+                let _ = writeln!(md, "\nMost often called from `{}`\n", md_inline(origin.label()));
+            }
             let _ = writeln!(md, "{}", md_sql(&pretty_sql(&s.sql)));
         }
         let _ = writeln!(md, "_Fix: {UNBOUNDED_FIX}_");
@@ -684,6 +855,11 @@ fn md_inline(s: &str) -> String {
 // -------------------------------------------------------------------------------------------
 // JUnit XML
 // -------------------------------------------------------------------------------------------
+
+/// The line that names the call site, if there is one.
+fn origin_line(origin: Option<&str>) -> String {
+    origin.map(|o| format!("\norigin: {o}")).unwrap_or_default()
+}
 
 pub fn render_ci_junit(r: &CiGateReport) -> String {
     let a = &r.audit;
@@ -738,14 +914,15 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
                         c.queries_eliminated
                     ),
                     format!(
-                        "parent: {}\nchild: {}\njoin key: {}",
+                        "parent: {}\nchild: {}\njoin key: {}{}",
                         std::iter::once(&c.parent_sql)
                             .chain(&c.more_new_parents)
                             .map(String::as_str)
                             .collect::<Vec<_>>()
                             .join("\nparent: "),
                         c.child_sql_example,
-                        c.join_key
+                        c.join_key,
+                        origin_line(c.origin.as_deref())
                     ),
                 )
             }),
@@ -757,7 +934,11 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
             format!("unbounded SELECT {}", i + 1),
             Some((
                 format!("SELECT without LIMIT returned {} rows", s.max_rows),
-                format!("query: {}\nfix: {UNBOUNDED_FIX}", s.sql),
+                format!(
+                    "query: {}{}\nfix: {UNBOUNDED_FIX}",
+                    s.sql,
+                    origin_line(s.origin.as_ref().map(|o| o.label()))
+                ),
             )),
         ));
     }
@@ -968,6 +1149,7 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
     );
     kpi(&mut h, &a.n1_chains_detected.to_string(), "N+1 chains detected");
     h.push_str("</section>\n");
+    waste_html(&mut h, a);
 
     if let Some(r) = ci {
         h.push_str("<h2>CI policy</h2><table><tr><th>Rule</th><th class=\"n\">Limit</th><th class=\"n\">Observed</th><th>Result</th></tr>");
@@ -1051,7 +1233,7 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
         let violating = ci.is_some_and(|r| r.violating_chain_ranks.contains(&c.rank));
         let _ = write!(
             h,
-            "<div class=\"chain{}\"><h3>Chain {} &middot; {}</h3><div class=\"stats\">{} child queries &rarr; {} with STRIDE &middot; {:.1}x amplification &middot; {} round trips eliminated{}</div>",
+            "<div class=\"chain{}\"><h3>Chain {} &middot; {}</h3><div class=\"stats\">{} child queries &rarr; {} with STRIDE &middot; {:.1}x amplification &middot; {} round trips eliminated{}{}</div>",
             if violating { " violation" } else { "" },
             c.rank,
             html_escape(&c.join_key),
@@ -1059,6 +1241,7 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
             c.projected_child_queries,
             c.amplification,
             c.queries_eliminated,
+            origin_html(c.origin.as_deref()),
             if violating { " &middot; <span class=\"fail\">violates CI policy</span>" } else { "" }
         );
         let _ = write!(
@@ -1084,6 +1267,12 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
     h
 }
 
+fn origin_html(origin: Option<&str>) -> String {
+    origin
+        .map(|o| format!(" &middot; most often called from <code>{}</code>", html_escape(o)))
+        .unwrap_or_default()
+}
+
 fn render_safety_html(h: &mut String, safety: &SafetyFindings) {
     if !safety.unbounded_selects.is_empty() {
         h.push_str("<h2>Unbounded SELECTs</h2>");
@@ -1091,9 +1280,10 @@ fn render_safety_html(h: &mut String, safety: &SafetyFindings) {
     for s in &safety.unbounded_selects {
         let _ = write!(
             h,
-            "<div class=\"chain bad\"><h3>{} rows without a LIMIT</h3><div class=\"stats\">{} execution(s) at or above the threshold</div><pre>{}</pre><p>{}</p></div>\n",
+            "<div class=\"chain bad\"><h3>{} rows without a LIMIT</h3><div class=\"stats\">{} execution(s) at or above the threshold{}</div><pre>{}</pre><p>{}</p></div>\n",
             s.max_rows,
             s.executions,
+            origin_html(s.origin.as_ref().map(|o| o.label())),
             highlight_sql(&pretty_sql(&s.sql)),
             html_escape(UNBOUNDED_FIX)
         );
@@ -1295,6 +1485,8 @@ pub fn format_utc_now() -> String {
 pub(crate) mod tests {
     use super::*;
 
+    const SAMPLE_RUN: RunCost = RunCost { queries: 51, db_time_ms: 100.0 };
+
     pub(crate) fn sample_chain() -> ChainReport {
         ChainReport {
             rank: 1,
@@ -1311,6 +1503,9 @@ pub(crate) mod tests {
             projected_batched_queries: 3,
             queries_eliminated: 46,
             amplification: 12.5,
+            waste: Some(Waste::new(50, 90.0, SAMPLE_RUN)),
+            origin: Some("app/orders.py:42 (/orders)".to_owned()),
+            origin_tags: [("file", "app/orders.py".to_owned()), ("line", "42".to_owned())].into(),
             baselined: false,
             more_new_parents: Vec::new(),
             parents: vec![ParentQuery {
@@ -1320,6 +1515,7 @@ pub(crate) mod tests {
                 shape: "select id from orders where user_id = ? order by id limit ?".to_owned(),
             }],
             child_shape: "select * from order_items where order_id = ? and note = ?".to_owned(),
+            all_lookups: (1, 50, 90.0),
         }
     }
 
@@ -1349,6 +1545,11 @@ pub(crate) mod tests {
             rds_multi_az: rds_estimate(92.2),
             aurora_serverless_v2: aurora_estimate(47, 51, 2.0, &assumptions),
             assumptions,
+            waste: Some(WasteReport {
+                total_db_time_ms: SAMPLE_RUN.db_time_ms,
+                n1_queries: 50,
+                n1: Waste::new(50, 90.0, SAMPLE_RUN),
+            }),
             chains,
         }
     }
@@ -1404,6 +1605,7 @@ pub(crate) mod tests {
                 shape: "select * from users where name = ?".into(),
                 max_rows: 1050,
                 executions: 2,
+                origin: None,
             }],
             unsafe_ddl: vec![UnsafeDdl {
                 rule,
@@ -1540,6 +1742,7 @@ pub(crate) mod tests {
                     shape: "select * from t where name <> ?".into(),
                     max_rows: 9,
                     executions: 1,
+                    origin: None,
                 }],
                 unsafe_ddl: vec![stride_engine::UnsafeDdl {
                     rule,
@@ -1594,6 +1797,7 @@ pub(crate) mod tests {
                 shape: "select ?".into(),
                 max_rows: 9,
                 executions: 1,
+                origin: None,
             }],
             unbounded_selects_total: 612,
             ..SafetyFindings::default()
@@ -1706,7 +1910,7 @@ pub(crate) mod tests {
     fn audit_from_telemetry(batches: u64, hits: u64) -> AuditReport {
         let t = stride_engine::Telemetry::new(ProxyMode::Audit);
         let mut key = 0;
-        for _ in 0..batches {
+        for i in 0..batches {
             key = t.record_chain_batch(&stride_engine::ChainBatchEvent {
                 parent_sql: "SELECT id FROM api_check",
                 parent_table: "api_check",
@@ -1717,6 +1921,7 @@ pub(crate) mod tests {
                 child_table: "api_ping",
                 child_column: "owner_id",
                 batch_keys_len: 8,
+                first_lookup_ns: (i == 0).then_some(1_000_000),
             });
         }
         for _ in 0..hits {
@@ -1883,5 +2088,83 @@ pub(crate) mod tests {
         assert_eq!(money(17184.4), "17,184");
         assert_eq!(money(0.4), "0");
         assert_eq!(money(1234567.0), "1,234,567");
+    }
+
+    fn gate(audit: AuditReport, max_amplification: Option<f64>) -> CiGateReport {
+        let policy = CiPolicy {
+            max_n1_chains: 1,
+            max_eliminated_queries: None,
+            max_amplification,
+            allow_zero_queries: false,
+            max_unbounded_rows: 0,
+            block_unsafe_ddl: false,
+        };
+        CiGateReport::evaluate(audit, policy, vec!["t".into()], Some(0), "x".into(), SafetyFindings::default())
+    }
+
+    #[test]
+    fn the_waste_summary_is_in_every_format() {
+        let r = gate(sample_audit(vec![sample_chain()]), None);
+        let md = render_ci_markdown(&r);
+        for part in [
+            "**1 N+1 chain took 98.0% of all queries and 90.0% of the DB time.** 46 of these 50 queries are avoidable.",
+            "| Chain | Origin | Queries | DB Time | Share of Total |",
+            "| `orders.id -> order_items.order_id` | `app/orders.py:42 (/orders)` | 50 | 90.0 ms | 90.0% of DB time, 98.0% of queries |",
+            "| **Whole run** | | 51 | 100.0 ms | |",
+        ] {
+            assert!(md.contains(part), "{part}\n{md}");
+        }
+        assert!(render_audit_html(&r.audit, Some(&r)).contains("<td>app/orders.py:42 (/orders)</td>"));
+        assert!(render_ci_junit(&gate(sample_audit(vec![sample_chain()]), Some(1.0))).contains("\norigin: app/orders.py:42"));
+        assert!(r.audit.waste_summary().contains("called from app/orders.py:42 (/orders)"));
+        let json = serde_json::to_value(&r).unwrap();
+        let chain = &json["audit"]["chains"][0];
+        assert_eq!((&chain["db_time_ms"], &chain["share_of_db_time_pct"]), (&90.0.into(), &90.0.into()));
+        assert_eq!((&chain["origin_tags"]["line"], &json["audit"]["waste"]["n1_queries"]), (&"42".into(), &50.into()));
+    }
+
+    #[test]
+    fn without_comments_or_chains_nothing_is_added() {
+        let mut chain = sample_chain();
+        chain.origin = None;
+        chain.origin_tags.clear();
+        let r = gate(sample_audit(vec![chain.clone()]), None);
+        let (md, json) = (render_ci_markdown(&r), serde_json::to_string(&r).unwrap());
+        assert!(md.contains("order_id` | - | 50 |"), "{md}");
+        assert!(!md.contains("called from") && !json.contains("\"origin"), "{md}");
+        chain.baselined = true;
+        for chains in [vec![], vec![chain]] {
+            let r = gate(sample_audit(chains), None);
+            assert_eq!(r.audit.waste_summary(), "");
+            assert!(!render_ci_markdown(&r).contains("Waste summary"));
+        }
+    }
+
+    #[test]
+    fn an_origin_cannot_break_out_of_the_table() {
+        let mut chain = sample_chain();
+        chain.origin = Some("/a|b`<img>".to_owned());
+        let r = gate(sample_audit(vec![chain]), None);
+        assert!(render_ci_markdown(&r).contains("| `/a\\|b'<img>` |"));
+        assert!(!render_audit_html(&r.audit, Some(&r)).contains("<img>"));
+    }
+
+    /// Times differ from run to run. Verdicts, violations and baselines may not.
+    #[test]
+    fn time_and_origin_decide_nothing() {
+        use crate::baseline::Baseline;
+        let run = |ms: f64, origin: Option<&str>| {
+            let mut chain = sample_chain();
+            chain.waste = Some(Waste::new(50, ms, SAMPLE_RUN));
+            chain.origin = origin.map(str::to_owned);
+            let audit = sample_audit(vec![chain.clone(), chain]);
+            let baseline = Baseline::from_findings(&audit, &SafetyFindings::default()).to_json().unwrap();
+            let r = gate(audit, Some(3.0));
+            (baseline, r.verdict, r.exit_code, r.violating_chain_ranks, serde_json::to_string(&r.checks).unwrap())
+        };
+        let expected = run(0.0, None);
+        assert_eq!(expected.2, EXIT_POLICY_VIOLATION);
+        assert_eq!(run(99999.0, Some("a.py:1")), expected);
+        assert!(!expected.0.contains("db_time") && !expected.0.contains("origin"), "{}", expected.0);
     }
 }

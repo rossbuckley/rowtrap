@@ -1,15 +1,18 @@
 pub mod buffer;
 pub mod control;
 pub mod lineage;
+pub mod origin;
 pub mod pool;
 pub mod redact;
 pub mod safety;
 pub mod session;
 pub mod shape;
 pub mod telemetry;
+pub mod waste;
 
 pub use buffer::{BufferKey, DEFAULT_MAX_BUFFER_BYTES, DEFAULT_MICRO_BUFFER_TTL, MicroBuffer};
 pub use lineage::{SLOW_START_WINDOWS, WaterfallDetector};
+pub use origin::Origin;
 pub use pool::PoolIndex;
 pub use redact::redact_sql;
 pub use safety::{

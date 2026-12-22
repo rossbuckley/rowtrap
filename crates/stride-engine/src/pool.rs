@@ -26,7 +26,8 @@ use crate::lineage::{
     SLOW_START_WINDOWS, extract_primary_table_name, fits_better, fk_affinity_tier,
     is_same_column,
 };
-use crate::telemetry::{ChainChild, Telemetry};
+use crate::origin::Origin;
+use crate::telemetry::{ChainChild, ChainId, Telemetry};
 
 /// An N+1 needs this many different parent keys. Smaller results are never published.
 const MIN_DISTINCT_KEYS: usize = 3;
@@ -167,6 +168,26 @@ pub struct PoolCandidate {
     parent: Arc<SharedParent>,
 }
 
+/// A lookup that a burst counts, while PostgreSQL is still working on it.
+#[derive(Debug)]
+pub struct PendingLookup {
+    key: BurstKey,
+    burst_id: u64,
+    parent: ParentLabel,
+    /// Whether the burst was reported when the query was sent.
+    published: bool,
+    /// Counted here until its connection takes it over: see `Burst::open_seeds`.
+    is_seed: bool,
+}
+
+/// What [`PoolMember::observe`] did with a lookup.
+#[derive(Debug, Default)]
+pub struct Observed {
+    /// The lookup before this batch is counted here, so the connection must not count it.
+    pub keeps_seed: bool,
+    pub pending: Vec<PendingLookup>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BurstKey {
     child_hash: u64,
@@ -193,15 +214,19 @@ struct Burst {
     batch_left: usize,
     next_window: usize,
     amounts: Contribution,
-    /// Lookups counted here that a connection may still count itself, with its first batch.
-    open_seeds: u64,
+    /// Lookups counted here that their connection takes over with its first batch, unless the burst
+    /// has been reported by then: the connection, and the time each one took.
+    open_seeds: Vec<(u64, u64)>,
+    /// Tells this burst from an expired one with the same key.
+    id: u64,
     published: bool,
 }
 
 impl Burst {
-    fn new(parent: Arc<SharedParent>, now: Instant) -> Self {
+    fn new(parent: Arc<SharedParent>, id: u64, now: Instant) -> Self {
         Self {
             parent,
+            id,
             keys: HashSet::new(),
             conns: [None; 2],
             parent_conn_held: true,
@@ -211,7 +236,7 @@ impl Burst {
             batch_left: 0,
             next_window: 0,
             amounts: Contribution::default(),
-            open_seeds: 0,
+            open_seeds: Vec::new(),
             published: false,
         }
     }
@@ -235,10 +260,7 @@ impl Burst {
         };
         let recorded = matches!(own, OwnMatch::Batch | OwnMatch::Hit);
         if own == OwnMatch::Seed {
-            self.open_seeds += 1;
-        } else if own == OwnMatch::Batch && self.open_seeds > 0 && !self.published {
-            self.open_seeds -= 1;
-            self.amounts.observed -= 1;
+            self.open_seeds.push((conn_id, 0));
         }
         if !self.keys.insert(key.clone()) {
             // The same key again: batching saves it, but it is no evidence of a loop.
@@ -263,6 +285,23 @@ impl Burst {
         added
     }
 
+    /// The connection counts its first batch, and wants to count the lookup before it as well.
+    /// Returns true if that lookup stays here, because it is already part of a reported chain.
+    ///
+    /// Exactly one side counts it. This is decided under the shard's lock, never by what the other
+    /// connections have reported by the time the batch is recorded.
+    fn keeps_seed(&mut self, conn_id: u64) -> bool {
+        let Some(at) = self.open_seeds.iter().rposition(|(conn, _)| *conn == conn_id) else {
+            return false;
+        };
+        let (_, ns) = self.open_seeds.swap_remove(at);
+        if !self.published {
+            self.amounts.observed -= 1;
+            self.amounts.db_ns = self.amounts.db_ns.saturating_sub(ns);
+        }
+        self.published
+    }
+
     /// Lookups that a single connection could not have connected: on two connections or more, or
     /// all on a second one while the first waits. The latter is a Go program that queries inside
     /// `for rows.Next()`.
@@ -281,6 +320,7 @@ pub struct PoolIndex {
     /// Longest time from the parent, or from the previous lookup, to the next lookup.
     window: Duration,
     next_conn_id: AtomicU64,
+    next_burst_id: AtomicU64,
     parents: RwLock<Ring>,
     /// By child query, so that connections running different queries do not wait for each other.
     bursts: [Mutex<HashMap<BurstKey, Burst>>; SHARDS],
@@ -291,6 +331,7 @@ impl PoolIndex {
         Arc::new(Self {
             window,
             next_conn_id: AtomicU64::new(1),
+            next_burst_id: AtomicU64::new(1),
             parents: RwLock::default(),
             bursts: std::array::from_fn(|_| Mutex::default()),
         })
@@ -522,15 +563,17 @@ impl PoolMember {
         candidates: &[PoolCandidate],
         own: OwnMatch,
         telemetry: &Telemetry,
-    ) {
+    ) -> Observed {
+        let mut observed = Observed::default();
         if candidates.is_empty() {
-            return;
+            return observed;
         }
         let now = Instant::now();
         let window = self.index.window;
         let Ok(mut bursts) = self.index.shard(lookup.child.hash).lock() else {
-            return;
+            return observed;
         };
+        let new_id = || self.index.next_burst_id.fetch_add(1, Ordering::Relaxed);
         if bursts.len() + candidates.len() > MAX_BURSTS_PER_SHARD {
             bursts.retain(|_, b| now.saturating_duration_since(b.last_at) <= window);
             while bursts.len() + candidates.len() > MAX_BURSTS_PER_SHARD {
@@ -547,9 +590,12 @@ impl PoolMember {
             let burst_key = lookup.burst_key(c);
             let burst = bursts
                 .entry(burst_key.clone())
-                .or_insert_with(|| Burst::new(c.parent.clone(), now));
+                .or_insert_with(|| Burst::new(c.parent.clone(), new_id(), now));
             if now.saturating_duration_since(burst.last_at) > window {
-                *burst = Burst::new(c.parent.clone(), now);
+                *burst = Burst::new(c.parent.clone(), new_id(), now);
+            }
+            if own == OwnMatch::Batch {
+                observed.keeps_seed |= burst.keeps_seed(self.conn_id);
             }
             let amounts = burst.add(self.conn_id, &c.key, own, now);
             let since = now.saturating_duration_since(c.parent.published_at).as_micros() as u64;
@@ -584,6 +630,53 @@ impl PoolMember {
             burst.published = publish;
             if takes_over {
                 withdraw_contained(&mut bursts, burst_key, lookup.child.hash, telemetry);
+            }
+        }
+        // What the connection recorded itself, it also times itself.
+        if matches!(own, OwnMatch::None | OwnMatch::Seed) {
+            for ((key, _), c) in added.into_iter().zip(candidates) {
+                if let Some(burst) = bursts.get(&key) {
+                    observed.pending.push(PendingLookup {
+                        burst_id: burst.id,
+                        parent: c.parent.label(c.col),
+                        published: burst.published,
+                        is_seed: own == OwnMatch::Seed,
+                        key,
+                    });
+                }
+            }
+        }
+        observed
+    }
+
+    /// The query of these lookups has finished after `ns`.
+    pub fn finish(
+        &self,
+        pending: &mut Vec<PendingLookup>,
+        ns: u64,
+        origin: Option<&Arc<Origin>>,
+        telemetry: &Telemetry,
+    ) {
+        for p in pending.drain(..) {
+            let Ok(mut bursts) = self.index.shard(p.key.child_hash).lock() else {
+                return;
+            };
+            let published = match bursts.get_mut(&p.key).filter(|b| b.id == p.burst_id) {
+                Some(burst) => {
+                    burst.amounts.db_ns += ns;
+                    if p.is_seed {
+                        let mut own = burst.open_seeds.iter_mut().filter(|(conn, _)| *conn == self.conn_id);
+                        if let Some(seed) = own.next_back() {
+                            seed.1 = ns;
+                        }
+                    }
+                    burst.published
+                }
+                // The burst has expired. What it reported stays reported.
+                None => p.published,
+            };
+            if published {
+                telemetry.add_chain_time(ChainId::of(&p.parent, p.key.child_hash), ns, origin);
             }
         }
     }
@@ -637,6 +730,8 @@ mod tests {
     use stride_wire::{FieldDescriptor, OID_INT8};
 
     const WINDOW: Duration = Duration::from_millis(500);
+    /// How long every query takes, in nanoseconds.
+    const MS: u64 = 1_000_000;
 
     struct Run {
         index: Arc<PoolIndex>,
@@ -671,7 +766,8 @@ mod tests {
             };
             let lookup = PoolLookup { child, slot_id: 0, non_target_params_hash: 0 };
             let found = conn.candidates(&lookup, &[CompactKey::Int(key)]);
-            conn.observe(&lookup, &found, OwnMatch::None, &self.telemetry);
+            let mut observed = conn.observe(&lookup, &found, OwnMatch::None, &self.telemetry);
+            conn.finish(&mut observed.pending, MS, None, &self.telemetry);
         }
 
         fn chains(&self) -> Vec<DetectedChainSummary> {
@@ -721,6 +817,7 @@ mod tests {
         // 1 lookup, then batches of 8, 32 and 128: what one connection reports for 50 rows.
         assert_eq!((chain.observed_child_queries, chain.projected_child_queries()), (50, 4));
         assert_eq!((chain.collapsed_batches, chain.parents.len()), (3, 1));
+        assert_eq!(chain.db_time_ms, 50.0);
         assert!(!format!("{chain:?}").contains("secret"), "{chain:?}");
     }
 
@@ -907,6 +1004,69 @@ mod tests {
             let chains = run.chains();
             assert_eq!(chains.len(), 1);
             assert!(chains[0].queries_eliminated < chains[0].observed_child_queries);
+        }
+    }
+
+    /// The parent's connection helps with the child queries. It counts its batches itself, and the
+    /// lookup before them is counted by either side, whatever happens in between on the others.
+    #[test]
+    fn a_lookup_is_counted_once_however_connections_interleave() {
+        let (sql, template) = ("SELECT id FROM authors", "SELECT 'secret' FROM books WHERE author_id = __STRIDE_KEY__");
+        let child = ChainChild {
+            hash: stride_ast::fast_hash64(template),
+            template_sql: template,
+            sql: template,
+            table: "books",
+            column: "author_id",
+        };
+        let lookup = PoolLookup { child, slot_id: 0, non_target_params_hash: 0 };
+        // Other connections run this many of the 18 other lookups before the first one here, between
+        // the two, and between the pool's half and the connection's half of the second.
+        for (before, between, during) in (0..60).map(|i| (i % 4, i / 4 % 4, i / 16)) {
+            for seed_finishes_late in [false, true] {
+                let run = Run::new(WINDOW);
+                let [mut a, mut b, mut c] = run.conns();
+                parent(&a, sql, "authors", 1..=20);
+                let mut keys = 3..=20;
+                let mut others = |n: usize| {
+                    for key in keys.by_ref().take(n) {
+                        run.child(if key % 2 == 0 { &mut b } else { &mut c }, "books", "author_id", key);
+                    }
+                };
+                others(before);
+                a.next_turn();
+                let found = a.candidates(&lookup, &[CompactKey::Int(1)]);
+                let mut seed = Some(a.observe(&lookup, &found, OwnMatch::Seed, &run.telemetry));
+                if !seed_finishes_late {
+                    a.finish(&mut seed.take().unwrap().pending, MS, None, &run.telemetry);
+                }
+                others(between);
+                if let Some(mut seed) = seed {
+                    a.finish(&mut seed.pending, MS, None, &run.telemetry);
+                }
+                a.next_turn();
+                let found = a.candidates(&lookup, &[CompactKey::Int(2)]);
+                let batch = a.observe(&lookup, &found, OwnMatch::Batch, &run.telemetry);
+                assert!(batch.pending.is_empty());
+                others(during);
+                run.telemetry.record_chain_batch(&crate::telemetry::ChainBatchEvent {
+                    parent_sql: sql,
+                    parent_table: "authors",
+                    parent_column: "id",
+                    child_hash: child.hash,
+                    child_template_sql: template,
+                    child_sql: template,
+                    child_table: "books",
+                    child_column: "author_id",
+                    batch_keys_len: 8,
+                    first_lookup_ns: (!batch.keeps_seed).then_some(MS),
+                });
+                run.telemetry.add_chain_time(ChainId::new(sql, "id", child.hash), MS, None);
+                others(18);
+                let chains = run.chains();
+                let got = (chains.len(), chains[0].observed_child_queries, chains[0].db_time_ms);
+                assert_eq!(got, (1, 20, 20.0), "{before} {between} {during} {seed_finishes_late}");
+            }
         }
     }
 }

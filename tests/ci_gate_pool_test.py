@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,28 +72,34 @@ class Gate:
     chains: list[dict[str, Any]]
     everything: str
     baseline: bytes
+    report: dict[str, Any]
+    markdown: str
 
     @property
     def keys(self) -> list[str]:
         return sorted(c["join_key"] for c in self.chains)
 
 
-def gate(*scenarios: str, flags: tuple[str, ...] = ()) -> Gate:
+def gate(*scenarios: str, flags: tuple[str, ...] = (), comments: str = "", known: bytes = b"") -> Gate:
     with tempfile.TemporaryDirectory(prefix="stride pool ") as folder:
         out = {kind: Path(folder, f"report.{kind}") for kind in ("json", "markdown", "html", "junit")}
         reports = [arg for kind, path in out.items() for arg in (f"--{kind}-out", str(path))]
-        env = {**os.environ, "DATABASE_URL": f"{SERVER}/{DATABASES[0]}", "OTHER_DB": DATABASES[1]}
+        env = {**os.environ, "DATABASE_URL": f"{SERVER}/{DATABASES[0]}", "OTHER_DB": DATABASES[1], "SQL_COMMENTS": comments}
         env.pop("STRIDE_LICENSE_KEY", None)
+        if known:
+            Path(folder, "known.json").write_bytes(known)
+            flags = (*flags, "--baseline", "known.json")
         done = subprocess.run(
             [STRIDE, "ci-gate", "--upstream", UPSTREAM, *reports, *flags, "--", *APP, *scenarios],
             cwd=folder, env=env, capture_output=True, text=True, timeout=120,
         )
-        texts = [p.read_text() for p in out.values() if p.exists()]
-        chains = json.loads(out["json"].read_text())["audit"]["chains"] if out["json"].exists() else []
+        texts = {kind: p.read_text() for kind, p in out.items() if p.exists()}
+        report = json.loads(texts.get("json", "{}"))
+        chains = report["audit"]["chains"] if report else []
         baseline = Path(folder, "b.json")
         saved = baseline.read_bytes() if baseline.exists() else b""
         log = done.stdout + done.stderr
-        return Gate(done.returncode, log, chains, "\n".join([*texts, log, saved.decode()]), saved)
+        return Gate(done.returncode, log, chains, "\n".join([*texts.values(), log, saved.decode()]), saved, report, texts.get("markdown", ""))
 
 
 def writes(*scenarios: str) -> Gate:
@@ -164,6 +171,82 @@ def test_baseline_and_redaction() -> None:
     check("private values: the chain is found", run.keys == [AUTHORS] and run.code == 0, run.log)
     leaks = [p for p in PRIVATE if p in run.everything]
     check("private values are in no report, log or baseline", not leaks and "books" in run.everything, leaks)
+
+
+def test_waste() -> None:
+    run = gate("cheap_and_slow")
+    slow, cheap = run.chains if len(run.chains) == 2 else ({}, {})
+    check(
+        "the chain that costs the most time comes first, not the one with the most queries",
+        slow.get("child_table") == "ipam_ipaddress"
+        and slow["db_time_ms"] > cheap["db_time_ms"] > 0
+        and slow["observed_child_queries"] < cheap["observed_child_queries"],
+        run.log,
+    )
+    audit, waste = run.report["audit"], run.report["audit"]["waste"]
+    times, counts = (sum(c[field] for c in run.chains) for field in ("db_time_ms", "observed_child_queries"))
+    check("the chains add up to the totals", abs(waste["n1"]["db_time_ms"] - times) < 0.01 and waste["n1_queries"] == counts == 25, waste)
+    check(
+        "shares are parts of the whole run, other queries included",
+        audit["intercepted_queries"] == 28
+        and abs(waste["n1"]["share_of_queries_pct"] - 100 * 25 / 28) < 0.01
+        and waste["total_db_time_ms"] > 200 + times
+        and abs(waste["n1"]["share_of_db_time_pct"] - 100 * times / waste["total_db_time_ms"]) < 0.01,
+        waste,
+    )
+    check(
+        "terminal and Markdown show the table",
+        "Waste summary: 2 N+1 chains took 89.3% of all queries" in run.log
+        and "| Chain | Origin | Queries | DB Time | Share of Total |" in run.markdown
+        and "called from" not in run.everything,
+        run.log,
+    )
+    # The rows of the first list are in the second one too, so their books fit both.
+    run = gate("overlap")
+    waste = run.report["audit"]["waste"]
+    check(
+        "a query that fits two parents counts once in the headline",
+        waste["n1_queries"] <= 29 and waste["n1"]["share_of_queries_pct"] <= 100 * 29 / 31 + 0.01
+        and max(c["observed_child_queries"] for c in run.chains) == 20,
+        (waste, run.log),
+    )
+    run = gate("eager")
+    check("no N+1, no waste summary", run.code == 0 and "Waste summary" not in run.log + run.markdown, run.log)
+
+
+ORIGINS = {
+    "sqlcommenter": "app/views.py:42 (/authors)",
+    "marginalia": "authors#books",
+    "plain": "app/views.py:42",
+}
+
+
+def test_comments() -> None:
+    # Every query here fits only one parent, so the numbers must be the same in each run.
+    scenarios = ("pooled_shared", "many_to_one", "netbox_fit")
+    plain = gate(*scenarios, flags=("--write-baseline", "b.json"))
+    for (kind, origin), run in zip(ORIGINS.items(), RUNNERS.map(lambda k: gate(*scenarios, flags=("--write-baseline", "b.json"), comments=k), ORIGINS)):
+        check(f"{kind}: comments do not change the baseline", plain.baseline and run.baseline == plain.baseline, run.baseline)
+        found = [(c["join_key"], c["observed_child_queries"], c["amplification"]) for c in sorted(run.chains, key=lambda c: c["join_key"])]
+        expected = [(c["join_key"], c["observed_child_queries"], c["amplification"]) for c in sorted(plain.chains, key=lambda c: c["join_key"])]
+        check(f"{kind}: comments do not change what is found", found == expected and len(found) == 3, (found, expected))
+        check(f"{kind}: every chain has its call site", [c.get("origin") for c in run.chains] == [origin] * 3, run.chains)
+        leaks = [p for p in (*PRIVATE, "traceparent", "request_id") if p in run.everything]
+        check(f"{kind}: nothing else from the comment is in a report", not leaks, leaks)
+        known = gate(*scenarios, comments=kind, known=plain.baseline)
+        check(f"{kind}: a baseline made without comments still holds", known.code == 0 and known.report["verdict"] == "PASS", known.log)
+    run = gate("single", flags=("--max-unbounded-rows", "4"), comments="sqlcommenter")
+    selects = run.report["safety"]["unbounded_selects"]
+    check("an unbounded SELECT has its call site", [s.get("origin") for s in selects] == [ORIGINS["sqlcommenter"]], selects)
+    check("the call site is in the terminal and in the Markdown table", all(ORIGINS["sqlcommenter"] in text for text in (run.log, run.markdown)), run.log)
+
+
+def test_count_does_not_depend_on_timing() -> None:
+    """The parent's connection hands its first lookup over to the pool, or back, while others report."""
+    runs = int(os.environ.get("POOL_COUNT_RUNS", "100"))
+    with ThreadPoolExecutor(8) as threads:
+        counts = Counter(tuple(c["observed_child_queries"] for c in r.chains) for r in threads.map(lambda _: gate("pooled_shared"), range(runs)))
+    check(f"20 rows on 3 connections are counted as 20 in {runs} of {runs} runs", counts == {(20,): runs}, counts)
 
 
 def test_stable_under_load() -> None:

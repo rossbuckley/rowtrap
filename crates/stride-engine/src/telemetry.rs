@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
@@ -7,13 +7,17 @@ use stride_ast::fast_hash64;
 
 use crate::control::ControlPlane;
 use crate::lineage::{Contribution, MatchedParentRef, ParentLabel, Reattribution};
+use crate::origin::{Origin, OriginTally};
 use crate::redact::redact_sql;
 use crate::shape::sql_shape;
+use crate::waste::{ChainCost, RunCost, ns_to_ms, render_waste_summary};
 
 /// Max characters of parent/child SQL retained per chain for reports (`--html-out`, `ci-gate`).
 pub const REPORT_SQL_MAX_CHARS: usize = 4000;
 /// Max characters of SQL shown per chain in the terminal ROI receipt.
 const RECEIPT_SQL_MAX_CHARS: usize = 110;
+/// Further child templates are not checked for queries that count in two chains.
+const MAX_LOOKUP_TEMPLATES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +49,18 @@ pub struct DetectedChainSummary {
     pub collapsed_batches: u64,
     pub prefetched_keys: u64,
     pub queries_eliminated: u64,
+    /// Time the child queries waited for PostgreSQL (audit mode only).
+    pub db_time_ms: f64,
+    /// Where most of the child queries came from, if their SQL has comments that say so.
+    #[serde(serialize_with = "origin_label", skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Arc<Origin>>,
+    /// All lookups with this child query, however many chains count them: the hash of the query,
+    /// their number and their time.
+    #[serde(skip)]
+    pub all_lookups: (u64, u64, f64),
+    /// `observed_child_queries` as v1.2.0 counted it: see [`Self::policy_amplification`].
+    #[serde(skip)]
+    pub policy_observed: u64,
     /// Every distinct parent query of this chain that was an N+1 by itself (audit mode only).
     #[serde(skip)]
     pub parents: Vec<ChainParent>,
@@ -77,6 +93,57 @@ impl DetectedChainSummary {
     pub fn amplification(&self) -> f64 {
         (self.observed_child_queries as f64) / (self.projected_child_queries() as f64)
     }
+
+    /// The amplification that `--max-amplification` is compared with. Up to v1.2.0, a chain on one
+    /// connection was missing the first query of every loop after its first. Counting them lowers
+    /// the ratio, and existing limits must not start to pass because of that.
+    pub fn policy_amplification(&self) -> f64 {
+        let projected = self.policy_observed.saturating_sub(self.queries_eliminated).max(1);
+        (self.policy_observed as f64) / (projected as f64)
+    }
+
+    pub fn cost<'a>(&'a self, join_key: &'a str) -> ChainCost<'a> {
+        ChainCost {
+            join_key,
+            origin: self.origin.as_ref().map(|o| o.label()),
+            queries: self.observed_child_queries,
+            avoidable: self.queries_eliminated,
+            db_time_ms: self.db_time_ms,
+            all_lookups: self.all_lookups,
+        }
+    }
+
+    /// `authors.id -> books.author_id`
+    pub fn join_key(&self) -> String {
+        join_key(&self.parent_table, &self.parent_column, &self.child_table, &self.child_column)
+    }
+}
+
+pub fn join_key(parent_table: &str, parent_column: &str, child_table: &str, child_column: &str) -> String {
+    let parent = if parent_table.is_empty() { "parent" } else { parent_table };
+    let child = if child_table.is_empty() { "child" } else { child_table };
+    format!("{parent}.{parent_column} -> {child}.{child_column}")
+}
+
+pub(crate) fn origin_label<S: serde::Serializer>(origin: &Option<Arc<Origin>>, s: S) -> Result<S::Ok, S::Error> {
+    origin.as_ref().map(|o| o.label()).serialize(s)
+}
+
+/// One chain in the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChainId {
+    parent: u64,
+    child: u64,
+}
+
+impl ChainId {
+    pub(crate) fn of(parent: &ParentLabel, child_hash: u64) -> Self {
+        Self::new(&parent.sql, &parent.column, child_hash)
+    }
+
+    pub(crate) fn new(parent_sql: &str, parent_column: &str, child_hash: u64) -> Self {
+        Self { parent: chain_record_key(parent_sql, parent_column), child: child_hash }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -88,7 +155,12 @@ struct ChainRecord {
     child_sql_example: String,
     child_table: String,
     child_column: String,
+    /// Without `first_lookups`.
     observed_child_queries: u64,
+    /// Lookups before the first batch of their loop: nobody can tell yet that there will be one.
+    first_lookups: u64,
+    db_ns: u64,
+    origins: OriginTally,
     collapsed_batches: u64,
     prefetched_keys: u64,
     queries_eliminated: u64,
@@ -112,7 +184,10 @@ struct ParentRecord {
 #[derive(Debug, Default)]
 struct ChainLog {
     /// (parent, child) -> chain. The parent is identified by the start of its SQL.
-    records: HashMap<(u64, u64), ChainRecord>,
+    records: HashMap<ChainId, ChainRecord>,
+    /// Number and time of the lookups for each child template. A lookup that fits two parents is in
+    /// two chains, but only once in here.
+    lookups: HashMap<u64, (u64, u64)>,
     /// Hash of the whole parent SQL -> its key in `records`, and its shape (audit mode only).
     parents: HashMap<u64, (u64, String)>,
 }
@@ -132,6 +207,8 @@ impl ChainRecord {
         self.prefetched_keys += amounts.prefetched;
         self.queries_eliminated += amounts.eliminated;
         self.prefetch_hits += amounts.prefetch_hits;
+        self.first_lookups += amounts.first_lookups;
+        self.db_ns += amounts.db_ns;
     }
 
     fn subtract(&mut self, amounts: &Contribution) {
@@ -141,6 +218,8 @@ impl ChainRecord {
             (&mut self.prefetched_keys, amounts.prefetched),
             (&mut self.queries_eliminated, amounts.eliminated),
             (&mut self.prefetch_hits, amounts.prefetch_hits),
+            (&mut self.first_lookups, amounts.first_lookups),
+            (&mut self.db_ns, amounts.db_ns),
         ] {
             *total = total.saturating_sub(amount);
         }
@@ -180,6 +259,9 @@ pub struct ChainBatchEvent<'a> {
     pub child_table: &'a str,
     pub child_column: &'a str,
     pub batch_keys_len: u64,
+    /// Set if this is the first batch of a loop and the lookup before it is still to be counted: the
+    /// time that one took.
+    pub first_lookup_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -238,6 +320,8 @@ pub struct MetricsSnapshot {
     pub collapse_ratio: f64,
     pub query_reduction_pct: f64,
     pub stage_timings_us: HotPathStageBreakdownUs,
+    /// Time all queries waited for PostgreSQL, added up over all connections (audit mode only).
+    pub db_time_ms: f64,
     pub operations: OperationsSnapshot,
     pub chains: Vec<DetectedChainSummary>,
 }
@@ -270,9 +354,24 @@ pub struct Telemetry {
     pub stage_lineage_ingest_ns: AtomicU64,
     pub stage_upstream_exec_ns: AtomicU64,
     pub stage_frontend_write_ns: AtomicU64,
+    pub db_wait_ns: AtomicU64,
     chains: Mutex<ChainLog>,
     /// Live production-operations state (passthrough kill-switch, drain, circuit breaker).
     pub control: ControlPlane,
+}
+
+impl MetricsSnapshot {
+    fn waste_summary(&self) -> String {
+        let keys: Vec<String> = self.chains.iter().map(DetectedChainSummary::join_key).collect();
+        let costs: Vec<ChainCost<'_>> = self
+            .chains
+            .iter()
+            .zip(&keys)
+            .map(|(c, key)| c.cost(key))
+            .collect();
+        let run = RunCost { queries: self.frontend_queries_total, db_time_ms: self.db_time_ms };
+        render_waste_summary(&costs, run)
+    }
 }
 
 impl Telemetry {
@@ -312,6 +411,7 @@ impl Telemetry {
             stage_lineage_ingest_ns: AtomicU64::new(0),
             stage_upstream_exec_ns: AtomicU64::new(0),
             stage_frontend_write_ns: AtomicU64::new(0),
+            db_wait_ns: AtomicU64::new(0),
             chains: Mutex::default(),
             control: ControlPlane::default(),
         }
@@ -343,6 +443,7 @@ impl Telemetry {
         self.stage_lineage_ingest_ns.store(0, Ordering::Relaxed);
         self.stage_upstream_exec_ns.store(0, Ordering::Relaxed);
         self.stage_frontend_write_ns.store(0, Ordering::Relaxed);
+        self.db_wait_ns.store(0, Ordering::Relaxed);
         if let Ok(mut guard) = self.chains.lock() {
             *guard = ChainLog::default();
         }
@@ -373,7 +474,7 @@ impl Telemetry {
         let shape = log.parent_shape(parent);
         let rec = log
             .records
-            .entry((chain_record_key(&parent.sql, &parent.column), child.hash))
+            .entry(ChainId::of(parent, child.hash))
             .or_insert_with(|| ChainRecord {
                 parent_sql: self.shown(&parent.sql),
                 parent_table: parent.table.to_string(),
@@ -407,8 +508,7 @@ impl Telemetry {
         };
         let log = &mut *guard;
         let shape = log.parent_shape(parent);
-        let record_key = chain_record_key(&parent.sql, &parent.column);
-        if let Some(rec) = log.records.get_mut(&(record_key, child_hash)) {
+        if let Some(rec) = log.records.get_mut(&ChainId::of(parent, child_hash)) {
             rec.subtract(amounts);
             rec.pooled_bursts = rec.pooled_bursts.saturating_sub(1);
             if let Some(entry) = rec.parents.get_mut(&shape) {
@@ -426,8 +526,8 @@ impl Telemetry {
         let log = &mut *guard;
         let from_shape = log.parent_shape(&m.from);
         let to_shape = log.parent_shape(&m.to);
-        let from_key = (chain_record_key(&m.from.sql, &m.from.column), m.template_hash);
-        let to_key = (chain_record_key(&m.to.sql, &m.to.column), m.template_hash);
+        let from_key = ChainId::of(&m.from, m.template_hash);
+        let to_key = ChainId::of(&m.to, m.template_hash);
         let Some(from) = log.records.get_mut(&from_key) else {
             return;
         };
@@ -443,8 +543,6 @@ impl Telemetry {
             child_sql_example: from.child_sql_example.clone(),
             child_table: from.child_table.clone(),
             child_column: from.child_column.clone(),
-            // The lookup before the first batch, as in `record_chain_batch`.
-            observed_child_queries: 1,
             child_shape: from.child_shape.clone(),
             ..ChainRecord::default()
         };
@@ -467,7 +565,7 @@ impl Telemetry {
             let log = &mut *guard;
             let entry = log
                 .records
-                .entry((record_key, ev.child_hash))
+                .entry(ChainId { parent: record_key, child: ev.child_hash })
                 .or_insert_with(|| ChainRecord {
                     parent_sql: self.shown(ev.parent_sql),
                     parent_table: ev.parent_table.to_owned(),
@@ -476,9 +574,14 @@ impl Telemetry {
                     child_sql_example: self.shown(ev.child_sql),
                     child_table: ev.child_table.to_owned(),
                     child_column: ev.child_column.to_owned(),
-                    observed_child_queries: 1,
+                    // The proxy opens later loops with a batch right away.
+                    first_lookups: u64::from(self.mode == ProxyMode::Proxy),
                     ..ChainRecord::default()
                 });
+            if let (ProxyMode::Audit, Some(ns)) = (self.mode, ev.first_lookup_ns) {
+                entry.first_lookups += 1;
+                entry.db_ns += ns;
+            }
             entry.observed_child_queries += 1;
             entry.collapsed_batches += 1;
             entry.prefetched_keys += ev.batch_keys_len;
@@ -510,40 +613,68 @@ impl Telemetry {
     }
 
     /// Audit mode: a child query asked for a key that an earlier batch of this chain covered.
-    pub fn record_prefetch_hit(&self, parent_key: u64, child_hash: u64) {
+    /// Returns the chain, if there is one.
+    pub fn record_prefetch_hit(&self, parent_key: u64, child_hash: u64) -> Option<ChainId> {
         if self.mode != ProxyMode::Audit {
-            return;
+            return None;
         }
-        let Ok(mut guard) = self.chains.lock() else {
-            return;
-        };
+        let mut guard = self.chains.lock().ok()?;
         let log = &mut *guard;
-        let Some((record_key, shape)) = log.parents.get(&parent_key) else {
-            return;
-        };
-        if let Some(rec) = log.records.get_mut(&(*record_key, child_hash)) {
-            rec.observed_child_queries += 1;
-            rec.queries_eliminated += 1;
-            rec.prefetch_hits += 1;
-            if let Some(parent) = rec.parents.get_mut(shape) {
-                parent.prefetch_hits += 1;
-            }
+        let (record_key, shape) = log.parents.get(&parent_key)?;
+        let id = ChainId { parent: *record_key, child: child_hash };
+        let rec = log.records.get_mut(&id)?;
+        rec.observed_child_queries += 1;
+        rec.queries_eliminated += 1;
+        rec.prefetch_hits += 1;
+        if let Some(parent) = rec.parents.get_mut(shape) {
+            parent.prefetch_hits += 1;
         }
+        Some(id)
     }
 
     /// Audit mode: a child query repeated a key whose rows are still buffered. It adds to an
-    /// existing chain's savings but is not, on its own, evidence of an N+1.
-    pub fn record_repeat_hit(&self, parent: &MatchedParentRef, child_hash: u64) {
+    /// existing chain's savings but is not, on its own, evidence of an N+1. Returns the chain, if
+    /// there is one.
+    pub fn record_repeat_hit(&self, parent: &MatchedParentRef, child_hash: u64) -> Option<ChainId> {
         if self.mode != ProxyMode::Audit {
-            return;
+            return None;
         }
-        let record_key = chain_record_key(&parent.parent_sql, &parent.parent_col_name);
-        if let Ok(mut guard) = self.chains.lock() {
-            if let Some(rec) = guard.records.get_mut(&(record_key, child_hash)) {
-                rec.observed_child_queries += 1;
-                rec.queries_eliminated += 1;
+        let id = ChainId::new(&parent.parent_sql, &parent.parent_col_name, child_hash);
+        let mut guard = self.chains.lock().ok()?;
+        let rec = guard.records.get_mut(&id)?;
+        rec.observed_child_queries += 1;
+        rec.queries_eliminated += 1;
+        Some(id)
+    }
+
+    /// Audit mode: a query that asked for the key of a known parent has finished after `ns`. It has
+    /// these child templates, and its connection counted it in this chain.
+    pub(crate) fn finish_lookup(
+        &self,
+        child_hashes: &[u64],
+        chain: Option<ChainId>,
+        ns: u64,
+        origin: Option<&Arc<Origin>>,
+    ) {
+        let Ok(mut log) = self.chains.lock() else {
+            return;
+        };
+        for &hash in child_hashes {
+            if log.lookups.len() < MAX_LOOKUP_TEMPLATES || log.lookups.contains_key(&hash) {
+                let (count, total_ns) = log.lookups.entry(hash).or_default();
+                *count += 1;
+                *total_ns += ns;
             }
         }
+        if let Some(rec) = chain.and_then(|id| log.records.get_mut(&id)) {
+            rec.db_ns += ns;
+            rec.origins.add(origin);
+        }
+    }
+
+    /// Audit mode: a query that the pool counted in this chain has finished after `ns`.
+    pub(crate) fn add_chain_time(&self, id: ChainId, ns: u64, origin: Option<&Arc<Origin>>) {
+        self.finish_lookup(&[], Some(id), ns, origin);
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
@@ -552,7 +683,8 @@ impl Telemetry {
 
         let mut chains = Vec::new();
         if let Ok(guard) = self.chains.lock() {
-            for rec in guard.records.values().filter(|rec| rec.is_actionable(self.mode)) {
+            for (id, rec) in guard.records.iter().filter(|(_, rec)| rec.is_actionable(self.mode)) {
+                let (lookups, lookups_ns) = guard.lookups.get(&id.child).copied().unwrap_or((u64::MAX, u64::MAX));
                 chains.push(DetectedChainSummary {
                     parent_sql: rec.parent_sql.clone(),
                     parent_table: rec.parent_table.clone(),
@@ -561,7 +693,12 @@ impl Telemetry {
                     child_sql_example: rec.child_sql_example.clone(),
                     child_table: rec.child_table.clone(),
                     child_column: rec.child_column.clone(),
-                    observed_child_queries: rec.observed_child_queries,
+                    observed_child_queries: rec.observed_child_queries + rec.first_lookups,
+                    policy_observed: rec.observed_child_queries
+                        + if rec.pooled_bursts > 0 { rec.first_lookups } else { rec.first_lookups.min(1) },
+                    db_time_ms: ns_to_ms(rec.db_ns),
+                    all_lookups: (id.child, lookups, ns_to_ms(lookups_ns)),
+                    origin: rec.origins.most_common().cloned(),
                     collapsed_batches: rec.collapsed_batches,
                     prefetched_keys: rec.prefetched_keys,
                     queries_eliminated: rec.queries_eliminated,
@@ -598,9 +735,11 @@ impl Telemetry {
             0.0
         };
 
+        // Audit mode: what costs the most time comes first. The proxy does not measure it.
         chains.sort_by(|a, b| {
-            b.queries_eliminated
-                .cmp(&a.queries_eliminated)
+            b.db_time_ms
+                .total_cmp(&a.db_time_ms)
+                .then(b.queries_eliminated.cmp(&a.queries_eliminated))
                 .then(b.observed_child_queries.cmp(&a.observed_child_queries))
                 .then_with(|| a.parent_sql.cmp(&b.parent_sql))
         });
@@ -647,6 +786,7 @@ impl Telemetry {
                 frontend_write_us: self.stage_frontend_write_ns.load(Ordering::Relaxed) as f64
                     / 1000.0,
             },
+            db_time_ms: ns_to_ms(self.db_wait_ns.load(Ordering::Relaxed)),
             operations: OperationsSnapshot {
                 passthrough_enabled: self.control.passthrough(),
                 passthrough_toggles_total: self.control.passthrough_toggles_total(),
@@ -761,6 +901,12 @@ impl Telemetry {
                     c.queries_eliminated
                 ));
             }
+        }
+        if snap.mode == ProxyMode::Audit && !snap.chains.is_empty() {
+            out.push_str(
+                "--------------------------------------------------------------------------------\n",
+            );
+            out.push_str(&snap.waste_summary());
         }
         out.push_str(
             "================================================================================\n",

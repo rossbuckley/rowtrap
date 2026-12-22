@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import time
@@ -15,6 +16,20 @@ from psycopg.conninfo import make_conninfo
 
 SECRET, NAME = "sk_live_51_PLANTED", "Müller 日本語 ✅"
 BOOKS = "SELECT * FROM books WHERE author_id = %s"
+TRACE = itertools.count(1)
+
+
+def commented(sql: str) -> str:
+    """The comment that $SQL_COMMENTS asks for: every query's trace id differs, as with a real tracer."""
+    trace = f"00-{next(TRACE):032x}-{SECRET}-01"
+    match os.environ.get("SQL_COMMENTS"):
+        case "sqlcommenter":
+            return f"{sql} /*controller='authors',action='books',file='app%2Fviews.py',line='42',route='%2Fauthors',traceparent='{trace}',user='{NAME}'*/"
+        case "marginalia":
+            return f"/*application:Library,controller:authors,action:books,request_id:{trace}*/ {sql}"
+        case "plain":
+            return f"SELECT /* app/views.py:42 */ {sql.removeprefix('SELECT ')} -- {trace}"
+    return sql
 
 
 class Pool:
@@ -25,7 +40,7 @@ class Pool:
         self.conns = [stack.enter_context(psycopg.connect(url, autocommit=True)) for _ in range(size)]
 
     def run(self, conn: int, sql: str, *params: Any) -> list[Any]:
-        return self.conns[conn - 1].execute(sql, params or None).fetchall()
+        return self.conns[conn - 1].execute(commented(sql).replace("%2F", "%%2F") if params else commented(sql), params or None).fetchall()
 
     def spread(self, sql: str, keys: Iterable[Any], conns: Iterable[int], *more: Any) -> None:
         """Runs `sql` once per key, in parallel, dealing the keys out to `conns` in turn."""
@@ -138,6 +153,21 @@ def tree_up(s: Any) -> None:
     pool.spread("SELECT id FROM categories WHERE id = %s", ids, (2, 3, 4))
 
 
+def cheap_and_slow(s: Any) -> None:
+    """Many fast child queries, then a few slow ones."""
+    pool = Pool(s, 1)
+    for (author,) in pool.run(1, "SELECT id FROM authors ORDER BY id LIMIT 20"):
+        pool.run(1, BOOKS, author)
+    pool.run(1, "SELECT pg_sleep(0.2)")
+    for (group,) in pool.run(1, GROUPS):
+        pool.run(1, SLOW, group)
+
+
+def overlap(s: Any) -> None:
+    pooled(s)
+    pooled_shared(s)
+
+
 def held(s: Any) -> None:
     """Go's `for rows.Next() { db.Query(...) }`: connection 1 waits, all children use connection 2."""
     pool = Pool(s, 2)
@@ -245,6 +275,7 @@ def _netbox(s: Any, first: str, second: str, child: str = "assigned_object_id") 
 
 
 GROUPS = "SELECT id FROM ipam_fhrpgroup ORDER BY id LIMIT 5"
+SLOW = "SELECT count(*) FROM ipam_ipaddress i CROSS JOIN generate_series(1, 20000) g WHERE i.group_id = %s"
 
 
 def netbox_recent(s: Any) -> None:
@@ -261,7 +292,7 @@ def netbox_name(s: Any) -> None:
     _netbox(s, GROUPS, "SELECT id FROM dcim_interface ORDER BY id LIMIT 5", "group_id")
 
 
-SCENARIOS = {name: f for name, f in globals().items() if callable(f) and getattr(f, "__module__", "") == __name__ and name.islower() and name[0] != "_"}
+SCENARIOS = {name: f for name, f in globals().items() if callable(f) and getattr(f, "__module__", "") == __name__ and name.islower() and name[0] != "_" and name != "commented"}
 
 
 if __name__ == "__main__":
