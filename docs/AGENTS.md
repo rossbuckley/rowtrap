@@ -16,7 +16,7 @@ You need `stride` on your `PATH`, plus `git`, `jq` and a local PostgreSQL that y
 **Mac with Apple Silicon:** install the prebuilt binary. No Rust or cmake needed.
 
 ```bash
-sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.1.2/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
+sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.2.0/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
 
 Before you run it, you can check that it was built by this repository's public workflow (needs the [GitHub CLI](https://cli.github.com), signed in):
@@ -30,7 +30,7 @@ Use `curl` as shown, not a browser: macOS blocks unnotarised programs that a bro
 **Intel Mac, or building from source** (needs Rust, a C toolchain and cmake):
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.1.2 stride-cli
+cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.2.0 stride-cli
 ```
 
 **x86-64 Linux:** [download the static binary](https://github.com/rossbuckley/stride/releases/latest). Check who built it before you unpack it:
@@ -154,7 +154,7 @@ stride ci-gate --write-baseline .stride-baseline.json -- pytest -q
 git add .stride-baseline.json && git commit -m "Add STRIDE baseline"
 ```
 
-The hook picks up `.stride-baseline.json` by itself. For another path, set `STRIDE_BASELINE`. Baselines need stride v1.2.0, which isn't released yet. With an older version, the hook says so and doesn't report a pass.
+The hook picks up `.stride-baseline.json` by itself. For another path, set `STRIDE_BASELINE`. Baselines need stride v1.2.0 or later. With an older version, the hook says so and doesn't report a pass.
 
 **The file must be committed.** The easiest way for an agent to silence a new N+1 is to add it to the baseline, so the hook refuses a baseline that differs from your last commit, even if it is the only file that changed.
 

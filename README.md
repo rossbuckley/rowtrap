@@ -23,7 +23,7 @@ Each failure shows the SQL, with values hidden, and says how to fix it. There is
 Replace your test step with this:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.2
+- uses: rossbuckley/stride@v1.2.0
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -66,7 +66,7 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements.txt
 
-      - uses: rossbuckley/stride@v1.1.2
+      - uses: rossbuckley/stride@v1.2.0
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
         with:
@@ -82,7 +82,7 @@ jobs:
 If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.2
+- uses: rossbuckley/stride@v1.2.0
   env:
     DB_HOST: "127.0.0.1"
   with:
@@ -96,7 +96,7 @@ If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 Turn on `block-unsafe-ddl` in the step that runs your migrations:
 
 ```yaml
-- uses: rossbuckley/stride@v1.1.2
+- uses: rossbuckley/stride@v1.2.0
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -118,14 +118,14 @@ Local agent runs are free and need no licence key. STRIDE makes no outbound requ
 
 ## What a failure looks like
 
-These are unedited v1.1.2 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
+These are unedited v1.2.0 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
 
 **N+1**, from [`lazy_n1_test.py`](tests/ci_gate_fixtures/lazy_n1_test.py), a test that passes while running 51 queries:
 
 ````markdown
 ## ❌ STRIDE Gate: FAIL: N+1 policy violation
 
-`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.1.2
+`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.2.0
 
 | Policy | Limit | Observed | Result |
 |---|---:|---:|:---:|
@@ -189,7 +189,7 @@ The same results are written as JUnit XML, JSON and a self-contained HTML page. 
 
 ## Already have problems?
 
-Record them once, and STRIDE fails only on new ones. *(New in v1.2.0, which isn't released yet. To try it now, build from `main`: `cargo install --locked --git https://github.com/rossbuckley/stride stride-cli`.)*
+Record them once, and STRIDE fails only on new ones. *(New in v1.2.0.)*
 
 **1. Write a baseline** from your whole test suite, and commit it:
 
@@ -228,7 +228,7 @@ No test broke and there were no wire errors. The planted N+1s were a role-named 
 - **PostgreSQL only.**
 - **N+1: your tests have to exercise the loop with at least 3 different parent rows.** With one or two rows, batching saves nothing, so STRIDE reports nothing.
 - **N+1: very slow loops need a setting.** A loop is only recognised if the pause between its queries stays under 500 ms. If your tests do slower work on each row, raise `burst-gap-ms`.
-- **N+1: loops spread over a connection pool are found from v1.2.0,** which isn't released yet. v1.1.2 tracks each connection separately, so it misses or undercounts `Promise.all` over a Node pool, or goroutines in Go. From v1.2.0, STRIDE also matches queries across connections that use the same database and user, with stricter rules than on a single connection:
+- **N+1: loops spread over a connection pool are found from v1.2.0 on.** v1.1.2 and older track each connection separately, so they miss or undercount `Promise.all` over a Node pool, or goroutines in Go. STRIDE now also matches queries across connections that use the same database and user, with stricter rules than on a single connection:
   - **The column has to name the parent table,** like `author_id` for `authors`. A role name like `owner_id` is matched across connections only if the keys are UUIDs, because small ids are the same in every table.
   - **No more than `burst-gap-ms` (500 ms) may pass** between the parent query and the first child query, or between two child queries.
   - **Each parent query has to return at least 3 different keys.** In a chain like post → author → profile, a level that fetches one row per query is found, but not the level below it.
@@ -282,13 +282,13 @@ Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. 
 Local runs are free and need no key. On a Mac with Apple Silicon:
 
 ```bash
-sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.1.2/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
+sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.2.0/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
 
 On x86-64 Linux, download the static binary from [Releases](https://github.com/rossbuckley/stride/releases/latest). Anywhere else, including Intel Macs, build it (needs Rust, a C toolchain and cmake):
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.1.2 stride-cli
+cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.2.0 stride-cli
 ```
 
 Then run your tests behind it:
