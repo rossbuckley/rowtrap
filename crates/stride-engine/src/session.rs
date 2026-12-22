@@ -65,7 +65,7 @@ pub struct EngineConfig {
     pub inline_limit_max: i64,
     /// Passive production-safety checks (`ci-gate` only).
     pub safety: Option<Arc<SafetyLog>>,
-    /// Finds N+1s spread over several connections (`ci-gate` only; ignored in proxy mode).
+    /// Finds N+1s spread over several connections (`ci-gate` and `audit`; ignored in proxy mode).
     pub pool: Option<Arc<PoolIndex>>,
 }
 

@@ -16,7 +16,11 @@ use crate::waste::{ChainCost, RunCost, ns_to_ms, render_waste_summary};
 pub const REPORT_SQL_MAX_CHARS: usize = 4000;
 /// Max characters of SQL shown per chain in the terminal ROI receipt.
 const RECEIPT_SQL_MAX_CHARS: usize = 110;
-/// Further child templates are not checked for queries that count in two chains.
+/// Why the proxy cannot make every projected saving.
+pub const ACROSS_CONNECTIONS_NOTE: &str = "spread over connections, which stride proxy can't batch";
+/// Child query shapes whose lookups are totalled, to count a query that fits two chains only once in
+/// the waste headline. Beyond this, such a query counts in the headline once per chain. The chains and
+/// the verdict don't change. Listed in the README.
 const MAX_LOOKUP_TEMPLATES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -164,6 +168,8 @@ struct ChainRecord {
     collapsed_batches: u64,
     prefetched_keys: u64,
     queries_eliminated: u64,
+    /// The part of `queries_eliminated` that only shows when connections are looked at together.
+    pooled_eliminated: u64,
     /// Child queries that asked for a key an earlier batch of this chain had already covered.
     prefetch_hits: u64,
     /// Bursts over several connections that make this chain a finding by themselves.
@@ -323,6 +329,9 @@ pub struct MetricsSnapshot {
     /// Time all queries waited for PostgreSQL, added up over all connections (audit mode only).
     pub db_time_ms: f64,
     pub operations: OperationsSnapshot,
+    /// Audit mode: projected savings that `stride proxy` cannot make, because it batches the queries
+    /// of one connection. Fixing the code saves them.
+    pub eliminated_across_connections: u64,
     pub chains: Vec<DetectedChainSummary>,
 }
 
@@ -486,6 +495,7 @@ impl Telemetry {
                 ..ChainRecord::default()
             });
         rec.add(amounts);
+        rec.pooled_eliminated += amounts.eliminated;
         rec.pooled_bursts += u64::from(first);
         let entry = rec.parents.entry(shape).or_insert_with(|| ParentRecord {
             sql: self.shown(&parent.sql),
@@ -510,6 +520,7 @@ impl Telemetry {
         let shape = log.parent_shape(parent);
         if let Some(rec) = log.records.get_mut(&ChainId::of(parent, child_hash)) {
             rec.subtract(amounts);
+            rec.pooled_eliminated = rec.pooled_eliminated.saturating_sub(amounts.eliminated);
             rec.pooled_bursts = rec.pooled_bursts.saturating_sub(1);
             if let Some(entry) = rec.parents.get_mut(&shape) {
                 entry.prefetch_hits = entry.prefetch_hits.saturating_sub(amounts.prefetch_hits);
@@ -682,8 +693,10 @@ impl Telemetry {
         let backend = self.backend_queries_total.load(Ordering::Relaxed);
 
         let mut chains = Vec::new();
+        let mut eliminated_across_connections = 0;
         if let Ok(guard) = self.chains.lock() {
             for (id, rec) in guard.records.iter().filter(|(_, rec)| rec.is_actionable(self.mode)) {
+                eliminated_across_connections += rec.pooled_eliminated;
                 let (lookups, lookups_ns) = guard.lookups.get(&id.child).copied().unwrap_or((u64::MAX, u64::MAX));
                 chains.push(DetectedChainSummary {
                     parent_sql: rec.parent_sql.clone(),
@@ -801,6 +814,7 @@ impl Telemetry {
                     .map(|h| format!("{h:016x}"))
                     .collect(),
             },
+            eliminated_across_connections,
             chains,
         }
     }
@@ -850,6 +864,12 @@ impl Telemetry {
             " Projected STRIDE PG Queries  : {} ({} queries eliminated)\n",
             snap.audit_would_be_backend_queries, saved_queries
         ));
+        if snap.eliminated_across_connections > 0 {
+            out.push_str(&format!(
+                " Only by Fixing the Code      : {} of those ({ACROSS_CONNECTIONS_NOTE})\n",
+                snap.eliminated_across_connections
+            ));
+        }
         out.push_str(&format!(
             " N+1 Waterfall Chains Detected: {}\n",
             snap.audit_chains_detected
@@ -889,6 +909,11 @@ impl Telemetry {
             );
             out.push_str(" Top Detected N+1 Waterfall Lineages:\n");
             for (idx, c) in snap.chains.iter().take(5).enumerate() {
+                // Audit mode: what is left after the projected savings, also for a loop over a pool.
+                let batches = match snap.mode {
+                    ProxyMode::Proxy => c.collapsed_batches + 1,
+                    ProxyMode::Audit => c.projected_child_queries(),
+                };
                 out.push_str(&format!(
                     "  [{}] Parent ({}) : {}\n      Child  ({}) : {}\n      Impact : {} child queries -> {} LATERAL batches ({} eliminated)\n",
                     idx + 1,
@@ -897,7 +922,7 @@ impl Telemetry {
                     c.child_column,
                     truncate_sql(&c.child_template_sql, RECEIPT_SQL_MAX_CHARS),
                     c.observed_child_queries,
-                    c.collapsed_batches + 1,
+                    batches,
                     c.queries_eliminated
                 ));
             }

@@ -87,7 +87,8 @@ struct UpstreamArgs {
     isolation: CliIsolationMode,
 
     /// Idle gap in milliseconds after which a query burst is considered over (active under
-    /// `--isolation burst`) [default: 15 for `proxy` and `audit`, 500 for `ci-gate`]
+    /// `--isolation burst`) [default: 15 for `proxy` and `audit`, 500 for `ci-gate`
+    /// and for loops that `audit` follows across connections]
     #[arg(long)]
     burst_gap_ms: Option<u64>,
 
@@ -490,9 +491,10 @@ fn run_rewrite(sql: &str, keys: Option<String>, family: &str, slot: usize) -> Ex
 // Server lifecycle
 // -------------------------------------------------------------------------------------------
 
-/// Burst gap for `proxy` and `audit`: it bounds how stale a buffered row can be.
+/// Burst gap on one connection for `proxy`, where it bounds how stale a buffered row can be, and for
+/// `audit`, which projects what the proxy would save there.
 const DEFAULT_BURST_GAP_MS: u64 = 15;
-/// Burst gap for `ci-gate`. The gate never serves buffered rows, so staleness is not a concern;
+/// Burst gap for `ci-gate`, and between the connections of a pool for `audit`. The gate never serves buffered rows, so staleness is not a concern;
 /// the gap only has to outlast the per-row work of a slow test.
 const CI_GATE_BURST_GAP_MS: u64 = 500;
 /// `ci-gate` lets the burst gap be the only time limit on a chain.
@@ -508,6 +510,12 @@ fn pool_window(burst_gap_ms: u64) -> Duration {
     Duration::from_millis(if burst_gap_ms == 0 { CI_GATE_BURST_GAP_MS } else { burst_gap_ms })
 }
 
+/// `audit` follows N+1s across connections with the same index and limits as `ci-gate`. The proxy
+/// never does: it serves buffered rows, and only to the connection they were read on.
+fn audit_pool(mode: ProxyMode, upstream: &UpstreamArgs) -> Option<Arc<PoolIndex>> {
+    (mode == ProxyMode::Audit).then(|| PoolIndex::new(pool_window(burst_gap_ms(upstream, CI_GATE_BURST_GAP_MS))))
+}
+
 struct ServerSettings {
     listen: SocketAddr,
     metrics_listen: SocketAddr,
@@ -515,7 +523,7 @@ struct ServerSettings {
     burst_gap_ms: u64,
     micro_buffer_ttl: Duration,
     safety: Option<Arc<SafetyLog>>,
-    /// Correlates the connections of a pool (`ci-gate` only).
+    /// Correlates the connections of a pool (`ci-gate` and `audit`).
     pool: Option<Arc<PoolIndex>>,
     /// Record reported SQL without literal values.
     redact_literals: bool,
@@ -713,7 +721,7 @@ async fn run_long_lived(
             burst_gap_ms: burst_gap_ms(&args.upstream, DEFAULT_BURST_GAP_MS),
             micro_buffer_ttl: DEFAULT_MICRO_BUFFER_TTL,
             safety: None,
-            pool: None,
+            pool: audit_pool(mode, &args.upstream),
             // Only `audit` passes report settings; the active proxy's own output is unchanged.
             redact_literals: report.as_ref().is_some_and(|(r, _)| !r.show_sql_literals),
             read_only_http: false,
@@ -1480,6 +1488,8 @@ mod tests {
                 panic!("{mode}");
             };
             assert_eq!(burst_gap_ms(&server.upstream, DEFAULT_BURST_GAP_MS), 15, "{mode}");
+            assert!(audit_pool(ProxyMode::Audit, &server.upstream).is_some());
+            assert!(audit_pool(ProxyMode::Proxy, &server.upstream).is_none());
         }
         assert_eq!(DEFAULT_MICRO_BUFFER_TTL, Duration::from_millis(100));
     }

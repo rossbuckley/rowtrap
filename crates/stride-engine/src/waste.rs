@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// Chains listed in the terminal.
+/// Chains listed in the terminal, most DB time first. A line below says how many more there are, and
+/// the headline, the job summary and the JSON report count all of them.
 const MAX_LISTED: usize = 5;
 
 /// Says what the times are, below every table that has them.

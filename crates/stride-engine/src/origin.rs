@@ -11,11 +11,17 @@ use std::sync::Arc;
 
 use crate::safety::{dollar_quote_end, find, skip_block_comment, skip_quoted};
 
-/// Longer comments are ignored.
+// The limits below are listed in the README. They only affect which call site is shown, never what is
+// found, the verdict or a baseline.
+
+/// Longer comments are not read at all.
 const MAX_COMMENT_BYTES: usize = 2048;
+/// Longest route, controller, action or other name. Longer ones are cut at the end.
 const MAX_VALUE_CHARS: usize = 80;
+/// Longest file path. Longer ones lose their beginning, because the end names the file.
 const MAX_PATH_CHARS: usize = 120;
-/// Different call sites remembered for one finding.
+/// Different call sites remembered for one finding. Later ones are not counted, so the most common
+/// one is chosen from these.
 const MAX_TALLIED: usize = 64;
 
 /// The keys that are read. Everything else in a comment is dropped.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Tests that `stride ci-gate` finds N+1s over several connections, and names the right parent, with a
-real binary and a real PostgreSQL.
+"""Tests that `stride ci-gate` finds N+1s over several connections, and names the right parent, and that
+`stride audit` finds the same, with a real binary and a real PostgreSQL.
 
     python tests/ci_gate_pool_test.py
 
@@ -11,9 +11,13 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -104,6 +108,37 @@ def gate(*scenarios: str, flags: tuple[str, ...] = (), comments: str = "", known
 
 def writes(*scenarios: str) -> Gate:
     return gate(*scenarios, flags=("--write-baseline", "b.json"))
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def audit(*scenarios: str, comments: str = "") -> tuple[dict[str, Any], str]:
+    """Runs the scenarios behind `stride audit` with its default settings: the JSON report and the receipt."""
+    port, metrics = free_port(), free_port()
+    with tempfile.TemporaryDirectory(prefix="stride audit ") as folder:
+        out, log = Path(folder, "audit.json"), Path(folder, "log")
+        env = {**os.environ, "DATABASE_URL": f"{SERVER}/{DATABASES[0]}".replace(UPSTREAM, f"127.0.0.1:{port}"), "OTHER_DB": DATABASES[1], "SQL_COMMENTS": comments}
+        with log.open("w") as sink:
+            tap = subprocess.Popen(
+                [STRIDE, "audit", "--listen", f"127.0.0.1:{port}", "--metrics-listen", f"127.0.0.1:{metrics}", "--upstream", UPSTREAM, "--json-out", str(out)],
+                stdout=sink, stderr=subprocess.STDOUT,
+            )
+            try:
+                for _ in range(200):
+                    try:
+                        urllib.request.urlopen(f"http://127.0.0.1:{metrics}/readyz", timeout=1).close()
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                subprocess.run([*APP, *scenarios], env=env, check=True, capture_output=True, timeout=120)
+            finally:
+                tap.send_signal(signal.SIGINT)
+                tap.wait(timeout=30)
+        return json.loads(out.read_text()), log.read_text()
 
 
 def finds(*cases: tuple[str, str, str, int | None]) -> None:
@@ -239,6 +274,36 @@ def test_comments() -> None:
     selects = run.report["safety"]["unbounded_selects"]
     check("an unbounded SELECT has its call site", [s.get("origin") for s in selects] == [ORIGINS["sqlcommenter"]], selects)
     check("the call site is in the terminal and in the Markdown table", all(ORIGINS["sqlcommenter"] in text for text in (run.log, run.markdown)), run.log)
+
+
+def test_audit_matches_ci_gate() -> None:
+    """`stride audit` follows loops across connections with the same index and limits as the gate."""
+    pooled = ("pooled", "pooled_min", "pooled_shared", "many_to_one", "uuid_role", "tree_down", "held", "slow_loop", "reconnect")
+    clean = ("workers", "pooled_two", "eager", "reread_uuid", "role_small_ids", "seconds_apart", "busy_app", "other_database")
+
+    def found(chains: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+        return sorted((c["join_key"], c["observed_child_queries"], c.get("origin")) for c in chains)
+
+    gates = RUNNERS.map(lambda s: gate(s, comments="sqlcommenter"), (*pooled, *clean))
+    audits = RUNNERS.map(lambda s: audit(s, comments="sqlcommenter"), (*pooled, *clean))
+    for scenario, run, (report, receipt) in zip((*pooled, *clean), gates, audits):
+        same = found(report["chains"]) == found(run.chains) and report["intercepted_queries"] == run.report["audit"]["intercepted_queries"]
+        check(f"audit and ci-gate agree: {scenario}", same and len(run.chains) == (scenario in pooled), (found(report["chains"]), found(run.chains), receipt))
+
+    # Every child query of `pooled` runs on another connection than its parent. The proxy could save none.
+    report, receipt = audit("pooled")
+    saved = report["queries_eliminated"]
+    check(
+        "audit says which savings need a code fix",
+        saved > 0 and report["queries_eliminated_across_connections"] == saved and f"Only by Fixing the Code      : {saved} of those" in receipt,
+        receipt,
+    )
+    report, receipt = audit("single")
+    check(
+        "on one connection there are none",
+        report["queries_eliminated"] > 0 and report["queries_eliminated_across_connections"] == 0 and "Only by Fixing" not in receipt,
+        receipt,
+    )
 
 
 def test_count_does_not_depend_on_timing() -> None:

@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 use stride_engine::waste::{ChainCost, DB_TIME_NOTE, RunCost, headline, overlap_note, render_waste_summary, share, total};
+use stride_engine::telemetry::ACROSS_CONNECTIONS_NOTE;
 use stride_engine::{DetectedChainSummary, MetricsSnapshot, ProxyMode, SafetyFindings, telemetry};
 use stride_license::{LicenseStatus, format_unix_date};
 
@@ -162,6 +163,9 @@ pub struct AuditReport {
     pub actual_upstream_queries: u64,
     pub projected_stride_queries: u64,
     pub queries_eliminated: u64,
+    /// The part of `queries_eliminated` that is spread over several connections. Fixing the code saves
+    /// these queries, `stride proxy` does not.
+    pub queries_eliminated_across_connections: u64,
     pub collapse_ratio: f64,
     pub query_reduction_pct: f64,
     pub observed_qps: f64,
@@ -349,6 +353,7 @@ impl AuditReport {
             actual_upstream_queries: snap.backend_queries_total,
             projected_stride_queries: projected,
             queries_eliminated: eliminated,
+            queries_eliminated_across_connections: snap.eliminated_across_connections,
             collapse_ratio,
             query_reduction_pct,
             observed_qps: snap.frontend_queries_total as f64 / secs,
@@ -1221,6 +1226,16 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
         html_escape(rds.model)
     );
 
+    if ci.is_none() && a.queries_eliminated_across_connections > 0 {
+        let _ = write!(
+            h,
+            "<p class=\"note\">{} of the {} eliminated queries can only be saved by fixing the code: {}.</p>",
+            a.queries_eliminated_across_connections,
+            a.queries_eliminated,
+            html_escape(ACROSS_CONNECTIONS_NOTE)
+        );
+    }
+
     // Chains
     h.push_str("<h2>Top N+1 waterfall chains</h2>");
     let new_chains = || a.chains.iter().filter(|c| !c.baselined);
@@ -1534,6 +1549,7 @@ pub(crate) mod tests {
             actual_upstream_queries: 51,
             projected_stride_queries: 4,
             queries_eliminated: 47,
+            queries_eliminated_across_connections: 34,
             collapse_ratio: 12.75,
             query_reduction_pct: 92.2,
             observed_qps: 25.5,

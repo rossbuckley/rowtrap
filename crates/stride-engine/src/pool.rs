@@ -1,12 +1,12 @@
 //! Finds N+1s whose queries are spread over the connections of a pool.
 //!
-//! `ci-gate` only. Every connection publishes the keys its queries returned to one [`PoolIndex`],
+//! `ci-gate` and `audit` only. Every connection publishes the keys its queries returned to one [`PoolIndex`],
 //! and lookups that their own connection cannot explain are compared with it. Nothing here changes
 //! what is sent to the client or to PostgreSQL.
 //!
-//! Connections of one database can also belong to unrelated tests that run in parallel, and small
-//! ids are the same everywhere. So a match across connections needs more than one on a single
-//! connection: the foreign key has to name the parent's table (or the keys are UUIDs), and the
+//! Connections of one database can also belong to unrelated tests or requests that run in parallel,
+//! and small ids are the same everywhere. So a match across connections needs more than one on a
+//! single connection: the foreign key has to name the parent's table (or the keys are UUIDs), and the
 //! lookups have to follow the parent within a short time.
 
 use std::cmp::Ordering as Cmp;
@@ -314,7 +314,7 @@ impl Burst {
     }
 }
 
-/// Parent results and child bursts of all connections of one gate run.
+/// Parent results and child bursts of all connections of one `ci-gate` or `audit` run.
 #[derive(Debug)]
 pub struct PoolIndex {
     /// Longest time from the parent, or from the previous lookup, to the next lookup.
