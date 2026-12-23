@@ -228,8 +228,15 @@ pub async fn handle_client_connection(
     let mut client = client_stream.expect("client_stream initialized");
 
     // 2. Connect upstream & optionally upgrade to TLS (`SSLRequest` -> `tokio-rustls`)
-    let upstream_tcp = TcpStream::connect(config.upstream_addr).await?;
-    let mut upstream = config.upstream_tls.connect_upstream(upstream_tcp).await?;
+    let mut upstream = match connect_upstream(&config).await {
+        Ok(upstream) => upstream,
+        Err(e) => {
+            let message = format!("STRIDE could not connect to PostgreSQL: {e}{}", tls_hint(&e.to_string()));
+            warn!("{message}");
+            refuse_login(&mut client, "08001", &message).await;
+            return Err(e);
+        }
+    };
 
     telemetry.total_connections.fetch_add(1, Ordering::Relaxed);
     telemetry.active_connections.fetch_add(1, Ordering::Relaxed);
@@ -293,6 +300,54 @@ pub async fn handle_client_connection(
     session.run_main_loop().await
 }
 
+async fn connect_upstream(config: &EngineConfig) -> Result<PgStream, WireError> {
+    let tcp = TcpStream::connect(config.upstream_addr).await?;
+    config.upstream_tls.connect_upstream(tcp).await
+}
+
+/// Which flag fixes a certificate that STRIDE doesn't accept.
+fn tls_hint(error: &str) -> &'static str {
+    if error.contains("UnknownIssuer") {
+        ". Pass the server's CA certificate with --upstream-ca"
+    } else if error.contains("NotValidForName") || error.contains("not valid for name") {
+        ". Pass the host name in the server's certificate with --upstream-sni"
+    } else {
+        ""
+    }
+}
+
+/// Tells the client why it can't log in. Without this it only sees a closed connection.
+async fn refuse_login(client: &mut PgStream, sqlstate: &str, message: &str) {
+    let mut out = BytesMut::new();
+    encode_error_response("FATAL", sqlstate, message, &mut out);
+    let _ = client.write_all(&out).await;
+    let _ = client.shutdown().await;
+}
+
+const AUTH_SASL: &[u8] = &10i32.to_be_bytes();
+
+/// Removes the `-PLUS` mechanisms from an `AuthenticationSASL` message. They bind the login to the
+/// TLS session, and a client that talks to STRIDE in plaintext has none: libpq then has to refuse.
+/// `None` if there is nothing to remove, or nothing would be left.
+fn without_channel_binding(payload: &[u8]) -> Option<Vec<u8>> {
+    let offered = payload.strip_prefix(AUTH_SASL)?;
+    let names: Vec<&[u8]> = offered.split(|b| *b == 0).filter(|name| !name.is_empty()).collect();
+    let kept: Vec<&[u8]> = names.iter().copied().filter(|name| !name.ends_with(b"-PLUS")).collect();
+    if kept.is_empty() || kept.len() == names.len() {
+        return None;
+    }
+    let mut out = AUTH_SASL.to_vec();
+    for name in kept {
+        out.extend_from_slice(name);
+        out.push(0);
+    }
+    out.push(0);
+    Some(out)
+}
+
+const CHANNEL_BINDING_HELP: &str = "SCRAM channel binding can't pass through STRIDE, because STRIDE ends the TLS \
+connection. Add channel_binding=disable to the client's connection settings";
+
 async fn relay_startup_handshake(
     client: &mut PgStream,
     upstream: &mut PgStream,
@@ -300,12 +355,19 @@ async fn relay_startup_handshake(
     upstream_buf: &mut BytesMut,
 ) -> Result<Option<u8>, WireError> {
     let mut out = BytesMut::with_capacity(1024);
+    let mut sasl_offered = false;
     loop {
         tokio::select! {
             backend_res = read_raw_frame(upstream, upstream_buf) => {
-                let Some(frame) = backend_res? else {
+                let Some(mut frame) = backend_res? else {
                     return Ok(None);
                 };
+                sasl_offered = frame.tag == b'R' && frame.payload.starts_with(AUTH_SASL);
+                if sasl_offered && !client.is_tls() {
+                    if let Some(payload) = without_channel_binding(&frame.payload) {
+                        frame.payload = payload.into();
+                    }
+                }
                 out.clear();
                 frame.encode_into(&mut out);
                 client.write_all(&out).await?;
@@ -319,6 +381,12 @@ async fn relay_startup_handshake(
                 let Some(frame) = frontend_res? else {
                     return Ok(None);
                 };
+                // The server would only say "SCRAM channel binding check failed".
+                if sasl_offered && frame.tag == b'p' && frame.payload.starts_with(b"SCRAM-SHA-256-PLUS\0") {
+                    warn!("{CHANNEL_BINDING_HELP}");
+                    refuse_login(client, "28000", CHANNEL_BINDING_HELP).await;
+                    return Ok(None);
+                }
                 out.clear();
                 frame.encode_into(&mut out);
                 upstream.write_all(&out).await?;
@@ -4453,6 +4521,17 @@ mod tests {
             })
             .map(|plan| (plan.parent_table.to_string(), plan.parent_col_name.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn plaintext_clients_are_not_offered_channel_binding() {
+        let sasl = |names: &str| [AUTH_SASL, names.as_bytes()].concat();
+        let both = sasl("SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0");
+        assert_eq!(without_channel_binding(&both), Some(sasl("SCRAM-SHA-256\0\0")));
+        // Nothing to remove, nothing left, and other authentication messages.
+        for payload in [sasl("SCRAM-SHA-256\0\0"), sasl("SCRAM-SHA-256-PLUS\0\0"), vec![0, 0, 0, 0], vec![0, 0, 0, 11, b'r'], vec![]] {
+            assert_eq!(without_channel_binding(&payload), None, "{payload:?}");
+        }
     }
 
     #[test]

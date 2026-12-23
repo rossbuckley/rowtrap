@@ -41,6 +41,22 @@ stride proxy --listen 0.0.0.0:6432 --upstream db.internal:5432 --metrics-listen 
 | `--control-token` / `STRIDE_CONTROL_TOKEN` | unset | bearer token required for `POST /control/*` |
 | `--sim-rtt-ms` | 0 | inject upstream RTT (benchmarks only) |
 
+### Databases that require TLS
+
+RDS for PostgreSQL 15 and later refuses plaintext connections by default. Run STRIDE next to the app and let it make the TLS connection:
+
+```bash
+stride proxy --listen 127.0.0.1:6432 --upstream mydb.example.eu-west-1.rds.amazonaws.com:5432 \
+  --upstream-tls verify-full --upstream-ca global-bundle.pem
+```
+
+- **The app connects to STRIDE without TLS** (`sslmode=disable`, or libpq's default). Keep that connection on one machine.
+- **`--upstream-ca` is needed for RDS,** because Amazon signs these certificates with its own CA. `--upstream-tls require` without it encrypts, but doesn't check who the server is.
+- **If the app needs TLS to STRIDE too,** pass `--tls-cert` and `--tls-key`, and add `channel_binding=disable` to the app's connection settings. SCRAM channel binding ties a login to one TLS connection, and here there are two.
+- **The host name is looked up once, at startup.** After a failover to another address, restart STRIDE.
+
+This is tested against a local PostgreSQL that forces TLS and SCRAM (`tests/tls_login_test.py`), not against RDS itself.
+
 ### Production operations
 
 | Endpoint / signal | Behavior |
