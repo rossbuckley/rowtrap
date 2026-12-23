@@ -40,7 +40,7 @@ With one or two rows Rowtrap reports nothing. That isn't proof that the code is 
 
 | Suite | Result |
 |---|---|
-| healthchecks, 1,806 tests, 56,317 queries | 0 N+1 chains in each of 3 runs |
+| healthchecks, 1,806 tests, 56,181 queries | 0 N+1 chains in each of 3 runs |
 | FastAPI template, 58 tests, about 580 queries | 0 N+1 chains |
 | Umami API suite, 279 tests, about 4,980 queries | 0 chains in 11 of 12 runs, 1 false positive in the other |
 

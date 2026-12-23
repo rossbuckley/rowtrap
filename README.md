@@ -263,11 +263,11 @@ Unmodified open-source projects, with the default settings:
 
 | Project | Stack | Tests | Queries | N+1 chains reported |
 |---|---|---:|---:|---|
-| [healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 pass | 56,317 | 0 in each of 3 runs |
+| [healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 pass | 56,181 | 0 in each of 3 runs |
 | [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLAlchemy, psycopg 3 | 58 of 58 pass | about 580 | 0 |
 | [Umami](https://github.com/umami-software/umami) API suite | Next.js, Prisma | 278 of 279 pass; the other also fails without Rowtrap | about 4,980 | 0 in 11 of 12 runs; [one false positive](docs/FAQ.md#will-it-spam-our-ci-with-false-positives) in the other |
 
-Healthchecks and FastAPI ran on a v1.3.0 build, and Umami on a build of the v1.2.0 code. No unbounded `SELECT`s were reported. These projects are not affiliated with Rowtrap.
+Healthchecks and FastAPI ran on the published v1.4.0 macOS binary, and Umami on a build of the v1.2.0 code. No unbounded `SELECT`s were reported. These projects are not affiliated with Rowtrap.
 
 A clean result means little if the gate can't fail, so [this repository's smoke test](.github/workflows/smoke.yml) checks that the published action still blocks an N+1, an unbounded `SELECT` and five unsafe migration statements.
 
@@ -293,7 +293,7 @@ A clean result means little if the gate can't fail, so [this repository's smoke 
 - **N+1: loops that lock rows, write or commit on every pass are found from v1.4.0 on.** One form is still missed: if each pass writes something and then also reads a new list of 2 or more rows that doesn't belong to the loop, the loop ends there.
 - **Unbounded `SELECT`: your test data has to reach the threshold.** Rowtrap counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
 - **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. Rowtrap can't know how big your production table is, so it also flags changes that would be quick on a small one.
-- **Query-heavy suites run slower.** The healthchecks suite (56,317 queries) took about 16% longer behind Rowtrap: 12.6 s instead of 10.9 s, the average of three runs each on an Apple M5 laptop.
+- **Query-heavy suites run slower.** The healthchecks suite (56,181 queries) took about 17% longer behind Rowtrap: 12.7 s instead of 10.8 s, the average of three runs each on an Apple M5 laptop.
 - **Waste summary: some queries fit two N+1s.** The table then counts them in both, the headline once, and the report says so. It can tell for the first 4,096 different child queries of a run. The terminal lists the 5 most expensive chains and says how many more there are; the job summary and the JSON report list all of them.
 - **Call sites depend on your comments.** Rowtrap shows only what they say, which can be a controller and route without a file or line. It reads nine keys (`action`, `application`, `controller`, `db_driver`, `file`, `framework`, `job`, `line`, `route`) and ignores the rest. A comment over 2,048 bytes is not read. Values are cut to 80 characters, and file paths to their last 120. For each finding, it remembers the first 64 different call sites and shows the most common of those.
 - **Plain connections only.** The tap doesn't offer TLS to your tests, so `sslmode=require` in `DATABASE_URL` fails, with a hint. Use `sslmode=disable` for this step.
