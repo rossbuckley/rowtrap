@@ -388,6 +388,27 @@ def test_claude(changed: Path, docs_only: Path) -> None:
 # --- started by hand, with no hook input -----------------------------------------------------
 
 
+def test_documented_setup(changed: Path) -> None:
+    """Runs the configurations that README.md and docs/AGENTS.md tell people to copy."""
+    (changed / "scripts").mkdir(exist_ok=True)
+    shutil.copy(HOOK, changed / "scripts/agent-hook.sh")
+    for doc in ("README.md", "docs/AGENTS.md"):
+        text = (ROOT / doc).read_text()
+        paths = re.findall(r"githubusercontent\.com/rossbuckley/rowtrap/main/(\S+)", text)
+        check(f"{doc}: every file to download exists", paths and all((ROOT / p).is_file() for p in paths), paths)
+        configs = [json.loads(block) for block in re.findall(r"```json\n(.*?)```", text, re.S)]
+        stop = next(c["hooks"]["Stop"][0]["hooks"][0]["command"] for c in configs if "Stop" in c.get("hooks", {}))
+        cursor_stop = next(c["hooks"]["stop"][0]["command"] for c in configs if "stop" in c.get("hooks", {}))
+        cursor_stop = re.sub(r"DATABASE_URL=\S+", f"DATABASE_URL={shlex.quote(DATABASE_URL)}", cursor_stop)
+        for tool, command, payload in (("Claude Code", stop, claude()), ("Cursor", cursor_stop, cursor())):
+            check(f"{doc}: {tool} runs the script", command.endswith("scripts/agent-hook.sh pytest -q"), command)
+            command = command.replace("pytest -q", shlex.join(LAZY))
+            done = subprocess.run(["sh", "-c", command], input=payload, cwd=changed, env=hook_env(changed), capture_output=True, text=True, timeout=90)
+            found = done.stderr if tool == "Claude Code" else json.loads(done.stdout).get("followup_message", "")
+            check(f"{doc}: the {tool} configuration finds an N+1", done.returncode == (2 if tool == "Claude Code" else 0) and CHAIN in found, done)
+    shutil.rmtree(changed / "scripts")
+
+
 def test_no_input(changed: Path) -> None:
     def start(stdin: int) -> tuple[bool, float, object]:
         """Starts the hook and leaves stdin alone. It must end by itself."""
@@ -929,6 +950,7 @@ def main() -> int:
     docs_only = project({"README.md": "select * from users\n"})
     test_skill()
     test_claude(changed, docs_only)
+    test_documented_setup(changed)
     test_no_input(changed)
     test_cursor(changed, docs_only)
     test_hostile_input(changed)

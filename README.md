@@ -2,7 +2,13 @@
 
 [![smoke](https://github.com/rossbuckley/rowtrap/actions/workflows/smoke.yml/badge.svg?branch=main)](https://github.com/rossbuckley/rowtrap/actions/workflows/smoke.yml)
 
-**Rowtrap runs your existing tests behind a PostgreSQL wire-protocol tap, and fails the build when the real queries would hurt production.** It is a single binary, written in Rust, for CI and for local use by you or your coding agent.
+**Rowtrap runs your existing tests and migrations behind a PostgreSQL wire-protocol tap, and fails the build when what they really do would hurt production.** It is a single binary, written in Rust, for CI and for local use by you or your coding agent.
+
+What a query counter inside your app doesn't tell you:
+
+- **Which locks a migration piles up.** After an `ALTER TABLE`, a `CREATE INDEX` in the same transaction blocks reads too, not only writes: PostgreSQL keeps the `ACCESS EXCLUSIVE` lock until `COMMIT`. Rowtrap [follows the whole transaction](#check-your-migrations).
+- **Which queries are one loop** when a connection pool spreads them out, whatever your language or ORM.
+- **What an AI-written change does to the database,** before anyone reviews it. Fixed rules decide, not another model, and [your agent gets the findings](#claude-code-and-cursor-grok-build) to fix first.
 
 | Check | What it catches | Default |
 |---|---|---|
@@ -19,7 +25,7 @@
 
 > **Rowtrap was called STRIDE until v1.4.0.** Licence keys, baselines and the old `STRIDE_*` settings keep working. [What to change](#coming-from-stride)
 
-[Quick start](#quick-start) · [Existing problems](#already-have-problems) · [Migrations](#check-your-migrations) · [Coding agents](#claude-code-and-cursor-grok-build) · [Test results](#tested-on-real-suites) · [Limits](#limits) · [FAQ](docs/FAQ.md) · [Pricing](#pricing) · [Security](SECURITY.md)
+[Quick start](#quick-start) · [Existing problems](#already-have-problems) · [Migrations](#check-your-migrations) · [Recipes](#real-world-recipes) · [Coding agents](#claude-code-and-cursor-grok-build) · [Test results](#tested-on-real-suites) · [Limits](#limits) · [FAQ](docs/FAQ.md) · [Pricing](#pricing) · [Security](SECURITY.md)
 
 ![Rowtrap terminal demo](rowtrap-terminal.gif)
 
@@ -60,7 +66,9 @@ Then add `baseline: .rowtrap-baseline.json` to the action. [How baselines work](
 
 ### How the action works
 
-Rowtrap points `DATABASE_URL` at the tap, runs your tests, and adds the report to the job summary. On x86-64 Linux it downloads a prebuilt static binary, which also runs on older distributions and Alpine, and stops if the checksum can't be verified. (In a container job the action needs `bash` and `curl`.) Other runners build it from source, which needs a Rust toolchain.
+Rowtrap points `DATABASE_URL` at the tap, runs your tests, and adds the report to the job summary. The report opens with a **Database Proof Card**: one table with the verdict, the number of queries, N+1s and possible loops, the migration locks (those that stop reads are counted apart), and whether the baseline file was changed.
+
+On x86-64 Linux it downloads a prebuilt static binary, which also runs on older distributions and Alpine, and stops if the checksum can't be verified. (In a container job the action needs `bash` and `curl`.) Other runners build it from source, which needs a Rust toolchain.
 
 <details>
 <summary><b>Full workflow with a PostgreSQL service</b> (copy, paste, adjust the install step)</summary>
@@ -89,6 +97,8 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # lets the report say if a pull request changed the baseline
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -119,6 +129,8 @@ If your settings don't use `DATABASE_URL`, pass the tap's port instead:
     license-key: ${{ secrets.ROWTRAP_LICENSE_KEY }} # private repositories only
 ```
 
+If the port is written into your settings, use [this recipe](#the-test-database-port-is-hardcoded).
+
 ### Check your migrations
 
 Turn on `block-unsafe-ddl` in the step that runs your migrations:
@@ -138,7 +150,33 @@ It flags `CREATE INDEX` and `DROP INDEX` without `CONCURRENTLY`, `FOREIGN KEY` a
 
 **Locks add up within a transaction.** By itself, `CREATE INDEX` blocks writes but not reads. After an `ALTER TABLE` in the same transaction, PostgreSQL still holds that statement's `ACCESS EXCLUSIVE` lock until `COMMIT`, so reads wait too while the index is built. The report then says so, and names the table, also if the index is on another one. It can't say for how long: Rowtrap sees the statements, not how many rows a table has. On an empty or small table, or with a partial index, a build can finish in milliseconds.
 
-**Start from a database that already has your main branch's schema**, so that the new migrations are checked against tables your app already uses. A table created earlier in the same run is exempt, because no deployed code can be using it yet. If you replay your full history on an empty database, that is every table: the step passes, but it has checked nothing. The report says how many statements were exempt.
+**Start from a database that already has your main branch's schema**, so that the new migrations are checked against tables your app already uses. A table created earlier in the same run is exempt, because no deployed code can be using it yet. If you replay your full history on an empty database, that is every table: the step passes, but it has checked nothing. The report says how many statements were exempt. [How to run only the new migrations](#check-only-the-new-migrations)
+
+## Real-world recipes
+
+### The test database port is hardcoded
+
+For example, a Django `settings.py` with `"PORT": "5432"` that ignores `DATABASE_URL`. Leave the code alone. Start the test database on another port, for example with `docker run -p 5433:5432 …`, and let Rowtrap take the port your app expects:
+
+```bash
+rowtrap ci-gate --listen 127.0.0.1:5432 --upstream 127.0.0.1:5433 -- python manage.py test
+```
+
+If your tests still reach a database without going through Rowtrap, the gate exits `4` instead of passing. This is for the command line: the GitHub Action has no `listen` input.
+
+### Check only the new migrations
+
+If your test suite builds its schema from an empty database, every table is new, and [new tables are exempt](#check-your-migrations). So build the base branch's schema first, without Rowtrap, and then run your branch's migrations behind the gate. With Alembic, on an empty test database and with your work committed:
+
+```bash
+git checkout -q origin/main && alembic upgrade head && git checkout -q -
+```
+
+```bash
+rowtrap ci-gate --block-unsafe-ddl -- alembic upgrade head
+```
+
+Now `alembic` runs only the migrations that `main` doesn't have, against tables your app already uses. Locks on them are found, including an `ALTER TABLE` and a `CREATE INDEX` in one transaction. For Django, use `python manage.py migrate` in both steps. In GitHub Actions, check out with `fetch-depth: 0`, so that `origin/main` is there.
 
 ## Claude Code and Cursor (Grok Build)
 
@@ -148,7 +186,67 @@ An optional hook runs your tests behind Rowtrap when the agent finishes a turn t
 2. The agent changes the query or the migration.
 3. The [Rowtrap skill](skills/rowtrap-gate/SKILL.md) tells it to run the gate again until it exits `0`, before you review the diff.
 
-The hook can't trap the agent in a loop: it steps in once per turn in Claude Code, and at most 5 times in Cursor. It also refuses a baseline with uncommitted changes, so an agent can't quietly add its own N+1 to the list. Agent runs are free and need no licence key. Setup, including Codex CLI and Gemini CLI: [docs/AGENTS.md](docs/AGENTS.md).
+The hook can't trap the agent in a loop: it steps in once per turn in Claude Code, and at most 5 times in Cursor. It also refuses a baseline with uncommitted changes, so an agent can't quietly add its own N+1 to the list. Agent runs are free and need no licence key.
+
+### Set up the hook
+
+You need [`rowtrap`](#run-it-locally-or-in-other-ci), `git` and `jq` on your `PATH`. Then, in your project's root folder:
+
+**1. Download [the script](scripts/agent-hook.sh):**
+
+```bash
+mkdir -p scripts && curl -fsSL https://raw.githubusercontent.com/rossbuckley/rowtrap/main/scripts/agent-hook.sh -o scripts/agent-hook.sh && chmod +x scripts/agent-hook.sh
+```
+
+**2. Tell your agent to run it.** Change `pytest -q` to your test command and `DATABASE_URL` to your test database. If the file already exists, merge this into it.
+
+For Claude Code, `.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "DATABASE_URL": "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/agent-hook.sh pytest -q",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+<details>
+<summary>For Cursor, <code>.cursor/hooks.json</code></summary>
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "stop": [
+      {
+        "command": "env DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app_test scripts/agent-hook.sh pytest -q",
+        "timeout": 600,
+        "loop_limit": 5,
+        "failClosed": true
+      }
+    ]
+  }
+}
+```
+
+If you use both tools in one project, add only the Claude Code file: Cursor reads it too.
+
+</details>
+
+The skill, Codex CLI, Gemini CLI and all settings: [docs/AGENTS.md](docs/AGENTS.md).
 
 ## What a failure looks like
 
@@ -255,6 +353,7 @@ Every N+1 and unbounded `SELECT` that isn't in the file fails the build, even if
 - **Test data doesn't matter.** An entry is the shape of a query, not how often it ran or how many rows it returned. If you change the query itself, it counts as new.
 - **No values in the file.** It holds table and column names and SQL with every literal replaced by `?`: no comments, times or local paths. It is sorted, so diffs are easy to review. Check them like code: adding an entry silences a finding.
 - **It can't fail quietly.** A missing, invalid or hand-edited baseline stops the build with exit code `4`, before your tests run.
+- **A changed file is pointed out.** The proof card says if the baseline differs from the last commit or from the base branch, so that nobody adds an entry unnoticed. It never changes the verdict. On a pull request it needs `fetch-depth: 2` at checkout; without it, the card says that it could not compare.
 - **Migration locks are never baselined.**
 
 If an existing export legitimately returns many rows, you can raise `max-unbounded-rows`, or set it to `"0"` to turn that check off.

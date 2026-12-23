@@ -1,7 +1,8 @@
 name: gate tests
 
-# Tests this commit's own build: the coding agent hook, the ci-gate baselines, migration locks and
-# N+1s over a connection pool, against a real PostgreSQL. (smoke.yml tests the published release.)
+# Tests this commit's own build: the coding agent hook, the ci-gate baselines, migration locks, the
+# choice of the PostgreSQL server, the report's proof card and N+1s over a connection pool, against a
+# real PostgreSQL. (smoke.yml tests the published release.)
 on:
   push:
     branches: [main]
@@ -60,6 +61,13 @@ jobs:
 
       - name: Migration lock tests
         run: python tests/ci_gate_lock_test.py
+
+      # Starts two servers of its own. The runner has PostgreSQL, but not on the PATH.
+      - name: Upstream choice tests
+        run: PATH="$(ls -d /usr/lib/postgresql/*/bin | tail -1):$PATH" python tests/ci_gate_upstream_test.py
+
+      - name: Proof card tests
+        run: python tests/ci_gate_proof_card_test.py
 
       - name: Connection pool tests
         run: python tests/ci_gate_pool_test.py

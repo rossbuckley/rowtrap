@@ -14,6 +14,7 @@ use rowtrap_engine::{DetectedChainSummary, MIN_LOOP_VALUES, MetricsSnapshot, Pos
 use rowtrap_license::{LicenseStatus, format_unix_date};
 
 use crate::baseline::BaselineReport;
+use crate::baseline_git::{BaselineFile, GitState};
 
 /// Hours in an average month (365.25 * 24 / 12 rounded, AWS billing convention).
 pub const HOURS_PER_MONTH: f64 = 730.0;
@@ -537,6 +538,9 @@ impl PolicyCheck {
     }
 }
 
+const RULE_CHAINS: &str = "max-n1-chains";
+const RULE_ELIMINATED: &str = "max-eliminated-queries";
+const RULE_AMPLIFICATION: &str = "max-amplification";
 const RULE_UNBOUNDED: &str = "max-unbounded-rows";
 const RULE_DDL: &str = "block-unsafe-ddl";
 const RULE_LOOPS: &str = "max-possible-loops";
@@ -588,6 +592,9 @@ pub struct CiGateReport {
     /// Set by `--baseline` and `--write-baseline`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline: Option<BaselineReport>,
+    /// Whether that file changed in git. Only for the Markdown report.
+    #[serde(skip)]
+    pub baseline_file: BaselineFile,
 }
 
 pub const EXIT_POLICY_VIOLATION: i32 = 2;
@@ -626,14 +633,14 @@ impl CiGateReport {
             .sum();
         let eliminated = audit.queries_eliminated.saturating_sub(baselined_eliminated);
         let mut checks = vec![PolicyCheck {
-            rule: "max-n1-chains".to_owned(),
+            rule: RULE_CHAINS.to_owned(),
             limit: policy.max_n1_chains.to_string(),
             observed: chains.to_string(),
             passed: chains <= policy.max_n1_chains,
         }];
         if let Some(limit) = policy.max_eliminated_queries {
             checks.push(PolicyCheck {
-                rule: "max-eliminated-queries".to_owned(),
+                rule: RULE_ELIMINATED.to_owned(),
                 limit: limit.to_string(),
                 observed: eliminated.to_string(),
                 passed: eliminated <= limit,
@@ -641,7 +648,7 @@ impl CiGateReport {
         }
         if let Some(limit) = policy.max_amplification {
             checks.push(PolicyCheck {
-                rule: "max-amplification".to_owned(),
+                rule: RULE_AMPLIFICATION.to_owned(),
                 limit: format!("{limit:.2}x"),
                 observed: format!("{max_amp:.2}x"),
                 passed: max_amp <= limit,
@@ -733,6 +740,7 @@ impl CiGateReport {
             safety,
             audit,
             baseline: None,
+            baseline_file: BaselineFile::None,
         }
     }
 
@@ -755,12 +763,118 @@ pub fn counted(n: u64, thing: &str) -> String {
 // Markdown (GitHub PR / $GITHUB_STEP_SUMMARY)
 // -------------------------------------------------------------------------------------------
 
+/// The summary at the top of the Markdown report: what a reviewer has to know first.
+fn proof_card(md: &mut String, r: &CiGateReport) {
+    let (a, safety) = (&r.audit, &r.safety);
+    // A check that did not run must not look like one that found nothing.
+    let nothing_ran = a.intercepted_queries == 0 && r.exit_code != 0;
+    let check = |ran: bool, rules: &[&str], text: String| {
+        let failed = r.checks.iter().any(|c| !c.passed && rules.contains(&c.rule.as_str()));
+        match (ran && !nothing_ran, failed) {
+            (false, _) => "Not checked".to_owned(),
+            (true, true) => format!("❌ {text}"),
+            (true, false) => text,
+        }
+    };
+    let verdict = match (r.exit_code, r.test_exit_code) {
+        (0, _) => "✅ **PASS**".to_owned(),
+        (code, Some(0)) => format!("❌ **FAIL** (exit code {code})"),
+        (code, _) => format!("❌ **FAIL** (exit code {code}): the tests failed, so this run may be incomplete"),
+    };
+    let known = r.baseline.as_ref().map_or(0, |b| b.result.suppressed_n1_chains);
+    let chains: u64 = r.new_chains().map(ChainReport::new_findings).sum();
+    let chains = if known > 0 { format!("{chains} new, {known} in the baseline") } else { chains.to_string() };
+    let loops = safety.possible_loops_total;
+    let listed_only = loops > 0 && r.policy.max_possible_loops.is_none();
+    let unbounded = safety.unbounded_selects_total;
+    let _ = writeln!(md, "| Database Proof Card | Rowtrap {} |\n|---|---|", a.rowtrap_version);
+    for (name, value) in [
+        ("Verdict", verdict),
+        ("Queries tapped", a.intercepted_queries.to_string()),
+        ("Projected queries", format!("{} ({} eliminable)", a.projected_queries, a.queries_eliminated)),
+        ("N+1 chains", check(true, &[RULE_CHAINS, RULE_ELIMINATED, RULE_AMPLIFICATION], chains)),
+        ("Possible loops", check(true, &[RULE_LOOPS], format!("{loops}{}", if listed_only { " (listed only)" } else { "" }))),
+        ("Unbounded `SELECT`s", check(r.policy.max_unbounded_rows > 0, &[RULE_UNBOUNDED], unbounded.to_string())),
+        ("Dangerous migration locks", check(r.policy.block_unsafe_ddl, &[RULE_DDL], locks_line(safety))),
+        ("Baseline", baseline_line(r)),
+    ] {
+        let _ = writeln!(md, "| **{name}** | {value} |");
+    }
+    let _ = writeln!(md);
+}
+
+/// Locks that also stop reads are an outage of their own kind, so they are counted apart.
+fn locks_line(safety: &SafetyFindings) -> String {
+    let reads = safety.unsafe_ddl.iter().filter(|d| d.blocks_reads()).count();
+    let escalated = safety.unsafe_ddl.iter().filter(|d| d.is_escalated()).count();
+    let writes = safety.unsafe_ddl.len() - reads;
+    let mut parts = Vec::new();
+    if reads > 0 {
+        let held = match escalated {
+            0 => String::new(),
+            n if n == reads => ", held from earlier in the transaction".to_owned(),
+            n => format!(", {n} held from earlier in the transaction"),
+        };
+        parts.push(format!("**{reads} blocking reads and writes** (`ACCESS EXCLUSIVE`{held})"));
+    }
+    if writes > 0 {
+        parts.push(format!("{writes} blocking writes only"));
+    }
+    let more = safety.unsafe_ddl_total.saturating_sub(safety.unsafe_ddl.len() as u64);
+    if more > 0 {
+        parts.push(format!("{more} more not listed"));
+    }
+    if parts.is_empty() {
+        parts.push("0".to_owned());
+    }
+    let mut line = parts.join(", ");
+    if safety.ddl_on_new_tables > 0 {
+        line += &format!(" ({} on new tables not counted)", counted(safety.ddl_on_new_tables, "statement"));
+    }
+    line
+}
+
+/// Adding to the baseline is the quietest way to turn a build green, so a change is pointed out.
+fn baseline_line(r: &CiGateReport) -> String {
+    let code = |s: &str| format!("`{}`", md_inline(&s.replace(['\n', '\r'], " ")));
+    if let Some(b) = r.baseline.as_ref().filter(|b| b.writing) {
+        return if b.written {
+            format!("Written by this run: {}. Review it before you commit it", code(&b.path))
+        } else {
+            format!("Not written: {}", code(&b.path))
+        };
+    }
+    let (path, state, used) = match &r.baseline_file {
+        BaselineFile::None => return "No baseline configured".to_owned(),
+        BaselineFile::Used { path, state } => (code(path), state, true),
+        BaselineFile::NotUsed { path, state } => (code(path), state, false),
+    };
+    let text = match state {
+        GitState::Unknown => format!("{path} (no git information)"),
+        GitState::Unchanged(branch) => format!("✅ Unchanged: {path}, compared with {}", code(branch)),
+        GitState::NoBranch => format!(
+            "{path} has no uncommitted changes. Not compared with the base branch, which is not in this checkout (`fetch-depth: 2` adds it for a pull request)"
+        ),
+        GitState::Uncommitted => format!("⚠️ **Modified in working tree**: {path} differs from the last commit"),
+        GitState::NotCommitted => format!("⚠️ **Modified in working tree**: {path} is not committed"),
+        GitState::ChangedSince(branch) => format!("⚠️ **Modified in this branch's diff**: {path} differs from {}", code(branch)),
+        GitState::AddedSince(branch) => format!("⚠️ **Modified in this branch's diff**: {path} is new, not in {}", code(branch)),
+    };
+    let warning = text.starts_with('⚠');
+    match (used, warning) {
+        (true, true) => format!("{text}. Review it: every entry hides a finding"),
+        (true, false) => text,
+        (false, _) => format!("{text}. Not used by this run"),
+    }
+}
+
 pub fn render_ci_markdown(r: &CiGateReport) -> String {
     let a = &r.audit;
     let mut md = String::new();
     let icon = if r.exit_code == 0 { "✅" } else { "❌" };
     let _ = writeln!(md, "## {icon} Rowtrap Gate: {}", r.verdict);
     let _ = writeln!(md);
+    proof_card(&mut md, r);
     let _ = writeln!(
         md,
         "`{}` | license: **{}** | Rowtrap {}",
@@ -1840,8 +1954,137 @@ pub(crate) mod tests {
 
         r.baseline = None;
         r.audit.chains[0].baselined = false;
-        let plain = serde_json::to_string(&r).unwrap() + &render_ci_markdown(&r) + &render_ci_junit(&r);
+        let plain = serde_json::to_string(&r).unwrap() + &render_ci_junit(&r);
         assert!(!plain.contains("baseline"), "reports do not change for anyone who has no baseline");
+        let card = render_ci_markdown(&r).replace("| **Baseline** | No baseline configured |", "");
+        assert!(!card.to_lowercase().contains("baseline"), "{card}");
+    }
+
+    /// The value of a row of the Database Proof Card.
+    fn card(r: &CiGateReport, name: &str) -> String {
+        let md = render_ci_markdown(r);
+        let start = format!("| **{name}** | ");
+        let rows: Vec<&str> = md.lines().filter_map(|l| l.strip_prefix(&start)?.strip_suffix(" |")).collect();
+        assert_eq!(rows.len(), 1, "{name}: {md}");
+        rows[0].to_owned()
+    }
+
+    fn run(chains: Vec<ChainReport>, safety: SafetyFindings, block_unsafe_ddl: bool, test_exit: i32) -> CiGateReport {
+        let policy = CiPolicy {
+            max_n1_chains: 0,
+            max_eliminated_queries: None,
+            max_amplification: None,
+            allow_zero_queries: false,
+            max_unbounded_rows: 1000,
+            block_unsafe_ddl,
+            max_possible_loops: None,
+        };
+        CiGateReport::evaluate(sample_audit(chains), policy, vec!["pytest".into()], Some(test_exit), "x".into(), safety)
+    }
+
+    fn lock(rule: rowtrap_engine::DdlRule, held: Option<&str>) -> rowtrap_engine::UnsafeDdl {
+        rowtrap_engine::UnsafeDdl {
+            rule,
+            sql: format!("{rule:?}"),
+            table: None,
+            lock_risk: held.unwrap_or(rule.risk()).to_owned(),
+            fix: rule.fix(),
+        }
+    }
+
+    #[test]
+    fn a_clean_run_gets_a_clean_card_above_the_details() {
+        let mut r = run(vec![], SafetyFindings::default(), true, 0);
+        r.baseline_file = BaselineFile::Used { path: ".rowtrap-baseline.json".into(), state: GitState::Unchanged("main".into()) };
+        let md = render_ci_markdown(&r);
+        assert!(
+            md.starts_with(
+                "## ✅ Rowtrap Gate: PASS\n\n\
+                 | Database Proof Card | Rowtrap 1.0.0 |\n|---|---|\n\
+                 | **Verdict** | ✅ **PASS** |\n\
+                 | **Queries tapped** | 51 |\n\
+                 | **Projected queries** | 4 (47 eliminable) |\n\
+                 | **N+1 chains** | 0 |\n\
+                 | **Possible loops** | 0 |\n\
+                 | **Unbounded `SELECT`s** | 0 |\n\
+                 | **Dangerous migration locks** | 0 |\n\
+                 | **Baseline** | ✅ Unchanged: `.rowtrap-baseline.json`, compared with `main` |\n\n\
+                 `pytest` | license: **community** | Rowtrap 1.0.0\n\n\
+                 | Policy | Limit | Observed | Result |\n"
+            ),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn the_card_counts_locks_that_stop_reads_apart() {
+        use rowtrap_engine::DdlRule::*;
+        let line = |locks: Vec<rowtrap_engine::UnsafeDdl>, more, new_tables| {
+            let safety = SafetyFindings {
+                unsafe_ddl_total: locks.len() as u64 + more,
+                unsafe_ddl: locks,
+                ddl_on_new_tables: new_tables,
+                ..SafetyFindings::default()
+            };
+            card(&run(vec![], safety, true, 0), "Dangerous migration locks")
+        };
+        let index = || lock(CreateIndexWithoutConcurrently, None);
+        let escalated = || lock(CreateIndexWithoutConcurrently, Some("An earlier statement holds a lock."));
+        assert_eq!(line(vec![index(), lock(ForeignKeyWithoutNotValid, None)], 0, 0), "❌ 2 blocking writes only");
+        assert_eq!(
+            line(vec![escalated()], 0, 0),
+            "❌ **1 blocking reads and writes** (`ACCESS EXCLUSIVE`, held from earlier in the transaction)"
+        );
+        assert_eq!(
+            line(vec![escalated(), index(), lock(AlterColumnType, None)], 4, 1),
+            "❌ **2 blocking reads and writes** (`ACCESS EXCLUSIVE`, 1 held from earlier in the transaction), 1 blocking writes only, 4 more not listed (1 statement on new tables not counted)"
+        );
+        assert_eq!(line(vec![lock(CheckWithoutNotValid, None)], 0, 0), "❌ **1 blocking reads and writes** (`ACCESS EXCLUSIVE`)");
+        assert_eq!(line(vec![], 0, 3), "0 (3 statements on new tables not counted)");
+        for rule in [CreateIndexWithoutConcurrently, DropIndexWithoutConcurrently, ForeignKeyWithoutNotValid, CheckWithoutNotValid, AlterColumnType] {
+            assert_eq!(rule.blocks_reads(), rule.risk().contains("reads and writes"), "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn the_card_never_shows_an_unchecked_rule_as_clean() {
+        assert_eq!(card(&run(vec![], SafetyFindings::default(), false, 0), "Dangerous migration locks"), "Not checked");
+        let mut r = run(vec![], SafetyFindings::default(), true, 0);
+        r.policy.max_unbounded_rows = 0;
+        assert_eq!(card(&r, "Unbounded `SELECT`s"), "Not checked");
+        (r.audit.intercepted_queries, r.exit_code) = (0, EXIT_TAP_BYPASSED);
+        for name in ["N+1 chains", "Possible loops", "Dangerous migration locks"] {
+            assert_eq!(card(&r, name), "Not checked");
+        }
+        assert_eq!(card(&r, "Verdict"), "❌ **FAIL** (exit code 4)");
+        let r = run(vec![sample_chain()], SafetyFindings::default(), true, 7);
+        assert_eq!(card(&r, "Verdict"), "❌ **FAIL** (exit code 7): the tests failed, so this run may be incomplete");
+        assert_eq!(card(&r, "N+1 chains"), "❌ 1");
+    }
+
+    #[test]
+    fn the_card_points_out_a_changed_baseline() {
+        let json = |r: &CiGateReport| serde_json::to_string(r).unwrap();
+        let mut r = run(vec![], SafetyFindings::default(), false, 0);
+        let without = json(&r);
+        let path = || "b|`1`\n.json".to_owned();
+        let review = "Review it: every entry hides a finding";
+        for (state, want) in [
+            (GitState::Uncommitted, format!("⚠️ **Modified in working tree**: `b\\|'1' .json` differs from the last commit. {review}")),
+            (GitState::NotCommitted, format!("⚠️ **Modified in working tree**: `b\\|'1' .json` is not committed. {review}")),
+            (GitState::ChangedSince("origin/main".into()), format!("⚠️ **Modified in this branch's diff**: `b\\|'1' .json` differs from `origin/main`. {review}")),
+            (GitState::AddedSince("main".into()), format!("⚠️ **Modified in this branch's diff**: `b\\|'1' .json` is new, not in `main`. {review}")),
+            (GitState::Unknown, "`b\\|'1' .json` (no git information)".to_owned()),
+        ] {
+            r.baseline_file = BaselineFile::Used { path: path(), state: state.clone() };
+            assert_eq!(card(&r, "Baseline"), want);
+            assert_eq!(json(&r), without, "the JSON report has no new field");
+            r.baseline_file = BaselineFile::NotUsed { path: path(), state };
+            assert_eq!(card(&r, "Baseline"), want.replace(&format!(". {review}"), "") + ". Not used by this run");
+        }
+        r.baseline_file = BaselineFile::Used { path: "b".into(), state: GitState::NoBranch };
+        assert!(card(&r, "Baseline").contains("Not compared with the base branch"));
+        assert_eq!(card(&run(vec![], SafetyFindings::default(), false, 0), "Baseline"), "No baseline configured");
     }
 
     #[test]

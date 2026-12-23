@@ -134,6 +134,14 @@ impl DdlRule {
         }
     }
 
+    /// Whether the statement's own lock makes reads wait, not only writes.
+    pub fn blocks_reads(self) -> bool {
+        match self {
+            Self::CreateIndexWithoutConcurrently | Self::ForeignKeyWithoutNotValid => false,
+            Self::DropIndexWithoutConcurrently | Self::CheckWithoutNotValid | Self::AlterColumnType => true,
+        }
+    }
+
     pub fn fix(self) -> &'static str {
         match self {
             Self::CreateIndexWithoutConcurrently => {
@@ -160,6 +168,18 @@ pub struct UnsafeDdl {
     /// Includes the locks that earlier statements of the same transaction still hold.
     pub lock_risk: String,
     pub fix: &'static str,
+}
+
+impl UnsafeDdl {
+    /// Earlier statements of the transaction hold a stronger lock than this one takes.
+    pub fn is_escalated(&self) -> bool {
+        self.lock_risk != self.rule.risk()
+    }
+
+    /// Whether reads wait too, not only writes.
+    pub fn blocks_reads(&self) -> bool {
+        self.rule.blocks_reads() || self.is_escalated()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

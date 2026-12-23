@@ -1,4 +1,5 @@
 mod baseline;
+mod baseline_git;
 mod report;
 mod upstream;
 
@@ -25,6 +26,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::baseline::{Baseline, BaselineReport};
+use crate::baseline_git::{BaselineFile, PullRequest};
 use crate::upstream::DEFAULT_UPSTREAM;
 use crate::report::{
     AuditReport, CiGateReport, CiPolicy, CostAssumptions, TAP_BYPASSED_HELP, counted, loop_line, loops_note,
@@ -1253,6 +1255,14 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         }
     };
 
+    // Before the tests start, because they could change the file too.
+    let baseline_file = if args.markdown_out.is_some() && args.write_baseline.is_none() {
+        let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        baseline_git::inspect(args.baseline.as_deref(), &folder, &PullRequest::from_env()).await
+    } else {
+        BaselineFile::None
+    };
+
     // Before the tests start: they must never run against another server than the one they name.
     let explicit = args.upstream.upstream.as_deref();
     let settings = match upstream::Settings::from_env() {
@@ -1414,6 +1424,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         addr.to_string(),
         findings,
     );
+    report.baseline_file = baseline_file;
     let server_telemetry = server.telemetry.clone();
     let _ = server.drain(Duration::from_millis(500)).await;
 

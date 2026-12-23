@@ -290,7 +290,7 @@ def test_action_input(w: Workspace) -> None:
     code, summary = run("items events", ".rowtrap-baseline.json")
     check("action: new problem fails", code == 2 and "### New N+1 waterfall chains" in summary, summary)
     code, summary = run("items", "")
-    check("action: without the input nothing changes", code == 2 and "Baseline" not in summary, summary)
+    check("action: without the input the file has no effect, and the card says so", code == 2 and "### Baseline" not in summary and "Not used by this run |" in summary, summary)
     code, summary = run("items", ".rowtrap-baseline.json", **{"max-possible-loops": "0"})
     check("action: max-possible-loops reaches the gate", code == 0 and "| `max-possible-loops` | 0 | 0 | pass |" in summary, summary)
     code, summary = run("items", "typo.json")
