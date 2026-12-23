@@ -7,3 +7,4 @@
 /tests/drivers/node/package-lock.json
 /tests/drivers/go/driver_check
 /.secrets
+/verification/
