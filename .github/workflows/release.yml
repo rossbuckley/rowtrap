@@ -1,11 +1,12 @@
 name: Release
 
-# One-off v1.4.0 release using a self-hosted Mac while GitHub-hosted arm64 capacity is unavailable.
-# Both builds check out the original release commit, and publication still requires both to pass.
+# Tag a release (e.g. v1.4.0) to build the static Linux binary the composite action downloads, so
+# customer PRs never compile Rust, and a macOS binary for local runs on Apple Silicon. Nothing is
+# published unless both builds pass. Third-party actions are pinned to commits.
 on:
   push:
-    branches:
-      - release/v1.4.0-self-hosted
+    tags:
+      - "v*"
 
 permissions:
   contents: read
@@ -24,7 +25,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          ref: 7857c9ed8754df6a90b4b80eed5f8dd0cb3d9d73
 
       - name: Install build dependencies (aws-lc-sys, musl)
         run: |
@@ -57,7 +57,7 @@ jobs:
           for image in ubuntu:22.04 debian:12-slim alpine:3.20; do
             version="$(docker run --rm --network none -v "${bin}:/rowtrap:ro" "${image}" /rowtrap --version)"
             echo "${image}: ${version}"
-            test "${version}" = "rowtrap 1.4.0"
+            test "${version}" = "rowtrap ${GITHUB_REF_NAME#v}"
           done
 
       - name: Package
@@ -82,7 +82,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: macos-15 # Apple Silicon
     env:
       TARGET: aarch64-apple-darwin
       MACOSX_DEPLOYMENT_TARGET: "11.0" # the first macOS for Apple Silicon
@@ -94,7 +94,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          ref: 7857c9ed8754df6a90b4b80eed5f8dd0cb3d9d73
 
       - name: Install Rust
         run: |
@@ -145,7 +144,7 @@ jobs:
           codesign --verify --strict unpacked/rowtrap
           version="$(./unpacked/rowtrap --version)"
           echo "${version}"
-          test "${version}" = "rowtrap 1.4.0"
+          test "${version}" = "rowtrap ${GITHUB_REF_NAME#v}"
           shasum -a 256 -c rowtrap-macos-arm64.tar.gz.sha256
 
       - name: Attest build provenance
@@ -185,7 +184,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "v1.4.0" assets/* \
+          gh release create "${GITHUB_REF_NAME}" assets/* \
             --verify-tag \
-            --title "Rowtrap v1.4.0" \
+            --title "Rowtrap ${GITHUB_REF_NAME}" \
             --generate-notes
