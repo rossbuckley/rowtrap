@@ -565,6 +565,8 @@ pub fn new_table_note(n: u64) -> String {
         "{n} statement(s) were not counted because their table was created earlier in this run, so your deployed app cannot be using it yet. On an empty database that is true of every table: to check new migrations, apply your main branch's migrations first and gate only the new ones."
     )
 }
+/// Printed below the migration locks.
+const LOCK_NOTE: &str = "Rowtrap sees the statements, not how many rows a table has or how long a lock is held. On an empty or small table, or with a partial index, a build can finish in milliseconds.";
 const UNBOUNDED_FIX: &str = "Add a LIMIT and paginate, or stream the rows with a cursor. The result grows with the table, so production returns far more than the test data does.";
 
 #[derive(Debug, Clone, Serialize)]
@@ -878,10 +880,11 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
     if !r.safety.unsafe_ddl.is_empty() {
         let _ = writeln!(md, "\n### Dangerous migration locks\n");
         for d in &r.safety.unsafe_ddl {
-            let _ = writeln!(md, "**{}**: {}", d.rule.title(), d.lock_risk);
+            let _ = writeln!(md, "**{}**: {}", d.rule.title(), md_text(&d.lock_risk));
             let _ = writeln!(md, "{}", md_sql(&d.sql));
             let _ = writeln!(md, "_Fix: {}_\n", d.fix);
         }
+        let _ = writeln!(md, "{LOCK_NOTE}");
     }
     if !r.safety.possible_loops.is_empty() {
         let _ = writeln!(md, "\n### Possible loops\n\n{}\n", loops_note(&r.policy, r.safety.possible_loops_total));
@@ -902,6 +905,21 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
         let _ = writeln!(md, "\n_Migration check: {}_", new_table_note(r.safety.ddl_on_new_tables));
     }
     md
+}
+
+/// Plain text that can contain a quoted table name with any characters in it.
+fn md_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '\n' | '\r' => out.push(' '),
+            '`' | '*' | '[' | ']' | '\\' | '|' => out.extend(['\\', ch]),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn md_inline(s: &str) -> String {
@@ -1367,14 +1385,14 @@ fn render_safety_html(h: &mut String, safety: &SafetyFindings, policy: &CiPolicy
         );
     }
     if !safety.unsafe_ddl.is_empty() {
-        h.push_str("<h2>Dangerous migration locks</h2>");
+        let _ = write!(h, "<h2>Dangerous migration locks</h2><p>{}</p>", html_escape(LOCK_NOTE));
     }
     for d in &safety.unsafe_ddl {
         let _ = write!(
             h,
             "<div class=\"chain bad\"><h3>{}</h3><div class=\"stats\">{}</div><pre>{}</pre><p>{}</p></div>\n",
             html_escape(d.rule.title()),
-            html_escape(d.lock_risk),
+            html_escape(&d.lock_risk),
             highlight_sql(&d.sql),
             html_escape(d.fix)
         );
@@ -1706,7 +1724,7 @@ pub(crate) mod tests {
                 rule,
                 sql: index_sql.into(),
                 table: Some("orders".into()),
-                lock_risk: rule.risk(),
+                lock_risk: rule.risk().into(),
                 fix: rule.fix(),
             }],
             ddl_on_new_tables: 3,
@@ -1745,6 +1763,7 @@ pub(crate) mod tests {
             assert!(out.contains("SHARE lock"), "{out}");
         }
         for out in [&md, &html] {
+            assert!(out.contains("not how many rows a table has"), "{out}");
             assert!(out.contains("3 statement(s) were not counted"), "{out}");
         }
         assert!(md.contains(index_sql) && xml.contains(index_sql));
@@ -1763,6 +1782,12 @@ pub(crate) mod tests {
         // Failing tests keep their own exit code; no findings means a clean pass.
         assert_eq!(eval(vec![], safety, 7).exit_code, 7);
         assert_eq!(eval(vec![], SafetyFindings::default(), 0).exit_code, 0);
+    }
+
+    #[test]
+    fn table_names_in_a_lock_risk_cannot_break_the_markdown() {
+        assert_eq!(md_text("lock on public.order_items"), "lock on public.order_items");
+        assert_eq!(md_text("a<img src=x>\n# `b`|[c](d)*&"), "a&lt;img src=x> # \\`b\\`\\|\\[c\\](d)\\*&amp;");
     }
 
     #[test]
@@ -1846,7 +1871,7 @@ pub(crate) mod tests {
                     rule,
                     sql: format!("ALTER TABLE t ALTER COLUMN {text} TYPE text"),
                     table: None,
-                    lock_risk: rule.risk(),
+                    lock_risk: rule.risk().into(),
                     fix: rule.fix(),
                 }],
                 ..SafetyFindings::default()

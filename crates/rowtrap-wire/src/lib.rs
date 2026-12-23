@@ -205,6 +205,10 @@ mod tests {
         let err_26000 = b"SERROR\0C26000\0Mprepared statement \"__rowtrap_b_1\" does not exist\0\0";
         assert_eq!(parse_error_sqlstate(err_26000), Some(*b"26000"));
         assert_eq!(parse_error_sqlstate(b"\0"), None);
+        let notice = b"SNOTICE\0C00000\0Mgone\0Rroutine\0\0";
+        assert_eq!(parse_error_field(notice, b'R'), Some(&b"routine"[..]));
+        assert_eq!(parse_error_field(notice, b'D'), None);
+        assert_eq!(parse_error_field(b"Rcut", b'R'), None);
     }
 
     #[test]

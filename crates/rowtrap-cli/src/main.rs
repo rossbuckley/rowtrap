@@ -347,7 +347,7 @@ struct CiGateArgs {
     write_baseline: Option<PathBuf>,
 
     /// Write GitHub-flavored Markdown report (e.g. for $GITHUB_STEP_SUMMARY)
-    #[arg(long)]
+    #[arg(long, alias = "md-out")]
     markdown_out: Option<PathBuf>,
 
     /// Write JUnit XML report
@@ -1495,6 +1495,16 @@ mod tests {
         assert_eq!(first(None, Some("old")).as_deref(), Some("old"));
         assert_eq!(first(Some("new"), Some("old")).as_deref(), Some("new"));
         assert_eq!(first(Some(""), Some("")), None);
+    }
+
+    #[test]
+    fn md_out_is_the_same_flag_as_markdown_out() {
+        for flag in ["--markdown-out", "--md-out"] {
+            let Commands::CiGate(a) = Cli::try_parse_from(["rowtrap", "ci-gate", flag, "r.md", "--", "t"]).unwrap().command else {
+                panic!("ci-gate");
+            };
+            assert_eq!(a.markdown_out, Some(PathBuf::from("r.md")), "{flag}");
+        }
     }
 
     #[test]

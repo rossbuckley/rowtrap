@@ -811,6 +811,11 @@ pub fn encode_error_response(severity: &str, sqlstate: &str, message: &str, out:
 /// Extracts the 5-byte ASCII SQLSTATE code (`field_type == b'C'`, e.g. `*b"0A000"`, `*b"26000"`)
 /// from a PostgreSQL `ErrorResponse ('E')` payload.
 pub fn parse_error_sqlstate(payload: &[u8]) -> Option<[u8; 5]> {
+    parse_error_field(payload, b'C')?.try_into().ok()
+}
+
+/// One field of an `ErrorResponse ('E')` or `NoticeResponse ('N')` payload.
+pub fn parse_error_field(payload: &[u8], wanted: u8) -> Option<&[u8]> {
     let mut pos = 0usize;
     while pos < payload.len() {
         let field_type = payload[pos];
@@ -820,9 +825,8 @@ pub fn parse_error_sqlstate(payload: &[u8]) -> Option<[u8; 5]> {
         pos += 1;
         let rel_nul = payload[pos..].iter().position(|&b| b == 0)?;
         let val = &payload[pos..pos + rel_nul];
-        if field_type == b'C' && val.len() == 5 {
-            let arr: [u8; 5] = val.try_into().ok()?;
-            return Some(arr);
+        if field_type == wanted {
+            return Some(val);
         }
         pos += rel_nul + 1;
     }

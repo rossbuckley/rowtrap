@@ -12,7 +12,7 @@ use std::time::Instant;
 use bytes::{Buf, Bytes, BytesMut};
 use serde::Serialize;
 use rowtrap_ast::fast_hash64;
-use rowtrap_wire::{FrontendMsg, RawFrame, WireObserver, parse_error_sqlstate};
+use rowtrap_wire::{FrontendMsg, RawFrame, WireObserver, parse_error_field, parse_error_sqlstate};
 
 use crate::loops::{LoopTracker, PossibleLoop};
 use crate::origin::{Origin, OriginTally, split_comments};
@@ -23,6 +23,8 @@ use crate::telemetry::origin_label;
 /// Distinct findings listed per category. Further ones are counted, and the reports say so.
 pub const MAX_FINDINGS: usize = 500;
 const MAX_SQL_CHARS: usize = 4000;
+/// Tables named in one finding because the transaction keeps them locked. Further ones are counted.
+const MAX_LOCKS_NAMED: usize = 5;
 /// Schema of an unqualified name until the client changes its `search_path`.
 const DEFAULT_SCHEMA: &str = "public";
 
@@ -155,7 +157,8 @@ pub struct UnsafeDdl {
     pub rule: DdlRule,
     pub sql: String,
     pub table: Option<String>,
-    pub lock_risk: &'static str,
+    /// Includes the locks that earlier statements of the same transaction still hold.
+    pub lock_risk: String,
     pub fix: &'static str,
 }
 
@@ -406,11 +409,19 @@ impl SafetyLog {
         }
     }
 
-    fn record_ddl(&self, rule: DdlRule, table: Option<&TableName>, sql: &str) {
+    fn record_ddl(&self, rule: DdlRule, table: Option<&TableName>, sql: &str, held: &HeldLocks) {
         let shown = self.shown(sql);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
+        // The same statement can run again in a transaction that holds more: report the worse case.
+        if !held.is_empty()
+            && let Some(found) = state.findings.unsafe_ddl.iter_mut().find(|d| {
+                d.rule == rule && d.sql == shown && d.lock_risk == rule.risk()
+            })
+        {
+            found.lock_risk = held.risk(rule);
+        }
         if state.ddl_seen.insert((rule, fast_hash64(&shown)))
             && state.findings.unsafe_ddl.len() < MAX_FINDINGS
         {
@@ -418,9 +429,47 @@ impl SafetyLog {
                 rule,
                 sql: shown,
                 table: table.map(TableName::display),
-                lock_risk: rule.risk(),
+                lock_risk: held.risk(rule),
                 fix: rule.fix(),
             });
+        }
+    }
+}
+
+/// `ACCESS EXCLUSIVE` locks that earlier statements of the transaction took on tables from before
+/// the run. PostgreSQL keeps them until the transaction ends, so they last through this statement.
+#[derive(Debug, Default)]
+struct HeldLocks {
+    /// The table that the statement itself is about, if it is one of them.
+    same: Option<String>,
+    others: Vec<String>,
+}
+
+impl HeldLocks {
+    fn is_empty(&self) -> bool {
+        self.same.is_none() && self.others.is_empty()
+    }
+
+    fn risk(&self, rule: DdlRule) -> String {
+        let mut names = self.others.iter().take(MAX_LOCKS_NAMED).cloned().collect::<Vec<_>>().join(", ");
+        if self.others.len() > MAX_LOCKS_NAMED {
+            names += &format!(" and {} more", self.others.len() - MAX_LOCKS_NAMED);
+        }
+        match &self.same {
+            None if names.is_empty() => rule.risk().to_owned(),
+            None => format!(
+                "{} An earlier statement in this transaction also took an ACCESS EXCLUSIVE lock on {names}, which PostgreSQL holds until COMMIT: both reads and writes on {names} wait during this index build.",
+                rule.risk()
+            ),
+            Some(table) => {
+                let mut risk = format!(
+                    "An earlier statement in this transaction took an ACCESS EXCLUSIVE lock on {table}, which PostgreSQL holds until COMMIT: both reads and writes on {table} wait during the whole index build, not only writes."
+                );
+                if !names.is_empty() {
+                    risk += &format!(" The same goes for {names}.");
+                }
+                risk
+            }
         }
     }
 }
@@ -761,6 +810,8 @@ enum Effect {
     RenameTo(String),
     CreateDatabase,
     Savepoint(String),
+    /// `RELEASE`: what was done since the savepoint now belongs to what surrounds it.
+    Release(String),
     RollbackTo(String),
     /// First schema on the new `search_path`, or `None` if it cannot be read from the statement.
     SearchPath(Option<String>),
@@ -878,10 +929,86 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
     classify_session_control(c).map(Ddl::from)
 }
 
+/// What a statement locks in `ACCESS EXCLUSIVE` mode until its transaction ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ExclusiveLocks {
+    tables: Vec<TableName>,
+    /// Dropped indexes: the lock is on their table, which the statement does not name.
+    tables_of_indexes: Vec<TableName>,
+}
+
+/// Reads `ALTER TABLE`, `DROP TABLE`, `DROP INDEX`, `TRUNCATE` and `LOCK TABLE`.
+fn classify_locks(tokens: &[Token]) -> ExclusiveLocks {
+    let mut c = Cursor { rest: tokens };
+    let mut locks = ExclusiveLocks::default();
+    if c.eat_all(&["alter", "table"]) {
+        c.eat_all(&["if", "exists"]);
+        c.eat("only");
+        let Some(table) = c.table() else {
+            return locks;
+        };
+        // The strongest lock that one of the actions needs is taken for all of them.
+        if !split_actions(c.rest).iter().all(|a| takes_weaker_lock(a)) {
+            locks.tables.push(table);
+        }
+        if c.eat_all(&["attach", "partition"]) || c.eat_all(&["detach", "partition"]) {
+            locks.tables.extend(c.table());
+        }
+    } else if c.eat_all(&["drop", "index"]) {
+        if !c.eat("concurrently") {
+            c.eat_all(&["if", "exists"]);
+            locks.tables_of_indexes = c.tables();
+        }
+    } else if c.eat_all(&["drop", "table"]) {
+        c.eat_all(&["if", "exists"]);
+        locks.tables = c.tables();
+    } else if c.eat("truncate") {
+        c.eat("table");
+        c.eat("only");
+        locks.tables = c.tables();
+    } else if c.eat("lock") {
+        c.eat("table");
+        c.eat("only");
+        let tables = c.tables();
+        if !c.eat("in") || c.eat_all(&["access", "exclusive"]) {
+            locks.tables = tables;
+        }
+    }
+    locks
+}
+
+/// `ALTER TABLE` actions that let reads continue. Every other one takes `ACCESS EXCLUSIVE`.
+/// Parentheses are left out of `action`, so `SET (fillfactor = 70)` is just `SET`.
+fn takes_weaker_lock(action: &[&Token]) -> bool {
+    let word = |i: usize, k: &str| action.get(i).is_some_and(|t| t.is(k));
+    let options = |i: usize| action.len() == i + 1 && (word(i, "set") || word(i, "reset"));
+    if word(0, "add") {
+        let at = if word(1, "constraint") { 3 } else { 1 };
+        return word(at, "foreign") && word(at + 1, "key");
+    }
+    if word(0, "alter") {
+        let at = if word(1, "column") { 3 } else { 2 };
+        return options(at) || (word(at, "set") && word(at + 1, "statistics"));
+    }
+    if word(0, "enable") || word(0, "disable") {
+        let at = if word(1, "always") || word(1, "replica") { 2 } else { 1 };
+        return word(at, "trigger");
+    }
+    options(0)
+        || (word(0, "validate") && word(1, "constraint"))
+        || (word(0, "cluster") && word(1, "on"))
+        || (word(0, "set") && word(1, "without") && word(2, "cluster"))
+        || (word(0, "attach") && word(1, "partition"))
+}
+
 /// Statements that decide whether earlier changes last, and which schema a bare name means.
 fn classify_session_control(mut c: Cursor) -> Option<Effect> {
     if c.eat("savepoint") {
         return c.name().map(Effect::Savepoint);
+    }
+    if c.eat("release") {
+        c.eat("savepoint");
+        return c.name().map(Effect::Release);
     }
     if c.eat("rollback") {
         let _ = c.eat("work") || c.eat("transaction");
@@ -965,6 +1092,7 @@ struct Statement {
     /// Only read for a `SELECT`.
     origin: Option<Arc<Origin>>,
     ddl: Option<Ddl>,
+    locks: ExclusiveLocks,
 }
 
 fn classify(sql: &str, find_loops: bool) -> Vec<Arc<Statement>> {
@@ -990,6 +1118,7 @@ fn classify(sql: &str, find_loops: bool) -> Vec<Arc<Statement>> {
                 ddl: classify_ddl(&tokens).or_else(|| {
                     sets_path_by_function(text, &tokens).then(|| Effect::SearchPath(None).into())
                 }),
+                locks: classify_locks(&tokens),
             })
         })
         .collect()
@@ -1075,6 +1204,23 @@ enum Pending {
     Sync,
 }
 
+/// A lock that the open transaction holds until it ends.
+#[derive(Debug, Clone)]
+struct Lock {
+    /// What the table is called by now, or `None` for the unnamed table of a dropped index.
+    table: Option<TableName>,
+    /// What the other sessions, which wait for it, call it.
+    shown: String,
+}
+
+/// What `ROLLBACK TO SAVEPOINT` goes back to.
+#[derive(Debug)]
+struct Savepoint {
+    name: String,
+    changes: usize,
+    locks: Vec<Lock>,
+}
+
 struct SafetyInspector {
     log: Arc<SafetyLog>,
     from_client: FrameReader,
@@ -1086,13 +1232,17 @@ struct SafetyInspector {
     rows: u64,
     /// The server announced that the current `IF [NOT] EXISTS` statement did nothing.
     skipped: bool,
+    /// The server announced that a table or index of the current `... IF EXISTS` statement does not
+    /// exist. With several names, it is not known which, so no lock is claimed.
+    absent: bool,
+    /// `ACCESS EXCLUSIVE` locks of the open transaction on tables from before the run.
+    locks: Vec<Lock>,
     /// Tables created in the open transaction: no other session can see or wait on them.
     new_tables: Vec<TableName>,
     temp_tables: Vec<TableName>,
     /// Schema changes of the open transaction: they count for the run once it commits.
     changes: Vec<Change>,
-    /// Savepoint names, with the number of changes made before each.
-    savepoints: Vec<(String, usize)>,
+    savepoints: Vec<Savepoint>,
     /// Committed by this connection.
     relations: RunRelations,
     /// Schema that unqualified names refer to, or `None` when that is not known.
@@ -1114,6 +1264,8 @@ impl SafetyInspector {
             pending: VecDeque::new(),
             rows: 0,
             skipped: false,
+            absent: false,
+            locks: Vec::new(),
             new_tables: Vec::new(),
             temp_tables: Vec::new(),
             changes: Vec::new(),
@@ -1134,6 +1286,7 @@ impl SafetyInspector {
             self.log.publish(&changes);
         }
         self.savepoints.clear();
+        self.locks.clear();
         self.path_changed = false;
     }
 
@@ -1146,6 +1299,7 @@ impl SafetyInspector {
         self.end_loops();
         self.changes.clear();
         self.savepoints.clear();
+        self.locks.clear();
         if std::mem::take(&mut self.path_changed) {
             self.search_path = None;
         }
@@ -1172,6 +1326,57 @@ impl SafetyInspector {
             && names
                 .iter()
                 .all(|n| self.resolve(n).is_some_and(|n| relations.created.contains(&n)))
+    }
+
+    /// Whether no deployed application can be using this table yet.
+    fn is_new(&self, table: &TableName) -> bool {
+        self.new_tables
+            .iter()
+            .chain(&self.temp_tables)
+            .any(|n| n.same_as(table))
+            || self.created_in_run(std::slice::from_ref(table))
+    }
+
+    /// Remembers what a finished statement keeps locked for the rest of the transaction.
+    fn hold(&mut self, locks: &ExclusiveLocks) {
+        if self.absent {
+            return;
+        }
+        for table in &locks.tables {
+            let name = self.resolve(table).unwrap_or_else(|| table.clone());
+            if !self.is_new(table) && !self.locks.iter().any(|l| l.table.as_ref() == Some(&name)) {
+                self.locks.push(Lock {
+                    table: Some(name),
+                    shown: table.display(),
+                });
+            }
+        }
+        for index in &locks.tables_of_indexes {
+            if !self.created_in_run(std::slice::from_ref(index)) {
+                self.locks.push(Lock {
+                    table: None,
+                    shown: format!("the table of index {}", index.display()),
+                });
+            }
+        }
+    }
+
+    /// What is still locked while `rule` runs on `table`.
+    fn held_during(&self, rule: DdlRule, table: Option<&TableName>) -> HeldLocks {
+        let mut held = HeldLocks::default();
+        if rule != DdlRule::CreateIndexWithoutConcurrently {
+            return held;
+        }
+        let table = table.map(|t| self.resolve(t).unwrap_or_else(|| t.clone()));
+        for lock in &self.locks {
+            let is_same = matches!((&lock.table, &table), (Some(a), Some(b)) if a.same_as(b));
+            if is_same && held.same.is_none() {
+                held.same = Some(lock.shown.clone());
+            } else {
+                held.others.push(lock.shown.clone());
+            }
+        }
+        held
     }
 
     fn apply_effect(&mut self, ddl: &Ddl) {
@@ -1204,15 +1409,36 @@ impl SafetyInspector {
                     .collect();
                 self.changes.extend(dropped);
             }
-            Effect::RenameTo(name) => self.changes.extend(table.map(|from| Change::Rename {
-                to: beside(&from, name),
-                from,
-            })),
+            Effect::RenameTo(name) => {
+                let Some(from) = table.or_else(|| ddl.table.clone()) else {
+                    return;
+                };
+                let to = beside(&from, name);
+                for lock in &mut self.locks {
+                    if lock.table.as_ref() == Some(&from) {
+                        lock.table = Some(to.clone());
+                    }
+                }
+                if from.schema.is_some() {
+                    self.changes.push(Change::Rename { from, to });
+                }
+            }
             Effect::CreateDatabase => self.log.database_created(),
-            Effect::Savepoint(name) => self.savepoints.push((name.clone(), self.changes.len())),
+            Effect::Savepoint(name) => self.savepoints.push(Savepoint {
+                name: name.clone(),
+                changes: self.changes.len(),
+                locks: self.locks.clone(),
+            }),
+            Effect::Release(name) => {
+                if let Some(at) = self.savepoints.iter().rposition(|s| s.name == *name) {
+                    self.savepoints.truncate(at);
+                }
+            }
             Effect::RollbackTo(name) => {
-                if let Some(at) = self.savepoints.iter().rposition(|(s, _)| s == name) {
-                    self.changes.truncate(self.savepoints[at].1);
+                if let Some(at) = self.savepoints.iter().rposition(|s| s.name == *name) {
+                    self.changes.truncate(self.savepoints[at].changes);
+                    // PostgreSQL releases the locks that were taken after the savepoint.
+                    self.locks.clone_from(&self.savepoints[at].locks);
                     self.savepoints.truncate(at + 1);
                 }
             }
@@ -1314,11 +1540,18 @@ impl SafetyInspector {
                 }
                 self.rows = 0;
                 self.skipped = false;
+                self.absent = false;
             }
             b'N' => {
                 // duplicate_table (also used for indexes), undefined_object, undefined_table
                 self.skipped |= parse_error_sqlstate(payload)
                     .is_some_and(|s| matches!(&s, b"42P07" | b"42704" | b"42P01"));
+                // These have the code of any notice. Unlike the text, the name of the C function
+                // is not translated.
+                self.absent |= matches!(
+                    parse_error_field(payload, b'R'),
+                    Some(b"DropErrorMsgNonExistent" | b"ProcessUtilitySlow")
+                );
             }
             b'E' => {
                 // Nothing after a failed statement runs until the next synchronization point.
@@ -1331,6 +1564,7 @@ impl SafetyInspector {
                 self.failed = true;
                 self.rows = 0;
                 self.skipped = false;
+                self.absent = false;
             }
             b'Z' => {
                 while let Some(p) = self.pending.pop_front() {
@@ -1360,7 +1594,7 @@ impl SafetyInspector {
             self.loops.add(shape, stmt.clone(), values, Instant::now(), |stmt, executions| {
                 log.record_loop(&stmt, executions);
             });
-        } else if matches!(&stmt.ddl, Some(ddl) if !matches!(ddl.effect, Some(Effect::Savepoint(_)))) {
+        } else if matches!(&stmt.ddl, Some(ddl) if !matches!(ddl.effect, Some(Effect::Savepoint(_) | Effect::Release(_)))) {
             self.end_loops();
         }
     }
@@ -1373,12 +1607,13 @@ impl SafetyInspector {
         {
             self.log.record_select(stmt, self.rows);
         }
-        let Some(ddl) = &stmt.ddl else {
-            return;
-        };
         if !policy.block_unsafe_ddl {
             return;
         }
+        let Some(ddl) = &stmt.ddl else {
+            self.hold(&stmt.locks);
+            return;
+        };
         if ddl.skippable && self.skipped {
             // `DROP ... IF EXISTS a, b` may still have dropped one of them.
             if matches!(&ddl.effect, Some(Effect::Drop(names)) if names.len() > 1) {
@@ -1388,13 +1623,7 @@ impl SafetyInspector {
         }
         if !ddl.rules.is_empty() {
             let new = match (&ddl.table, &ddl.effect) {
-                (Some(table), _) => {
-                    self.new_tables
-                        .iter()
-                        .chain(&self.temp_tables)
-                        .any(|n| n.same_as(table))
-                        || self.created_in_run(std::slice::from_ref(table))
-                }
+                (Some(table), _) => self.is_new(table),
                 (None, Some(Effect::Drop(indexes))) => self.created_in_run(indexes),
                 _ => false,
             };
@@ -1402,10 +1631,13 @@ impl SafetyInspector {
                 if new {
                     self.log.record_ddl_on_new_table();
                 } else {
-                    self.log.record_ddl(rule, ddl.table.as_ref(), &stmt.sql);
+                    let held = self.held_during(rule, ddl.table.as_ref());
+                    self.log.record_ddl(rule, ddl.table.as_ref(), &stmt.sql, &held);
                 }
             }
         }
+        // Before the effect: afterwards, a dropped or renamed table has another meaning.
+        self.hold(&stmt.locks);
         self.apply_effect(ddl);
     }
 }
@@ -1930,6 +2162,213 @@ mod tests {
         let mut real = admin.connect();
         real.migrate(&["CREATE INDEX i ON n (id)"]);
         assert_eq!(real.ddl(), vec![CreateIndexWithoutConcurrently]);
+    }
+
+    /// Runs the statements in one transaction and returns the risk of the last finding.
+    fn risk_in_transaction(w: &mut Wire, statements: &[&str]) -> String {
+        w.query("BEGIN", 0, b'T');
+        for sql in statements {
+            w.query(sql, 0, b'T');
+        }
+        w.query("COMMIT", 0, b'I');
+        w.log.findings().unsafe_ddl.pop().map(|d| d.lock_risk).unwrap_or_default()
+    }
+
+    const INDEX_T: &str = "CREATE INDEX i ON t (a)";
+    const ADD_COLUMN: &str = "ALTER TABLE t ADD COLUMN b int";
+
+    fn only_blocks_writes(risk: &str) -> bool {
+        risk == CreateIndexWithoutConcurrently.risk() && !risk.contains("reads")
+    }
+
+    #[test]
+    fn index_alone_blocks_only_writes() {
+        let mut w = Wire::new(0, true, 4096);
+        w.migrate(&[INDEX_T]);
+        assert!(only_blocks_writes(&w.log.findings().unsafe_ddl[0].lock_risk));
+        let mut w = Wire::new(0, true, 4096);
+        assert!(only_blocks_writes(&risk_in_transaction(&mut w, &[INDEX_T])));
+    }
+
+    #[test]
+    fn index_after_alter_table_in_the_transaction_blocks_reads_too() {
+        for chunk in [1, 4096] {
+            let mut w = Wire::new(0, true, chunk);
+            let risk = risk_in_transaction(&mut w, &[ADD_COLUMN, INDEX_T]);
+            assert_eq!(
+                risk,
+                "An earlier statement in this transaction took an ACCESS EXCLUSIVE lock on t, which PostgreSQL holds until COMMIT: both reads and writes on t wait during the whole index build, not only writes."
+            );
+            assert_eq!(w.ddl(), vec![CreateIndexWithoutConcurrently]);
+        }
+        // Several statements in one message are one transaction, too.
+        let mut w = Wire::new(0, true, 4096);
+        w.client(b'Q', format!("{ADD_COLUMN}; {INDEX_T}\0").as_bytes());
+        w.server(b'C', b"ALTER TABLE\0");
+        w.server(b'C', b"CREATE INDEX\0");
+        w.server(b'Z', b"I");
+        assert!(w.log.findings().unsafe_ddl[0].lock_risk.contains("ACCESS EXCLUSIVE lock on t,"));
+    }
+
+    #[test]
+    fn index_on_another_table_names_the_locked_ones() {
+        let mut w = Wire::new(0, true, 4096);
+        let risk = risk_in_transaction(&mut w, &["ALTER TABLE t1 ADD COLUMN b int", "CREATE INDEX i ON t2 (a)"]);
+        assert_eq!(
+            risk,
+            format!(
+                "{} An earlier statement in this transaction also took an ACCESS EXCLUSIVE lock on t1, which PostgreSQL holds until COMMIT: both reads and writes on t1 wait during this index build.",
+                CreateIndexWithoutConcurrently.risk()
+            )
+        );
+        // Both at once, and a long list is cut.
+        let mut w = Wire::new(0, true, 4096);
+        let risk = risk_in_transaction(&mut w, &["ALTER TABLE t1 ADD COLUMN b int", ADD_COLUMN, INDEX_T]);
+        assert!(risk.contains("lock on t,") && risk.ends_with("The same goes for t1."), "{risk}");
+        let mut w = Wire::new(0, true, 4096);
+        let risk = risk_in_transaction(&mut w, &["TRUNCATE a, b, c, d, e, f, g", INDEX_T]);
+        assert!(risk.contains("lock on a, b, c, d, e and 2 more,"), "{risk}");
+    }
+
+    #[test]
+    fn new_tables_never_count_as_locked() {
+        let create = "CREATE TABLE t (id int, a int)";
+        let mut w = Wire::new(0, true, 4096);
+        assert_eq!(risk_in_transaction(&mut w, &[create, ADD_COLUMN, INDEX_T]), "");
+        assert_eq!((w.ddl(), w.exempt()), (vec![], 1));
+        // Created by an earlier transaction of the run.
+        assert_eq!(risk_in_transaction(&mut w, &[ADD_COLUMN, "CREATE INDEX j ON t (b)"]), "");
+        // An index on an existing table does not get a note about the new one, or a temporary one.
+        for before in [&[ADD_COLUMN][..], &["CREATE TEMP TABLE x (a int)", "ALTER TABLE x ADD b int"], &["DROP INDEX j"]] {
+            let mut again = w.connect();
+            let index = format!("CREATE INDEX k{} ON old (a)", w.ddl().len());
+            assert!(only_blocks_writes(&risk_in_transaction(&mut again, &[before, &[&index]].concat())), "{before:?}");
+        }
+        // A new table's index stays exempt while an existing table is locked.
+        let mut w = Wire::new(0, true, 4096);
+        assert_eq!(risk_in_transaction(&mut w, &["ALTER TABLE old ADD b int", create, INDEX_T]), "");
+        assert_eq!(w.exempt(), 1);
+    }
+
+    #[test]
+    fn locks_end_with_the_transaction() {
+        let mut w = Wire::new(0, true, 4096);
+        risk_in_transaction(&mut w, &[ADD_COLUMN]);
+        assert!(only_blocks_writes(&risk_in_transaction(&mut w, &[INDEX_T])), "COMMIT");
+
+        let mut w = Wire::new(0, true, 4096);
+        w.migrate(&[ADD_COLUMN, INDEX_T]);
+        assert!(only_blocks_writes(&w.log.findings().unsafe_ddl[0].lock_risk), "autocommit");
+
+        let mut w = Wire::new(0, true, 4096);
+        w.query("BEGIN", 0, b'T');
+        w.query(ADD_COLUMN, 0, b'T');
+        w.query("ROLLBACK", 0, b'I');
+        assert!(only_blocks_writes(&risk_in_transaction(&mut w, &[INDEX_T])), "ROLLBACK");
+
+        // Another connection's open transaction holds its own locks.
+        let mut w = Wire::new(0, true, 4096);
+        w.query("BEGIN", 0, b'T');
+        w.query(ADD_COLUMN, 0, b'T');
+        let mut other = w.connect();
+        assert!(only_blocks_writes(&risk_in_transaction(&mut other, &[INDEX_T])), "other connection");
+        // The same statement where it is worse replaces the finding, and is not counted twice.
+        w.query(INDEX_T, 0, b'T');
+        let found = w.log.findings();
+        assert_eq!((found.unsafe_ddl.len(), found.unsafe_ddl_total), (1, 1));
+        assert!(found.unsafe_ddl[0].lock_risk.contains("reads and writes"));
+
+        // A statement that failed took nothing that outlives its transaction.
+        let mut w = Wire::new(0, true, 4096);
+        w.query("BEGIN", 0, b'T');
+        w.query("SAVEPOINT s", 0, b'T');
+        w.client(b'Q', format!("{ADD_COLUMN}\0").as_bytes());
+        w.server(b'E', b"SERROR\0C42701\0\0");
+        w.server(b'Z', b"E");
+        w.query("ROLLBACK TO s", 0, b'T');
+        w.query(INDEX_T, 0, b'T');
+        assert!(only_blocks_writes(&w.log.findings().unsafe_ddl[0].lock_risk), "failed");
+    }
+
+    #[test]
+    fn savepoints_release_the_locks_taken_after_them() {
+        let locked = |statements: &[&str]| {
+            let mut w = Wire::new(0, true, 4096);
+            !only_blocks_writes(&risk_in_transaction(&mut w, statements))
+        };
+        assert!(!locked(&["SAVEPOINT s", ADD_COLUMN, "ROLLBACK TO SAVEPOINT s", INDEX_T]));
+        assert!(locked(&[ADD_COLUMN, "SAVEPOINT s", ADD_COLUMN, "ROLLBACK TO s", INDEX_T]));
+        assert!(locked(&["SAVEPOINT s", ADD_COLUMN, "RELEASE SAVEPOINT s", INDEX_T]));
+        // Released, so the outer savepoint of the same name is the one to go back to.
+        assert!(!locked(&["SAVEPOINT s", ADD_COLUMN, "SAVEPOINT s", "RELEASE s", "ROLLBACK TO s", INDEX_T]));
+        // The rename is undone, the lock from before it stays.
+        assert!(locked(&[ADD_COLUMN, "SAVEPOINT s", "ALTER TABLE t RENAME TO u", "ROLLBACK TO s", INDEX_T]));
+    }
+
+    /// What PostgreSQL 17 shows in `pg_locks` after each statement; `tests/ci_gate_lock_test.py`
+    /// compares the same on a real server.
+    #[test]
+    fn only_access_exclusive_locks_are_followed() {
+        let named = |sql: &str| {
+            let mut w = Wire::new(0, true, 4096);
+            let risk = risk_in_transaction(&mut w, &[sql, "CREATE INDEX i ON other (a)"]);
+            let tail = risk.split_once("ACCESS EXCLUSIVE lock on ").map(|(_, rest)| rest);
+            tail.and_then(|rest| rest.split_once(", which")).map(|(names, _)| names.to_owned()).unwrap_or_default()
+        };
+        for (sql, expected) in [
+            ("ALTER TABLE ONLY public.t ADD COLUMN b int REFERENCES r", "public.t"),
+            ("ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0) NOT VALID", "t"),
+            ("ALTER TABLE t ALTER a SET DEFAULT 1", "t"),
+            ("ALTER TABLE t ALTER COLUMN a SET NOT NULL", "t"),
+            ("ALTER TABLE t VALIDATE CONSTRAINT c, ADD COLUMN b int", "t"),
+            ("ALTER TABLE IF EXISTS t DROP COLUMN a", "t"),
+            ("ALTER TABLE t RENAME COLUMN a TO b", "t"),
+            ("ALTER TABLE p ATTACH PARTITION s.p1 FOR VALUES FROM (1) TO (9)", "s.p1"),
+            ("ALTER TABLE p DETACH PARTITION p1", "p, p1"),
+            ("DROP TABLE IF EXISTS t, u CASCADE", "t, u"),
+            ("DROP INDEX s.t_a", "the table of index s.t_a"),
+            ("TRUNCATE TABLE t RESTART IDENTITY", "t"),
+            ("LOCK TABLE t", "t"),
+            ("LOCK t IN ACCESS EXCLUSIVE MODE NOWAIT", "t"),
+            // These let reads continue.
+            ("LOCK TABLE t IN SHARE MODE", ""),
+            ("ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES r NOT VALID", ""),
+            ("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES r NOT VALID", ""),
+            ("ALTER TABLE t VALIDATE CONSTRAINT c", ""),
+            ("ALTER TABLE t ALTER COLUMN a SET STATISTICS 5", ""),
+            ("ALTER TABLE t ALTER a SET (n_distinct = 5)", ""),
+            ("ALTER TABLE t SET (fillfactor = 50)", ""),
+            ("ALTER TABLE t RESET (fillfactor)", ""),
+            ("ALTER TABLE t CLUSTER ON t_a", ""),
+            ("ALTER TABLE t SET WITHOUT CLUSTER", ""),
+            ("ALTER TABLE t ENABLE ALWAYS TRIGGER g", ""),
+            ("ALTER INDEX t_a RENAME TO t_b", ""),
+            ("UPDATE t SET a = 1", ""),
+        ] {
+            assert_eq!(named(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_table_stays_locked_and_a_missing_one_never_was() {
+        let mut w = Wire::new(0, true, 4096);
+        let risk = risk_in_transaction(&mut w, &["ALTER TABLE t RENAME TO u", "CREATE INDEX i ON u (a)"]);
+        // The other sessions still know it as `t`.
+        assert!(risk.contains("ACCESS EXCLUSIVE lock on t,") && risk.contains("not only writes"), "{risk}");
+
+        for (sql, routine) in [
+            ("DROP TABLE IF EXISTS gone", "DropErrorMsgNonExistent"),
+            ("ALTER TABLE IF EXISTS gone ADD COLUMN b int", "ProcessUtilitySlow"),
+        ] {
+            let mut w = Wire::new(0, true, 4096);
+            w.query("BEGIN", 0, b'T');
+            w.client(b'Q', format!("{sql}\0").as_bytes());
+            w.server(b'N', format!("SNOTICE\0C00000\0R{routine}\0\0").as_bytes());
+            w.server(b'C', b"OK\0");
+            w.server(b'Z', b"T");
+            w.query(INDEX_T, 0, b'T');
+            assert!(only_blocks_writes(&w.log.findings().unsafe_ddl[0].lock_risk), "{sql}");
+        }
     }
 
     #[test]
