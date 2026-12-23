@@ -368,7 +368,7 @@ gh attestation verify stride-macos-arm64.tar.gz --repo rossbuckley/stride
 
 The same binary includes two other commands that can sit in front of a live database, but only if you deploy them there yourself. `ci-gate` never rewrites a query. Both are open source and never ask for a licence; architecture, benchmarks and supported drivers are in [docs/PROXY.md](docs/PROXY.md).
 
-- `stride proxy` collapses N+1s at runtime, with no application code changes. A **commercial production sidecar** is in early access at **$249/month per cluster**: a 14-day read-only shadow-mode ROI report, fail-open guardrails and commercial support. Email ross.buckley@icloud.com to join.
+- `stride proxy` collapses N+1s at runtime, with no application code changes. A **commercial production sidecar** is in early access at **$249/month per cluster**: fail-open guardrails and commercial support. Email ross.buckley@icloud.com to join.
 - `stride audit` forwards every query unchanged, and reports the N+1s in the traffic it sees, with a waste summary and projected savings. Like `ci-gate`, it follows loops across a connection pool, and says which savings need a code fix because the proxy can't make them. [What to know on live traffic](docs/PROXY.md#stride-audit-and-the-executive-report).
 
 The `pgwire` v3 engine, written in Rust, is also available for commercial OEM licensing.
