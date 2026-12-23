@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use stride_engine::waste::{ChainCost, DB_TIME_NOTE, RunCost, headline, overlap_note, render_waste_summary, share, total};
 use stride_engine::telemetry::ACROSS_CONNECTIONS_NOTE;
-use stride_engine::{DetectedChainSummary, MetricsSnapshot, ProxyMode, SafetyFindings, telemetry};
+use stride_engine::{DetectedChainSummary, MIN_LOOP_VALUES, MetricsSnapshot, PossibleLoop, ProxyMode, SafetyFindings, telemetry};
 use stride_license::{LicenseStatus, format_unix_date};
 
 use crate::baseline::BaselineReport;
@@ -505,6 +505,8 @@ pub struct CiPolicy {
     /// `0` = check off.
     pub max_unbounded_rows: u64,
     pub block_unsafe_ddl: bool,
+    /// `None` = possible loops are listed, and never fail the run.
+    pub max_possible_loops: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -537,6 +539,26 @@ impl PolicyCheck {
 
 const RULE_UNBOUNDED: &str = "max-unbounded-rows";
 const RULE_DDL: &str = "block-unsafe-ddl";
+const RULE_LOOPS: &str = "max-possible-loops";
+const LOOPS_LISTED: usize = 10;
+
+/// What the terminal, Markdown and HTML reports say above the possible loops.
+pub fn loops_note(policy: &CiPolicy, total: u64) -> String {
+    let effect = match policy.max_possible_loops {
+        None => "They did not fail this run.",
+        Some(limit) if total <= limit => "They are within the limit you set.",
+        Some(_) => "There are more than the limit you set.",
+    };
+    format!(
+        "Queries that ran with at least {MIN_LOOP_VALUES} different values in a row, but no earlier result holds those values, so this is no proof of an N+1. A test that loads several records one by one looks the same. {effect}"
+    )
+}
+
+pub fn loop_line(l: &PossibleLoop) -> String {
+    let times = if l.loops > 1 { format!(", {} loops", l.loops) } else { String::new() };
+    format!("{} queries in a row{times}", l.longest)
+}
+const LOOPS_FIX: &str = "If the code loops over a list of keys, fetch all of them with one query: WHERE key = ANY($1).";
 /// Explains statements the migration check deliberately let through.
 pub fn new_table_note(n: u64) -> String {
     format!(
@@ -578,8 +600,14 @@ impl CiGateReport {
         test_command: Vec<String>,
         test_exit_code: Option<i32>,
         stride_listen: String,
-        safety: SafetyFindings,
+        mut safety: SafetyFindings,
     ) -> Self {
+        // A loop with a known parent is an N+1 chain, and already in the report.
+        let listed = safety.possible_loops.len();
+        safety
+            .possible_loops
+            .retain(|l| !audit.chains.iter().any(|c| c.child_shape == l.shape));
+        safety.possible_loops_total -= (listed - safety.possible_loops.len()) as u64;
         let counted_chains = || audit.chains.iter().filter(|c| !c.baselined);
         let chains: u64 = counted_chains()
             .filter(|c| c.is_actionable())
@@ -640,6 +668,16 @@ impl CiGateReport {
             });
         }
 
+        let loops_ok = policy.max_possible_loops.is_none_or(|limit| safety.possible_loops_total <= limit);
+        if let Some(limit) = policy.max_possible_loops {
+            checks.push(PolicyCheck {
+                rule: RULE_LOOPS.to_owned(),
+                limit: limit.to_string(),
+                observed: safety.possible_loops_total.to_string(),
+                passed: loops_ok,
+            });
+        }
+
         let chain_rule_failed = chains > policy.max_n1_chains;
         let violating_chain_ranks = counted_chains()
             .filter(|c| {
@@ -666,6 +704,7 @@ impl CiGateReport {
                     (n1_ok, "N+1"),
                     (unbounded_ok, "unbounded SELECT"),
                     (ddl_ok, "migration lock"),
+                    (loops_ok, "possible loop"),
                 ]
                 .into_iter()
                 .filter_map(|(ok, name)| (!ok).then_some(name))
@@ -844,6 +883,18 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
             let _ = writeln!(md, "_Fix: {}_\n", d.fix);
         }
     }
+    if !r.safety.possible_loops.is_empty() {
+        let _ = writeln!(md, "\n### Possible loops\n\n{}\n", loops_note(&r.policy, r.safety.possible_loops_total));
+        for l in r.safety.possible_loops.iter().take(LOOPS_LISTED) {
+            let origin = l.origin.as_ref().map(|o| format!(", most often called from `{}`", md_inline(o.label())));
+            let _ = writeln!(md, "**{}**{}", loop_line(l), origin.unwrap_or_default());
+            let _ = writeln!(md, "{}", md_sql(&pretty_sql(&l.sql)));
+        }
+        if r.safety.possible_loops_total > LOOPS_LISTED as u64 {
+            let _ = writeln!(md, "The JSON report lists all {}.\n", r.safety.possible_loops_total);
+        }
+        let _ = writeln!(md, "_Fix: {LOOPS_FIX}_");
+    }
     for notice in &r.truncation_notices {
         let _ = writeln!(md, "\n**{notice}**");
     }
@@ -957,6 +1008,17 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
             )),
         ));
     }
+    let too_many_loops = r.checks.iter().any(|c| c.rule == RULE_LOOPS && !c.passed);
+    for (i, l) in r.safety.possible_loops.iter().enumerate().filter(|_| too_many_loops) {
+        cases.push((
+            "stride.ci_gate.possible_loop".to_owned(),
+            format!("possible loop {}", i + 1),
+            Some((
+                loop_line(l),
+                format!("query: {}{}\nfix: {LOOPS_FIX}", l.sql, origin_line(l.origin.as_ref().map(|o| o.label()))),
+            )),
+        ));
+    }
     let failures = cases.iter().filter(|c| c.2.is_some()).count();
     let mut x = String::new();
     let _ = writeln!(x, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
@@ -982,6 +1044,7 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
         ("unbounded_selects", r.safety.unbounded_selects_total),
         ("unsafe_ddl", r.safety.unsafe_ddl_total),
         ("ddl_on_new_tables", r.safety.ddl_on_new_tables),
+        ("possible_loops", r.safety.possible_loops_total),
     ];
     if let Some(b) = &r.baseline {
         let s = &b.result;
@@ -1271,7 +1334,7 @@ pub fn render_audit_html(a: &AuditReport, ci: Option<&CiGateReport>) -> String {
         );
     }
     if let Some(r) = ci {
-        render_safety_html(&mut h, &r.safety);
+        render_safety_html(&mut h, &r.safety, &r.policy);
     }
     let _ = write!(
         h,
@@ -1288,7 +1351,7 @@ fn origin_html(origin: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-fn render_safety_html(h: &mut String, safety: &SafetyFindings) {
+fn render_safety_html(h: &mut String, safety: &SafetyFindings, policy: &CiPolicy) {
     if !safety.unbounded_selects.is_empty() {
         h.push_str("<h2>Unbounded SELECTs</h2>");
     }
@@ -1314,6 +1377,21 @@ fn render_safety_html(h: &mut String, safety: &SafetyFindings) {
             html_escape(d.lock_risk),
             highlight_sql(&d.sql),
             html_escape(d.fix)
+        );
+    }
+    if !safety.possible_loops.is_empty() {
+        let note = loops_note(policy, safety.possible_loops_total);
+        let _ = write!(h, "<h2>Possible loops</h2><p>{}</p>", html_escape(&note));
+    }
+    for l in &safety.possible_loops {
+        let _ = write!(
+            h,
+            "<div class=\"chain\"><h3>{}</h3><div class=\"stats\">{} execution(s){}</div><pre>{}</pre><p>{}</p></div>\n",
+            html_escape(&loop_line(l)),
+            l.executions,
+            origin_html(l.origin.as_ref().map(|o| o.label())),
+            highlight_sql(&pretty_sql(&l.sql)),
+            html_escape(LOOPS_FIX)
         );
     }
     for notice in safety.truncation_notices() {
@@ -1579,6 +1657,7 @@ pub(crate) mod tests {
             allow_zero_queries: false,
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
+            max_possible_loops: None,
         };
         let clean = CiGateReport::evaluate(
             sample_audit(vec![]),
@@ -1633,6 +1712,7 @@ pub(crate) mod tests {
             ddl_on_new_tables: 3,
             unbounded_selects_total: 1,
             unsafe_ddl_total: 1,
+            ..SafetyFindings::default()
         };
         let eval = |chains, safety, test_exit| {
             CiGateReport::evaluate(
@@ -1644,6 +1724,7 @@ pub(crate) mod tests {
                     allow_zero_queries: false,
                     max_unbounded_rows: 1000,
                     block_unsafe_ddl: true,
+                    max_possible_loops: None,
                 },
                 vec!["t".into()],
                 Some(test_exit),
@@ -1703,6 +1784,7 @@ pub(crate) mod tests {
             allow_zero_queries: false,
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
+            max_possible_loops: None,
         };
         let mut r = CiGateReport::evaluate(audit, policy, vec!["t".into()], Some(0), "x".into(), SafetyFindings::default());
         r.baseline = Some(BaselineReport {
@@ -1778,6 +1860,7 @@ pub(crate) mod tests {
                     allow_zero_queries: false,
                     max_unbounded_rows: 1,
                     block_unsafe_ddl: true,
+                    max_possible_loops: None,
                 },
                 vec!["t".into()],
                 Some(0),
@@ -1827,6 +1910,7 @@ pub(crate) mod tests {
                 allow_zero_queries: false,
                 max_unbounded_rows: 1,
                 block_unsafe_ddl: false,
+                max_possible_loops: None,
             },
             vec!["t".into()],
             Some(0),
@@ -1857,6 +1941,7 @@ pub(crate) mod tests {
                     allow_zero_queries,
                     max_unbounded_rows: 0,
                     block_unsafe_ddl: false,
+                    max_possible_loops: None,
                 },
                 vec!["pytest".into()],
                 Some(test_exit),
@@ -1900,6 +1985,7 @@ pub(crate) mod tests {
             allow_zero_queries: false,
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
+            max_possible_loops: None,
         };
         let eval = |chains| {
             CiGateReport::evaluate(
@@ -1975,6 +2061,7 @@ pub(crate) mod tests {
                 allow_zero_queries: false,
                 max_unbounded_rows: 0,
                 block_unsafe_ddl: false,
+                max_possible_loops: None,
             },
             vec!["t".into()],
             Some(0),
@@ -2013,6 +2100,7 @@ pub(crate) mod tests {
             allow_zero_queries: false,
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
+            max_possible_loops: None,
         };
         let r = CiGateReport::evaluate(
             sample_audit(vec![sample_chain()]),
@@ -2040,6 +2128,7 @@ pub(crate) mod tests {
                 allow_zero_queries: false,
                 max_unbounded_rows: 0,
                 block_unsafe_ddl: false,
+                max_possible_loops: None,
             },
             vec!["t".into()],
             Some(0),
@@ -2074,6 +2163,7 @@ pub(crate) mod tests {
                 allow_zero_queries: false,
                 max_unbounded_rows: 0,
                 block_unsafe_ddl: false,
+                max_possible_loops: None,
             },
             vec!["pytest".into()],
             Some(0),
@@ -2114,6 +2204,7 @@ pub(crate) mod tests {
             allow_zero_queries: false,
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
+            max_possible_loops: None,
         };
         CiGateReport::evaluate(audit, policy, vec!["t".into()], Some(0), "x".into(), SafetyFindings::default())
     }
@@ -2182,5 +2273,47 @@ pub(crate) mod tests {
         assert_eq!(expected.2, EXIT_POLICY_VIOLATION);
         assert_eq!(run(99999.0, Some("a.py:1")), expected);
         assert!(!expected.0.contains("db_time") && !expected.0.contains("origin"), "{}", expected.0);
+    }
+
+    #[test]
+    fn possible_loops_fail_the_gate_only_on_request() {
+        let entry = |shape: &str| PossibleLoop {
+            sql: "SELECT * FROM users WHERE id = ? AND note = '<b>'".into(),
+            shape: shape.into(),
+            longest: 12,
+            loops: 2,
+            executions: 20,
+            origin: None,
+        };
+        let chain = sample_chain();
+        let safety = SafetyFindings {
+            // The first one is the child query of the chain.
+            possible_loops: vec![entry(&chain.child_shape), entry("select * from users where id = ?")],
+            possible_loops_total: 2,
+            ..SafetyFindings::default()
+        };
+        let eval = |max_possible_loops| {
+            let policy = CiPolicy {
+                max_n1_chains: 100,
+                max_eliminated_queries: None,
+                max_amplification: None,
+                allow_zero_queries: false,
+                max_unbounded_rows: 0,
+                block_unsafe_ddl: false,
+                max_possible_loops,
+            };
+            CiGateReport::evaluate(sample_audit(vec![chain.clone()]), policy, vec!["t".into()], Some(0), "x".into(), safety.clone())
+        };
+        for (limit, exit_code) in [(None, 0), (Some(1), 0), (Some(0), EXIT_POLICY_VIOLATION)] {
+            let r = eval(limit);
+            assert_eq!((r.exit_code, r.safety.possible_loops_total), (exit_code, 1), "{limit:?}");
+            let xml = render_ci_junit(&r);
+            assert_eq!(xml.contains("12 queries in a row, 2 loops"), exit_code != 0, "{xml}");
+            for out in [render_ci_markdown(&r), render_audit_html(&r.audit, Some(&r))] {
+                assert_eq!(out.matches("12 queries in a row, 2 loops").count(), 1, "{out}");
+                assert_eq!(out.contains("did not fail this run"), limit.is_none(), "{out}");
+            }
+        }
+        assert_eq!(eval(Some(0)).verdict, "FAIL: possible loop policy violation");
     }
 }

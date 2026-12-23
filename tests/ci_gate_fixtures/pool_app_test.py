@@ -203,6 +203,58 @@ def single(s: Any) -> None:
         pool.run(1, BOOKS, author)
 
 
+def _loop(s: Any, sql: str, each: Any = lambda conn, author: None) -> None:
+    pool = Pool(s, 1)
+    pool.conns[0].execute("CREATE TEMP TABLE seen (id int)")
+    for (author,) in pool.run(1, "SELECT id FROM authors ORDER BY id LIMIT 9"):
+        pool.run(1, sql, author)
+        each(pool.conns[0], author)
+
+
+def locking(s: Any) -> None:
+    _loop(s, BOOKS + " FOR UPDATE")
+
+
+def locking_no_key(s: Any) -> None:
+    _loop(s, BOOKS + " FOR NO KEY UPDATE")
+
+
+def volatile(s: Any) -> None:
+    _loop(s, "SELECT id, random() FROM books WHERE author_id = %s")
+
+
+def saving(s: Any) -> None:
+    """Each pass saves something."""
+    _loop(s, BOOKS, lambda conn, author: conn.execute("INSERT INTO seen VALUES (%s)", [author]))
+
+
+def committing(s: Any) -> None:
+    """Each pass has its own transaction."""
+
+    def each(conn: Any, author: int) -> None:
+        with conn.transaction():
+            conn.execute("UPDATE seen SET id = id")
+
+    _loop(s, BOOKS, each)
+
+
+def no_parent(s: Any) -> None:
+    """The ids do not come from the database."""
+    pool = Pool(s, 1)
+    for author in range(1, 10):
+        pool.run(1, BOOKS, author)
+
+
+def no_parent_tests(s: Any) -> None:
+    """Three tests with four lookups each, rolled back in between."""
+    pool = Pool(s, 1)
+    for author in range(1, 13):
+        pool.run(1, BOOKS, author)
+        if author % 4 == 0:
+            pool.conns[0].execute("BEGIN")
+            pool.conns[0].execute("ROLLBACK")
+
+
 def eager(s: Any) -> None:
     pool = Pool(s, 4)
     ids = [r[0] for r in pool.run(1, "SELECT id FROM authors ORDER BY id LIMIT 9")]

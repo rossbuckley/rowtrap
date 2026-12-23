@@ -417,13 +417,49 @@ fn global_ast_shards() -> &'static [RwLock<AstCacheShard>; AST_CACHE_SHARDS] {
     })
 }
 
+/// What an analysis is used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usage {
+    /// The query may be rewritten, or answered from rows that were fetched earlier.
+    Rewrite,
+    /// Queries are only counted. `SELECT ... FOR UPDATE` and `SELECT random(), ...` must never be
+    /// rewritten, but a loop of them is an N+1 like any other.
+    Watch,
+}
+
+impl Usage {
+    /// Keeps the two apart in the shared cache.
+    fn cache_key(self, hash: u64) -> u64 {
+        match self {
+            Self::Rewrite => hash,
+            Self::Watch => !hash,
+        }
+    }
+}
+
+/// Rows that were fetched earlier are stale after any of these, but a loop that saves something for
+/// every row, or runs each step in a transaction of its own, is still one loop. A `ROLLBACK` does end
+/// it: it is what separates two tests.
+fn continues_a_loop(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+            | Statement::StartTransaction { .. }
+            | Statement::Commit { .. }
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+    )
+}
+
 /// Process-global sharded memoized AST cache (4,096 templates across 16 RwLock shards)
 /// ensuring `sqlparser` runs at most once per distinct SQL template across the proxy's lifetime.
-pub fn analyze_sql_cached(sql: &str) -> Arc<StatementAnalysis> {
+pub fn analyze_sql_cached(sql: &str, usage: Usage) -> Arc<StatementAnalysis> {
     let shards = global_ast_shards();
 
     let trimmed = sql.trim();
-    let h = fast_hash64(trimmed);
+    let h = usage.cache_key(fast_hash64(trimmed));
     let shard = &shards[(h as usize) & (AST_CACHE_SHARDS - 1)];
 
     if let Ok(guard) = shard.read() {
@@ -434,7 +470,7 @@ pub fn analyze_sql_cached(sql: &str) -> Arc<StatementAnalysis> {
         }
     }
 
-    let computed = Arc::new(analyze_sql(trimmed));
+    let computed = Arc::new(analyze_sql_for(trimmed, usage));
     if trimmed.len() <= 8192 {
         if let Ok(mut guard) = shard.write() {
             if guard.entries.len() >= SHARD_CAPACITY && !guard.entries.contains_key(&h) {
@@ -451,12 +487,12 @@ pub fn analyze_sql_cached(sql: &str) -> Arc<StatementAnalysis> {
 /// Zero-allocation normalized template lookup for Simple Queries with a single `col = <int_literal>`
 /// predicate (e.g., `SELECT ... FROM products WHERE id = 1042`). Shares the exact `$1` cache entry
 /// in `GLOBAL_CACHE`, so `sqlparser` runs ONCE per Simple Query template across all distinct integer keys!
-pub fn try_lookup_simple_eq_int_cached(sql: &str) -> Option<(Arc<StatementAnalysis>, i64)> {
+pub fn try_lookup_simple_eq_int_cached(sql: &str, usage: Usage) -> Option<(Arc<StatementAnalysis>, i64)> {
     let trimmed = sql.trim();
     let (lit_start, lit_end, int_val) = scan_single_eq_int_literal(trimmed)?;
     let prefix = &trimmed[..lit_start];
     let suffix = &trimmed[lit_end..];
-    let norm_h = fast_hash64_3(prefix, "$1", suffix);
+    let norm_h = usage.cache_key(fast_hash64_3(prefix, "$1", suffix));
 
     let shards = global_ast_shards();
     let shard = &shards[(norm_h as usize) & (AST_CACHE_SHARDS - 1)];
@@ -479,7 +515,7 @@ pub fn try_lookup_simple_eq_int_cached(sql: &str) -> Option<(Arc<StatementAnalys
     norm_sql.push_str("$1");
     norm_sql.push_str(suffix);
 
-    let computed = Arc::new(analyze_sql(&norm_sql));
+    let computed = Arc::new(analyze_sql_for(&norm_sql, usage));
     if norm_sql.len() <= 8192 {
         if let Ok(mut guard) = shard.write() {
             if guard.entries.len() >= SHARD_CAPACITY && !guard.entries.contains_key(&norm_h) {
@@ -564,6 +600,10 @@ fn fast_hash64_3(a: &str, b: &str, c: &str) -> u64 {
 
 /// Analyzes an arbitrary SQL string through STRIDE's Fail-Closed AST Purity Gate.
 pub fn analyze_sql(sql: &str) -> StatementAnalysis {
+    analyze_sql_for(sql, Usage::Rewrite)
+}
+
+pub fn analyze_sql_for(sql: &str, usage: Usage) -> StatementAnalysis {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return StatementAnalysis::FailClosed {
@@ -577,7 +617,16 @@ pub fn analyze_sql(sql: &str) -> StatementAnalysis {
     let (raw_mutates_session, plan_hygiene) = classify_sql_control_effects(trimmed);
 
     let dialect = PostgreSqlDialect {};
-    let mut statements = match Parser::parse_sql(&dialect, trimmed) {
+    let parsed = Parser::parse_sql(&dialect, trimmed);
+    // The parser doesn't know the two weaker row locks.
+    let parsed = match parsed {
+        Err(_) if usage == Usage::Watch && trimmed.contains(" KEY ") => Parser::parse_sql(
+            &dialect,
+            &trimmed.replace(" FOR NO KEY UPDATE", " FOR UPDATE").replace(" FOR KEY SHARE", " FOR SHARE"),
+        ),
+        parsed => parsed,
+    };
+    let mut statements = match parsed {
         Ok(stmts) => stmts,
         Err(_) => {
             return StatementAnalysis::FailClosed {
@@ -611,14 +660,17 @@ pub fn analyze_sql(sql: &str) -> StatementAnalysis {
             );
         return StatementAnalysis::FailClosed {
             reason: FailClosedReason::NonSelectStatement,
-            invalidate_buffer: true,
+            invalidate_buffer: usage == Usage::Rewrite || !continues_a_loop(&stmt),
             mutates_session_state: ast_mutates_session,
             plan_hygiene,
         };
     };
 
     // Walk entire Query AST (including CTEs, subqueries, expressions, locks).
-    let mut visitor = PurityVisitor::default();
+    let mut visitor = PurityVisitor {
+        may_lock: usage == Usage::Watch,
+        ..PurityVisitor::default()
+    };
     let _ = query.visit(&mut visitor);
     let mutates_session = raw_mutates_session || visitor.mutates_session_state;
 
@@ -646,7 +698,7 @@ pub fn analyze_sql(sql: &str) -> StatementAnalysis {
             plan_hygiene: PlanHygieneAction::None,
         };
     }
-    if let Some(fn_name) = visitor.volatile_fn {
+    if let Some(fn_name) = visitor.volatile_fn.filter(|_| usage == Usage::Rewrite) {
         return StatementAnalysis::FailClosed {
             reason: FailClosedReason::VolatileFunction(fn_name),
             invalidate_buffer: true,
@@ -951,6 +1003,8 @@ impl AnalyzedSelect {
 #[derive(Default)]
 struct PurityVisitor {
     stmt_depth: usize,
+    /// Row locks are no reason to refuse the query.
+    may_lock: bool,
     has_mutation: bool,
     has_lock: bool,
     has_into: bool,
@@ -973,7 +1027,7 @@ impl Visitor for PurityVisitor {
     }
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
-        if !query.locks.is_empty() {
+        if !query.locks.is_empty() && !self.may_lock {
             self.has_lock = true;
             return ControlFlow::Break(());
         }
@@ -1446,19 +1500,15 @@ mod tests {
     #[test]
     fn test_global_memoized_ast_cache_identity() {
         let sql = "SELECT * FROM order_items WHERE order_id = $1 ORDER BY id";
-        let a1 = analyze_sql_cached(sql);
-        let a2 = analyze_sql_cached(sql);
+        let a1 = analyze_sql_cached(sql, Usage::Rewrite);
+        let a2 = analyze_sql_cached(sql, Usage::Rewrite);
         assert!(Arc::ptr_eq(&a1, &a2), "memoized cache must return identical Arc pointer");
         assert_eq!(a1.primary_table(), "order_items");
 
         // Simple Queries with distinct integer literals share the exact same $1 template Arc!
-        let (s1, v1) = try_lookup_simple_eq_int_cached(
-            "SELECT * FROM order_items WHERE order_id = 1001 ORDER BY id",
-        )
+        let (s1, v1) = try_lookup_simple_eq_int_cached("SELECT * FROM order_items WHERE order_id = 1001 ORDER BY id", Usage::Rewrite)
         .expect("normalized simple int");
-        let (s2, v2) = try_lookup_simple_eq_int_cached(
-            "SELECT * FROM order_items WHERE order_id = 998877 ORDER BY id",
-        )
+        let (s2, v2) = try_lookup_simple_eq_int_cached("SELECT * FROM order_items WHERE order_id = 998877 ORDER BY id", Usage::Rewrite)
         .expect("normalized simple int");
         assert_eq!(v1, 1001);
         assert_eq!(v2, 998877);
@@ -1752,5 +1802,47 @@ mod tests {
             analyze_sql("DEALLOCATE PREPARE \"MyStmt_2\";").plan_hygiene(),
             &PlanHygieneAction::DeallocateOne("MyStmt_2".to_owned())
         );
+    }
+
+    #[test]
+    fn locks_and_volatile_functions_only_stop_rewrites() {
+        for sql in [
+            "SELECT * FROM items WHERE order_id = $1 FOR UPDATE",
+            "SELECT * FROM items WHERE order_id = $1 FOR NO KEY UPDATE SKIP LOCKED",
+            "SELECT id, random() FROM items WHERE order_id = $1",
+            "SELECT id, pg_sleep(0.1) FROM items WHERE order_id = $1",
+        ] {
+            let slots = |usage| match analyze_sql_cached(sql, usage).as_ref() {
+                StatementAnalysis::Eligible(a) => a.slots.len(),
+                _ => 0,
+            };
+            // In both orders: the cache must keep them apart.
+            assert_eq!([slots(Usage::Rewrite), slots(Usage::Watch), slots(Usage::Rewrite)], [0, 1, 0], "{sql}");
+        }
+        for sql in [
+            "SELECT set_config('app.tenant', '7', false) FROM items WHERE order_id = $1",
+            "WITH d AS (DELETE FROM items RETURNING *) SELECT * FROM d WHERE order_id = $1",
+            "SELECT * INTO copy FROM items WHERE order_id = $1",
+        ] {
+            let analysis = analyze_sql_for(sql, Usage::Watch);
+            assert!(matches!(analysis, StatementAnalysis::FailClosed { .. }), "{sql}: {analysis:?}");
+        }
+    }
+
+    #[test]
+    fn a_write_ends_a_loop_only_for_the_proxy() {
+        let ends = |sql: &str, usage| match analyze_sql_for(sql, usage) {
+            StatementAnalysis::FailClosed { invalidate_buffer, .. } => invalidate_buffer,
+            other => panic!("{sql}: {other:?}"),
+        };
+        for sql in [
+            "INSERT INTO t (a) VALUES ($1) RETURNING id", "UPDATE t SET a = 1 WHERE id = $1", "DELETE FROM t WHERE id = $1",
+            "BEGIN", "START TRANSACTION", "COMMIT", "SAVEPOINT s1", "RELEASE SAVEPOINT s1",
+        ] {
+            assert_eq!([ends(sql, Usage::Rewrite), ends(sql, Usage::Watch)], [true, false], "{sql}");
+        }
+        for sql in ["ROLLBACK", "ROLLBACK TO SAVEPOINT s1", "TRUNCATE t", "CREATE TABLE t (a int)", "ALTER TABLE t ADD COLUMN b int"] {
+            assert_eq!([ends(sql, Usage::Rewrite), ends(sql, Usage::Watch)], [true, true], "{sql}");
+        }
     }
 }

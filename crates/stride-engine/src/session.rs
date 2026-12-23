@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bytes::{Buf, Bytes, BytesMut};
 use stride_ast::{
     AnalyzedSelect, CandidateSlot, MAX_INLINE_LIMIT, PlanHygieneAction, SlotBinding,
-    StatementAnalysis, analyze_sql_cached, try_lookup_simple_eq_int_cached,
+    FailClosedReason, StatementAnalysis, Usage, analyze_sql_cached, try_lookup_simple_eq_int_cached,
 };
 use stride_wire::{
     CompactKey, FrontendMsg, KeyFamily, MAX_CANDIDATE_KEY_BYTES, PgStream, RawFrame,
@@ -150,6 +150,8 @@ pub struct ConnectionSession {
     write_buf: BytesMut,
     tx_status: u8,
     last_turn_completed_at: Option<Instant>,
+    /// Something was written since the last new list of rows.
+    written: bool,
     unnamed_stmt: Option<Arc<TrackedStatement>>,
     statements: HashMap<String, Arc<TrackedStatement>>,
     prepared_batch_stmts: HashSet<Arc<str>>,
@@ -282,6 +284,7 @@ pub async fn handle_client_connection(
         write_buf: BytesMut::with_capacity(16 * 1024),
         tx_status,
         last_turn_completed_at: None,
+        written: false,
         unnamed_stmt: None,
         statements: HashMap::with_capacity(32),
         prepared_batch_stmts: HashSet::with_capacity(16),
@@ -718,7 +721,7 @@ impl ConnectionSession {
         if self.client_buf.len() >= 12
             && &self.client_buf[..12] == b"D\x00\x00\x00\x06S\x00S\x00\x00\x00\x04"
         {
-            let analysis = analyze_sql_cached(query_str);
+            let analysis = analyze_sql_cached(query_str, self.usage());
             if let StatementAnalysis::Eligible(el) = analysis.as_ref() {
                 if let Some(dmeta) = self.describe_cache.get(&el.sql_hash).cloned() {
                     let oids_ok = match num_oids {
@@ -844,7 +847,7 @@ impl ConnectionSession {
         let t_ast = if sample { Some(Instant::now()) } else { None };
         let analysis = match &self.unnamed_stmt {
             Some(st) if st.sql_arc.as_ref() == query_str => st.analysis.clone(),
-            _ => analyze_sql_cached(query_str),
+            _ => analyze_sql_cached(query_str, self.usage()),
         };
         if let Some(t) = t_ast {
             self.telemetry
@@ -1277,6 +1280,34 @@ impl ConnectionSession {
         }
     }
 
+    /// Watch mode: earlier results are stale after a write, except that a loop which writes on every
+    /// pass goes on with the keys it has not looked up yet.
+    fn note_write(&mut self) {
+        self.written = self.micro_buffer.keep_awaited() > 0;
+        if !self.written {
+            self.detector.close_all_open_windows();
+        }
+    }
+
+    /// A new list of rows that is read after a write has nothing to do with keys from before it.
+    fn close_loops_before_write(&mut self, linked: bool, rows: usize) {
+        if self.written && !linked && rows > 1 {
+            self.written = false;
+            self.micro_buffer.clear();
+            self.detector.close_all_open_windows();
+        }
+    }
+
+    /// `ci-gate` only counts queries. `audit` also says what the proxy would save, so it has to
+    /// leave out what the proxy may not touch.
+    fn usage(&self) -> Usage {
+        if self.config.mode == ProxyMode::Audit && self.config.safety.is_some() {
+            Usage::Watch
+        } else {
+            Usage::Rewrite
+        }
+    }
+
     #[inline]
     fn speculation_permitted(&self) -> bool {
         if self.passthrough_active {
@@ -1428,7 +1459,7 @@ impl ConnectionSession {
         }
 
         let t_ast = if sample { Some(Instant::now()) } else { None };
-        let Some((analysis, int_val)) = try_lookup_simple_eq_int_cached(sql) else {
+        let Some((analysis, int_val)) = try_lookup_simple_eq_int_cached(sql, self.usage()) else {
             return Ok(false);
         };
         if let Some(t) = t_ast {
@@ -1632,9 +1663,9 @@ impl ConnectionSession {
             }
             None => sql,
         };
-        let (analysis, norm_int_opt) = match try_lookup_simple_eq_int_cached(sql) {
+        let (analysis, norm_int_opt) = match try_lookup_simple_eq_int_cached(sql, self.usage()) {
             Some((a, v)) => (a, Some(v)),
-            None => (analyze_sql_cached(sql), None),
+            None => (analyze_sql_cached(sql, self.usage()), None),
         };
         self.telemetry
             .stage_ast_analyze_ns
@@ -1655,6 +1686,9 @@ impl ConnectionSession {
                     *mutates_session_state,
                     plan_hygiene,
                 );
+                if is_write_in_loop(&analysis) {
+                    self.note_write();
+                }
                 let sql_arc: Arc<str> = Arc::from(sql);
                 let capture = self.audit_can_track_rows(sql, *mutates_session_state);
                 self.execute_passthrough_simple(raw_frame, &sql_arc, "", capture, None)
@@ -2156,6 +2190,7 @@ impl ConnectionSession {
                     }
                 });
                 if capture_lineage && !captured_rows.is_empty() {
+                    self.close_loops_before_write(link.is_some(), captured_rows.len());
                     self.detector.record_result_rows(
                         origin_sql,
                         primary_table,
@@ -2222,7 +2257,7 @@ impl ConnectionSession {
             {
                 if stmt_name == desc_name {
                     let t_ast = Instant::now();
-                    let analysis = analyze_sql_cached(query);
+                    let analysis = analyze_sql_cached(query, self.usage());
                     self.telemetry
                         .stage_ast_analyze_ns
                         .fetch_add(t_ast.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2340,7 +2375,7 @@ impl ConnectionSession {
             {
                 let split = self.split_comments(query);
                 let clean = split.as_ref().map_or(query.as_str(), |(clean, _)| clean);
-                let analysis = analyze_sql_cached(clean);
+                let analysis = analyze_sql_cached(clean, self.usage());
                 let (label_sql, cached_rd): (Arc<str>, _) = match analysis.as_ref() {
                     StatementAnalysis::Eligible(el) => {
                         let rd = if describe_stmt_idx.is_some() {
@@ -2427,6 +2462,9 @@ impl ConnectionSession {
                     *mutates_session_state,
                     plan_hygiene,
                 );
+                if is_write_in_loop(&tracked_stmt.analysis) {
+                    self.note_write();
+                }
                 let capture =
                     self.audit_can_track_rows(&tracked_stmt.label_sql, *mutates_session_state);
                 self.passthrough_extended_single_counted(&pipeline, capture, None)
@@ -3113,6 +3151,7 @@ impl ConnectionSession {
                     }
                 });
                 if capture_lineage && !captured_rows.is_empty() {
+                    self.close_loops_before_write(link.is_some(), captured_rows.len());
                     self.detector.record_result_rows(
                         &origin_sql,
                         &primary_table,
@@ -3165,6 +3204,7 @@ impl ConnectionSession {
         let mut expected_flush_completions = 0usize;
         let mut should_invalidate = false;
         let mut mutates_session = false;
+        let mut wrote = false;
         let mut combined_hygiene = PlanHygieneAction::None;
         let mut pending_describe_stmts: VecDeque<String> = VecDeque::new();
 
@@ -3177,7 +3217,8 @@ impl ConnectionSession {
                 } => {
                     let split = self.split_comments(query);
                     let clean = split.as_ref().map_or(query.as_str(), |(clean, _)| clean);
-                    let analysis = analyze_sql_cached(clean);
+                    let analysis = analyze_sql_cached(clean, self.usage());
+                    wrote |= is_write_in_loop(&analysis);
                     if let StatementAnalysis::FailClosed {
                         invalidate_buffer,
                         mutates_session_state,
@@ -3227,6 +3268,7 @@ impl ConnectionSession {
                 }
                 FrontendMsg::Bind { stmt_name, .. } => {
                     if let Some(st) = self.get_stmt(stmt_name) {
+                        wrote |= is_write_in_loop(&st.analysis);
                         if let StatementAnalysis::FailClosed {
                             invalidate_buffer,
                             mutates_session_state,
@@ -3314,6 +3356,9 @@ impl ConnectionSession {
             self.telemetry
                 .fail_closed_total
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if wrote {
+            self.note_write();
         }
         if execute_count > 0 {
             self.telemetry
@@ -4438,6 +4483,14 @@ struct FastHitReply<'a> {
     sample: bool,
 }
 
+/// A statement that `Usage::Watch` lets a loop contain, although it makes earlier results stale.
+fn is_write_in_loop(analysis: &StatementAnalysis) -> bool {
+    matches!(
+        analysis,
+        StatementAnalysis::FailClosed { reason: FailClosedReason::NonSelectStatement, invalidate_buffer: false, .. }
+    )
+}
+
 /// A SELECT the purity gate refuses to rewrite (for example because the SQL parser cannot read it)
 /// can still be the parent of an N+1. Audit mode never rewrites queries or serves cached rows, so
 /// it may track that result set. The active proxy stays strictly fail-closed.
@@ -4464,7 +4517,7 @@ mod tests {
     /// Feeds the unparseable parent's rows to the detector exactly when the session would in
     /// `mode`, then runs three child lookups. Returns the parents of the planned batches.
     fn chains_below_union_parent(mode: ProxyMode) -> Vec<(String, String)> {
-        let analysis = analyze_sql_cached(UNION_PARENT);
+        let analysis = analyze_sql_cached(UNION_PARENT, Usage::Rewrite);
         assert!(
             matches!(analysis.as_ref(), StatementAnalysis::FailClosed { .. }),
             "parent must be one the purity gate rejects: {analysis:?}"

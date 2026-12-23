@@ -171,6 +171,33 @@ def test_pooled_n1_is_found() -> None:
     )
 
 
+def test_loops_that_do_more_than_read() -> None:
+    finds(
+        ("a loop that locks rows", "locking", AUTHORS, 9),
+        ("a loop that locks rows without their keys", "locking_no_key", AUTHORS, 9),
+        ("a loop that calls a volatile function", "volatile", AUTHORS, 9),
+        ("a loop that writes on every pass", "saving", AUTHORS, 9),
+        ("a loop with a transaction in every pass", "committing", AUTHORS, 9),
+    )
+    # The proxy may not touch the first two, so `audit` does not promise to save them.
+    for scenario in ("locking", "volatile"):
+        report, _ = audit(scenario)
+        check(f"audit promises nothing for: {scenario}", report["queries_eliminated"] == 0, report["chains"])
+
+
+def test_possible_loops() -> None:
+    run, strict, tests, proven = RUNNERS.map(
+        lambda c: gate(c[0], flags=c[1], comments="sqlcommenter"),
+        [("no_parent", ()), ("no_parent", ("--max-possible-loops", "0")), ("no_parent_tests", ("--max-possible-loops", "0")), ("single", ("--max-possible-loops", "0"))],
+    )
+    loops = run.report["safety"]["possible_loops"]
+    check("a loop without a parent query is listed and does not fail", run.code == 0 and [(l["longest"], l["origin"]) for l in loops] == [(9, ORIGINS["sqlcommenter"])], (loops, run.log))
+    check("it is in the terminal and in the Markdown", all("9 queries in a row" in text for text in (run.log, run.markdown)), run.log)
+    check("--max-possible-loops 0 fails it", strict.code == 2 and "possible loop" in strict.report["verdict"], strict.log)
+    check("lookups in separate tests are no loop", tests.code == 0 and tests.report["safety"]["possible_loops"] == [], tests.log)
+    check("a proven N+1 is not listed twice", proven.keys == [AUTHORS] and proven.report["safety"]["possible_loops"] == [], proven.log)
+
+
 def test_no_false_positives() -> None:
     passes(
         ("two parallel workers with the same small ids", "workers"),

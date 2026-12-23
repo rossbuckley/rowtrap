@@ -25,8 +25,8 @@ use tracing::{error, info, warn};
 
 use crate::baseline::{Baseline, BaselineReport};
 use crate::report::{
-    AuditReport, CiGateReport, CiPolicy, CostAssumptions, TAP_BYPASSED_HELP, new_table_note, render_audit_html,
-    render_ci_junit, render_ci_markdown,
+    AuditReport, CiGateReport, CiPolicy, CostAssumptions, TAP_BYPASSED_HELP, counted, loop_line, loops_note,
+    new_table_note, render_audit_html, render_ci_junit, render_ci_markdown,
 };
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -329,6 +329,12 @@ struct CiGateArgs {
     /// CONCURRENTLY, FOREIGN KEY/CHECK without NOT VALID, ALTER COLUMN ... TYPE
     #[arg(long, default_value_t = false)]
     block_unsafe_ddl: bool,
+
+    /// Fail if more queries than this repeat with different values without an earlier result that
+    /// the values came from. By default they are only listed, because a test that loads several
+    /// records one by one looks the same
+    #[arg(long, value_name = "N")]
+    max_possible_loops: Option<u64>,
 
     /// Ignore the N+1 chains and unbounded SELECTs listed in this file, and fail on every other one.
     /// Migration locks are never ignored
@@ -1231,6 +1237,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     let safety = SafetyLog::new(SafetyPolicy {
         max_unbounded_rows: args.max_unbounded_rows,
         block_unsafe_ddl: args.block_unsafe_ddl,
+        find_loops: true,
         redact_literals: !args.report.show_sql_literals,
     });
     let server = match start_server(
@@ -1348,6 +1355,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             allow_zero_queries: args.allow_zero_queries,
             max_unbounded_rows: args.max_unbounded_rows,
             block_unsafe_ddl: args.block_unsafe_ddl,
+            max_possible_loops: args.max_possible_loops,
         },
         args.command.clone(),
         test_exit_code,
@@ -1450,6 +1458,14 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     }
     for d in report.safety.unsafe_ddl.iter().take(5) {
         eprintln!("  - {}: {} ({})", d.rule.title(), d.sql, d.lock_risk);
+    }
+    let loops = &report.safety.possible_loops;
+    if !loops.is_empty() {
+        eprintln!("  - {}: {}", counted(report.safety.possible_loops_total, "possible loop"), loops_note(&report.policy, report.safety.possible_loops_total));
+    }
+    for l in loops.iter().take(5) {
+        let origin = l.origin.as_ref().map(|o| format!(" (called from {})", o.label()));
+        eprintln!("    {}: {}{}", loop_line(l), l.sql, origin.unwrap_or_default());
     }
     let waste = report.audit.waste_summary();
     if !waste.is_empty() {

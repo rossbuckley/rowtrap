@@ -5,13 +5,16 @@
 //! its own, and is only attached when the gate asks for it: the active proxy never creates one.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use bytes::{Buf, Bytes, BytesMut};
 use serde::Serialize;
 use stride_ast::fast_hash64;
 use stride_wire::{FrontendMsg, RawFrame, WireObserver, parse_error_sqlstate};
 
+use crate::loops::{LoopTracker, PossibleLoop};
 use crate::origin::{Origin, OriginTally, split_comments};
 use crate::redact::redact_sql;
 use crate::shape::sql_shape;
@@ -67,6 +70,8 @@ pub struct SafetyPolicy {
     /// Flag a `SELECT` without a row limit once it returns this many rows (`0` disables).
     pub max_unbounded_rows: u64,
     pub block_unsafe_ddl: bool,
+    /// List queries that repeat with different values.
+    pub find_loops: bool,
     /// Record SQL without its literal values.
     pub redact_literals: bool,
 }
@@ -161,9 +166,13 @@ pub struct SafetyFindings {
     /// Statements that match a rule but only lock a table created earlier in this run, which the
     /// deployed application cannot be using yet. Reported so that a clean result is never misread.
     pub ddl_on_new_tables: u64,
+    /// Loops without a parent query, including those that turned out to be part of an N+1 chain:
+    /// the report removes them.
+    pub possible_loops: Vec<PossibleLoop>,
     /// Distinct findings seen, including any beyond [`MAX_FINDINGS`] that are not listed.
     pub unbounded_selects_total: u64,
     pub unsafe_ddl_total: u64,
+    pub possible_loops_total: u64,
 }
 
 impl SafetyFindings {
@@ -172,6 +181,7 @@ impl SafetyFindings {
         [
             (self.unbounded_selects.len(), self.unbounded_selects_total, "unbounded SELECTs"),
             (self.unsafe_ddl.len(), self.unsafe_ddl_total, "unsafe migration statements"),
+            (self.possible_loops.len(), self.possible_loops_total, "possible loops"),
         ]
         .into_iter()
         .filter(|(listed, total, _)| *total > *listed as u64)
@@ -196,6 +206,9 @@ struct LogState {
     select_index: HashMap<u64, Option<usize>>,
     /// For each listed `SELECT`, in the same order.
     select_origins: Vec<OriginTally>,
+    /// Shape -> position in the list (`None` once the list is full), and the origins of each.
+    loop_index: HashMap<Arc<str>, Option<usize>>,
+    loop_origins: Vec<OriginTally>,
     ddl_seen: HashSet<(DdlRule, u64)>,
     /// Committed by any connection of the run.
     relations: RunRelations,
@@ -260,9 +273,9 @@ impl SafetyLog {
         })
     }
 
-    /// `None` when both checks are off, so nothing is attached at all.
+    /// `None` when all checks are off, so nothing is attached at all.
     pub fn observer(self: &Arc<Self>) -> Option<Box<dyn WireObserver>> {
-        (self.policy.max_unbounded_rows > 0 || self.policy.block_unsafe_ddl)
+        (self.policy.max_unbounded_rows > 0 || self.policy.block_unsafe_ddl || self.policy.find_loops)
             .then(|| Box::new(SafetyInspector::new(self.clone())) as Box<dyn WireObserver>)
     }
 
@@ -275,10 +288,14 @@ impl SafetyLog {
                 let mut findings = SafetyFindings {
                     unbounded_selects_total: s.select_index.len() as u64,
                     unsafe_ddl_total: s.ddl_seen.len() as u64,
+                    possible_loops_total: s.loop_index.len() as u64,
                     ..s.findings.clone()
                 };
                 for (select, origins) in findings.unbounded_selects.iter_mut().zip(&s.select_origins) {
                     select.origin = origins.most_common().cloned();
+                }
+                for (found, origins) in findings.possible_loops.iter_mut().zip(&s.loop_origins) {
+                    found.origin = origins.most_common().cloned();
                 }
                 findings
             })
@@ -286,6 +303,9 @@ impl SafetyLog {
         findings
             .unbounded_selects
             .sort_by(|a, b| b.max_rows.cmp(&a.max_rows).then_with(|| a.sql.cmp(&b.sql)));
+        findings
+            .possible_loops
+            .sort_by(|a, b| b.longest.cmp(&a.longest).then_with(|| a.sql.cmp(&b.sql)));
         findings
     }
 
@@ -328,6 +348,35 @@ impl SafetyLog {
             origins.add(stmt.origin.as_ref());
             state.select_origins.push(origins);
         }
+    }
+
+    fn record_loop(&self, stmt: &Statement, executions: u64) {
+        let (Some(shape), Ok(mut guard)) = (&stmt.loop_shape, self.state.lock()) else {
+            return;
+        };
+        let state = &mut *guard;
+        let next = state.findings.possible_loops.len();
+        let at = *state
+            .loop_index
+            .entry(shape.clone())
+            .or_insert((next < MAX_FINDINGS).then_some(next));
+        let Some(at) = at else { return };
+        if at == next {
+            state.findings.possible_loops.push(PossibleLoop {
+                sql: self.shown(&stmt.sql),
+                shape: shape.to_string(),
+                longest: 0,
+                loops: 0,
+                executions: 0,
+                origin: None,
+            });
+            state.loop_origins.push(OriginTally::default());
+        }
+        let found = &mut state.findings.possible_loops[at];
+        found.longest = found.longest.max(executions);
+        found.loops += 1;
+        found.executions += executions;
+        state.loop_origins[at].add(stmt.origin.as_ref());
     }
 
     /// Makes a connection's committed changes visible to the others.
@@ -588,11 +637,28 @@ fn is_unbounded_select(tokens: &[Token]) -> bool {
         (t.is("limit") && !next.is_some_and(|n| n.is("all") || n.is("null")))
             || (t.is("fetch") && next.is_some_and(|n| n.is("first") || n.is("next")))
     });
-    let introspection = tokens
+    !bounded && !is_introspection(tokens)
+}
+
+fn is_introspection(tokens: &[Token]) -> bool {
+    tokens
         .iter()
         .filter_map(Token::name)
-        .any(|n| CATALOG_NAMES.contains(&n) || MIGRATION_TABLES.contains(&n));
-    !bounded && !introspection
+        .any(|n| CATALOG_NAMES.contains(&n) || MIGRATION_TABLES.contains(&n))
+}
+
+/// A `SELECT` that filters application tables by some value.
+fn is_lookup(tokens: &[Token]) -> bool {
+    let filter = tokens.iter().position(|t| t.is("where"));
+    tokens.first().is_some_and(|t| t.is("select") || t.is("with"))
+        && filter.is_some_and(|at| tokens[at..].contains(&Token::Value))
+        && !["insert", "update", "delete", "merge"].iter().any(|verb| {
+            // `FOR UPDATE` and `FOR NO KEY UPDATE` only lock.
+            tokens.iter().enumerate().any(|(i, t)| {
+                t.is(verb) && !(i > 0 && (tokens[i - 1].is("for") || tokens[i - 1].is("key")))
+            })
+        })
+        && !is_introspection(tokens)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -894,18 +960,21 @@ struct Statement {
     /// Token text with literals removed, so one query with different values is one finding.
     fingerprint: String,
     unbounded_select: bool,
-    /// Only read for an unbounded `SELECT`.
+    /// Set if a loop could be made of this query: it reads the application's tables by a value.
+    loop_shape: Option<Arc<str>>,
+    /// Only read for a `SELECT`.
     origin: Option<Arc<Origin>>,
     ddl: Option<Ddl>,
 }
 
-fn classify(sql: &str) -> Vec<Arc<Statement>> {
+fn classify(sql: &str, find_loops: bool) -> Vec<Arc<Statement>> {
     let statements = lex(sql);
     let is_only_one = statements.len() == 1;
     statements
         .into_iter()
         .map(|(text, tokens)| {
             let unbounded_select = is_unbounded_select(&tokens);
+            let loop_shape = (find_loops && is_lookup(&tokens)).then(|| Arc::from(sql_shape(text)));
             // Some tools put the comment after the final semicolon.
             let commented = if is_only_one { sql } else { text };
             Arc::new(Statement {
@@ -916,7 +985,8 @@ fn classify(sql: &str) -> Vec<Arc<Statement>> {
                     String::new()
                 },
                 unbounded_select,
-                origin: unbounded_select.then(|| split_comments(commented)?.1).flatten(),
+                origin: (unbounded_select || loop_shape.is_some()).then(|| split_comments(commented)?.1).flatten(),
+                loop_shape,
                 ddl: classify_ddl(&tokens).or_else(|| {
                     sets_path_by_function(text, &tokens).then(|| Effect::SearchPath(None).into())
                 }),
@@ -1000,7 +1070,8 @@ fn frame_len(header: &[u8]) -> usize {
 
 enum Pending {
     Simple(VecDeque<Arc<Statement>>),
-    Execute(Option<Arc<Statement>>),
+    /// With a hash of the values it was bound to.
+    Execute(Option<(Arc<Statement>, u64)>),
     Sync,
 }
 
@@ -1009,7 +1080,8 @@ struct SafetyInspector {
     from_client: FrameReader,
     to_client: FrameReader,
     statements: HashMap<String, Arc<Statement>>,
-    portals: HashMap<String, Arc<Statement>>,
+    portals: HashMap<String, (Arc<Statement>, u64)>,
+    loops: LoopTracker<Arc<Statement>>,
     pending: VecDeque<Pending>,
     rows: u64,
     /// The server announced that the current `IF [NOT] EXISTS` statement did nothing.
@@ -1038,6 +1110,7 @@ impl SafetyInspector {
             to_client: FrameReader::default(),
             statements: HashMap::new(),
             portals: HashMap::new(),
+            loops: LoopTracker::default(),
             pending: VecDeque::new(),
             rows: 0,
             skipped: false,
@@ -1064,7 +1137,13 @@ impl SafetyInspector {
         self.path_changed = false;
     }
 
+    fn end_loops(&mut self) {
+        let log = &self.log;
+        self.loops.end_all(|stmt, executions| log.record_loop(&stmt, executions));
+    }
+
     fn roll_back(&mut self) {
+        self.end_loops();
         self.changes.clear();
         self.savepoints.clear();
         if std::mem::take(&mut self.path_changed) {
@@ -1150,11 +1229,11 @@ impl SafetyInspector {
         };
         match msg {
             FrontendMsg::Query { sql } => {
-                self.pending.push_back(Pending::Simple(classify(&sql).into()));
+                self.pending.push_back(Pending::Simple(classify(&sql, self.log.policy.find_loops).into()));
             }
             FrontendMsg::Parse {
                 stmt_name, query, ..
-            } => match classify(&query).into_iter().next() {
+            } => match classify(&query, self.log.policy.find_loops).into_iter().next() {
                 Some(stmt) => {
                     self.statements.insert(stmt_name, stmt);
                 }
@@ -1165,10 +1244,12 @@ impl SafetyInspector {
             FrontendMsg::Bind {
                 portal_name,
                 stmt_name,
+                params,
                 ..
             } => match self.statements.get(&stmt_name) {
                 Some(stmt) => {
-                    self.portals.insert(portal_name, stmt.clone());
+                    let values = if stmt.loop_shape.is_some() { hash_values(&stmt.sql, &params) } else { 0 };
+                    self.portals.insert(portal_name, (stmt.clone(), values));
                 }
                 None => {
                     self.portals.remove(&portal_name);
@@ -1180,7 +1261,7 @@ impl SafetyInspector {
             } => {
                 let stmt = self.portals.get(&portal_name).cloned();
                 // A client-side row cap (cursor paging) bounds the result like a LIMIT does.
-                let paged = max_rows > 0 && stmt.as_ref().is_some_and(|s| s.unbounded_select);
+                let paged = max_rows > 0 && stmt.as_ref().is_some_and(|(s, _)| s.unbounded_select);
                 self.pending
                     .push_back(Pending::Execute(stmt.filter(|_| !paged)));
             }
@@ -1203,7 +1284,10 @@ impl SafetyInspector {
             // CommandComplete, EmptyQueryResponse, PortalSuspended: one statement is finished.
             b'C' | b'I' | b's' => {
                 let done = match self.pending.front_mut() {
-                    Some(Pending::Simple(stmts)) => stmts.pop_front(),
+                    Some(Pending::Simple(stmts)) => stmts.pop_front().map(|s| {
+                        let values = if s.loop_shape.is_some() { hash_values(&s.sql, &[]) } else { 0 };
+                        (s, values)
+                    }),
                     Some(Pending::Execute(_)) => match self.pending.pop_front() {
                         Some(Pending::Execute(stmt)) => stmt,
                         _ => None,
@@ -1212,9 +1296,13 @@ impl SafetyInspector {
                 };
                 let rolls_back_to_savepoint = done
                     .as_ref()
-                    .and_then(|s| s.ddl.as_ref())
+                    .and_then(|(s, _)| s.ddl.as_ref())
                     .is_some_and(|d| matches!(d.effect, Some(Effect::RollbackTo(_))));
-                if let Some(stmt) = done {
+                if let Some((stmt, values)) = done {
+                    // A cursor that is read in parts answers `PortalSuspended` for each.
+                    if tag == b'C' {
+                        self.follow_loops(&stmt, values);
+                    }
                     self.completed(&stmt);
                 }
                 // The server's answer, not the statement: `COMMIT` of a failed transaction
@@ -1266,6 +1354,17 @@ impl SafetyInspector {
         }
     }
 
+    fn follow_loops(&mut self, stmt: &Arc<Statement>, values: u64) {
+        if let Some(shape) = &stmt.loop_shape {
+            let log = &self.log;
+            self.loops.add(shape, stmt.clone(), values, Instant::now(), |stmt, executions| {
+                log.record_loop(&stmt, executions);
+            });
+        } else if matches!(&stmt.ddl, Some(ddl) if !matches!(ddl.effect, Some(Effect::Savepoint(_)))) {
+            self.end_loops();
+        }
+    }
+
     fn completed(&mut self, stmt: &Statement) {
         let policy = self.log.policy;
         if stmt.unbounded_select
@@ -1311,6 +1410,20 @@ impl SafetyInspector {
     }
 }
 
+/// Runs of one query with the same values have the same hash.
+fn hash_values(sql: &str, params: &[Option<Bytes>]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (sql, params).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The client may leave in the middle of a loop.
+impl Drop for SafetyInspector {
+    fn drop(&mut self) {
+        self.end_loops();
+    }
+}
+
 impl WireObserver for SafetyInspector {
     fn on_read(&mut self, bytes: &[u8]) {
         let mut reader = std::mem::take(&mut self.from_client);
@@ -1340,13 +1453,13 @@ mod tests {
     use bytes::BufMut;
 
     fn unbounded(sql: &str) -> bool {
-        let stmts = classify(sql);
+        let stmts = classify(sql, true);
         assert_eq!(stmts.len(), 1, "{sql}");
         stmts[0].unbounded_select
     }
 
     fn rules(sql: &str) -> Vec<DdlRule> {
-        classify(sql)
+        classify(sql, true)
             .iter()
             .filter_map(|s| s.ddl.as_ref())
             .flat_map(|d| d.rules.clone())
@@ -1463,7 +1576,7 @@ mod tests {
             "ALTER TABLE t RENAME TO", "ALTER INDEX", "SET search_path", "SET search_path TO", "SAVEPOINT",
             "ROLLBACK TO", "CREATE INDEX ( ON t", "(", ")))", "--",
         ] {
-            let _ = classify(sql);
+            let _ = classify(sql, true);
         }
     }
 
@@ -1488,6 +1601,7 @@ mod tests {
             let log = SafetyLog::new(SafetyPolicy {
                 max_unbounded_rows,
                 block_unsafe_ddl,
+                find_loops: true,
                 redact_literals: false,
             });
             let tap = log.observer().expect("a check is enabled");
@@ -1891,6 +2005,7 @@ mod tests {
         let policy = |max_unbounded_rows, block_unsafe_ddl| SafetyPolicy {
             max_unbounded_rows,
             block_unsafe_ddl,
+            find_loops: false,
             redact_literals: true,
         };
         assert!(SafetyLog::new(policy(0, false)).observer().is_none());
@@ -1913,5 +2028,63 @@ mod tests {
         assert_eq!((found.len(), found[0].executions), (1, 4));
         assert_eq!(found[0].origin.as_ref().unwrap().label(), "b.py:2");
         assert_eq!(found[0].shape, sql_shape("SELECT * FROM t"));
+    }
+
+    fn loops(w: &mut Wire) -> Vec<(String, u64, u64)> {
+        w.tap = w.log.observer().unwrap();
+        w.log.findings().possible_loops.into_iter().map(|l| (l.shape, l.longest, l.loops)).collect()
+    }
+
+    #[test]
+    fn a_query_repeated_with_other_values_is_a_possible_loop() {
+        let mut w = Wire::new(0, false, 1024);
+        for id in 0..6 {
+            w.query(&format!("SELECT * FROM users WHERE id = {id} FOR UPDATE"), 1, b'I');
+            w.query("INSERT INTO log (a) VALUES (1)", 0, b'I');
+            // Not a lookup, always the same value, and not the application's.
+            w.query("SELECT * FROM users", 1, b'I');
+            w.query("SELECT * FROM flags WHERE id = 1", 1, b'I');
+            w.query(&format!("SELECT relname FROM pg_class WHERE oid = {id}"), 1, b'I');
+        }
+        assert_eq!(loops(&mut w), [("select * from users where id = ? for update".to_owned(), 6, 1)]);
+    }
+
+    #[test]
+    fn the_rollback_between_two_tests_ends_a_loop() {
+        for end in ["ROLLBACK", "ROLLBACK TO SAVEPOINT s", "CREATE TABLE t (a int)"] {
+            let mut w = Wire::new(0, false, 1024);
+            for id in 0..20 {
+                w.query(&format!("SELECT * FROM users WHERE id = {id}"), 1, b'T');
+                if id % 4 == 3 {
+                    w.query(end, 0, b'T');
+                }
+            }
+            assert_eq!(loops(&mut w), [], "{end}");
+        }
+        let mut w = Wire::new(0, false, 1024);
+        for id in 0..20 {
+            w.query("SAVEPOINT s", 0, b'T');
+            w.query(&format!("SELECT * FROM users WHERE id = {id}"), 1, b'T');
+            w.query("RELEASE SAVEPOINT s", 0, b'T');
+        }
+        assert_eq!(loops(&mut w).len(), 1);
+    }
+
+    #[test]
+    fn bound_values_are_compared_and_never_shown() {
+        for same in [false, true] {
+            let mut w = Wire::new(0, false, 3);
+            w.client(b'P', b"s1\0SELECT * FROM users WHERE id = $1\0\0\0");
+            for id in b'0'..b'8' {
+                let id = if same { b'0' } else { id };
+                w.client(b'B', &[&b"\0s1\0\0\0\0\x01\0\0\0\x01"[..], &[id], b"\0\0"].concat());
+                w.client(b'E', b"\0\0\0\0\0");
+                w.client(b'S', b"");
+                w.rows(1);
+                w.server(b'C', b"SELECT 1\0");
+                w.server(b'Z', b"I");
+            }
+            assert_eq!(loops(&mut w).len(), usize::from(!same));
+        }
     }
 }
