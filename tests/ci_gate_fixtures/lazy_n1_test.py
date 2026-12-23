@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CI fixture: lazy-loaded endpoint with an N+1 waterfall (1 parent + 50 child queries).
-Functionally correct (the test passes), but `stride ci-gate --max-n1-chains 0` must block it."""
+Functionally correct (the test passes), but `rowtrap ci-gate --max-n1-chains 0` must block it."""
 
 from __future__ import annotations
 

@@ -196,7 +196,7 @@ func runColdUsers(host, user, pass, db string, port, startUser, numUsers, concur
 		if _, err := renderUserOrdersEndpoint(ctx, c, int64(651+w)); err != nil {
 			return nil, nil, 0, err
 		}
-		if _, err := c.Exec(ctx, "SET application_name = 'stride_go_bench'"); err != nil {
+		if _, err := c.Exec(ctx, "SET application_name = 'rowtrap_go_bench'"); err != nil {
 			return nil, nil, 0, err
 		}
 		conns[w] = c
@@ -280,7 +280,7 @@ func mean(vals []float64) float64 {
 func main() {
 	label := flag.String("label", "BENCHMARK", "")
 	vanillaPort := flag.Int("vanilla-port", 5432, "")
-	stridePort := flag.Int("stride-port", 6432, "")
+	rowtrapPort := flag.Int("rowtrap-port", 6432, "")
 	metricsURL := flag.String("metrics-url", "http://127.0.0.1:9432", "")
 	startUser := flag.Int("start-user", 1, "")
 	numUsers := flag.Int("num-users", 20, "")
@@ -303,7 +303,7 @@ func main() {
 	pass := os.Getenv("PGPASSWORD")
 	db := os.Getenv("PGDATABASE")
 	if db == "" {
-		db = "stride"
+		db = "rowtrap"
 	}
 
 	vBodies, vLats, vWallMs, err := runColdUsers(host, user, pass, db, *vanillaPort, *startUser, *numUsers, *concurrency, *execMode, "")
@@ -311,9 +311,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Vanilla benchmark error: %v\n", err)
 		os.Exit(1)
 	}
-	sBodies, sLats, sWallMs, err := runColdUsers(host, user, pass, db, *stridePort, *startUser, *numUsers, *concurrency, *execMode, *metricsURL)
+	sBodies, sLats, sWallMs, err := runColdUsers(host, user, pass, db, *rowtrapPort, *startUser, *numUsers, *concurrency, *execMode, *metricsURL)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "STRIDE benchmark error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Rowtrap benchmark error: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -373,18 +373,18 @@ func main() {
 	fmt.Printf(" Total Queries (%3d Reqs)   : %d frontend -> %d backend (%d zero-RTT micro-buffer hits)\n",
 		*numUsers, m.FrontendQueriesTotal, m.BackendQueriesTotal, m.MicroBufferHitsTotal)
 	if *concurrency > 1 {
-		fmt.Printf(" Total Wall-Clock & QPS     : Vanilla=%7.1f ms (%6.1f req/s) | STRIDE=%7.1f ms (%7.1f req/s) [%5.2fx throughput]\n",
+		fmt.Printf(" Total Wall-Clock & QPS     : Vanilla=%7.1f ms (%6.1f req/s) | Rowtrap=%7.1f ms (%7.1f req/s) [%5.2fx throughput]\n",
 			vWallMs, vThroughput, sWallMs, sThroughput, spThroughput)
 	}
 	fmt.Printf(" Vanilla Latency (ms)       : mean=%7.2f | p50=%7.2f | p95=%7.2f | p99=%7.2f\n",
 		vMean, vP50, vP95, vP99)
-	fmt.Printf(" STRIDE  Latency (ms)       : mean=%7.2f | p50=%7.2f | p95=%7.2f | p99=%7.2f\n",
+	fmt.Printf(" Rowtrap  Latency (ms)       : mean=%7.2f | p50=%7.2f | p95=%7.2f | p99=%7.2f\n",
 		sMean, sP50, sP95, sP99)
 	fmt.Printf(" Endpoint Speedup           : mean=%6.2fx | p50=%6.2fx | p99=%6.2fx\n",
 		spMean, spP50, spP99)
 	st := m.StageTimingsUs
 	n := float64(*numUsers)
-	fmt.Printf(" STRIDE Hot-Path (us/req)   : decode=%.0f | ast=%.0f | buf=%.0f | lineage=%.0f | pg_io=%.0f | write=%.0f\n",
+	fmt.Printf(" Rowtrap Hot-Path (us/req)   : decode=%.0f | ast=%.0f | buf=%.0f | lineage=%.0f | pg_io=%.0f | write=%.0f\n",
 		st.FrontendDecodeUs/n, st.AstAnalyzeUs/n, st.BufferLookupUs/n, st.LineageIngestUs/n, st.UpstreamExecUs/n, st.FrontendWriteUs/n)
 	fmt.Println("--------------------------------------------------------------------------------")
 

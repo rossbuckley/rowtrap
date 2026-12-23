@@ -1,4 +1,4 @@
-module stride-go-pgx-check
+module rowtrap-go-pgx-check
 
 go 1.23
 

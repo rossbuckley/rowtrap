@@ -1,6 +1,6 @@
-name: "STRIDE N+1 Gate"
+name: "Rowtrap N+1 Gate"
 description: "Fail the PR on N+1 queries, unbounded SELECTs and dangerous migration locks. A passive PostgreSQL gate with no outbound network requests."
-author: "STRIDE Authors"
+author: "Rowtrap Authors"
 branding:
   icon: "database"
   color: "blue"
@@ -10,7 +10,7 @@ inputs:
     description: "PostgreSQL host:port the tests normally use (e.g. 127.0.0.1:5432 or a services: container)."
     required: true
   test-command:
-    description: "Test command to run. DATABASE_URL (if set) is rewritten to the STRIDE tap; STRIDE_HOST/STRIDE_PORT/STRIDE_ADDR are injected."
+    description: "Test command to run. DATABASE_URL (if set) is rewritten to the Rowtrap tap; ROWTRAP_HOST/ROWTRAP_PORT/ROWTRAP_ADDR are injected."
     required: true
   max-n1-chains:
     description: "Maximum distinct N+1 waterfall chains allowed."
@@ -29,7 +29,11 @@ inputs:
     required: false
     default: "1000"
   baseline:
-    description: "Path to a baseline file made with `stride ci-gate --write-baseline`. The N+1 chains and unbounded SELECTs it lists don't fail the build; every other one does. Migration locks are never ignored. Empty = no baseline."
+    description: "Path to a baseline file made with `rowtrap ci-gate --write-baseline`. The N+1 chains and unbounded SELECTs it lists don't fail the build; every other one does. Migration locks are never ignored. Empty = no baseline."
+    required: false
+    default: ""
+  max-possible-loops:
+    description: "Fail if more queries than this repeat with 5 or more different values, but without a known parent query. Empty = list them and never fail."
     required: false
     default: ""
   block-unsafe-ddl:
@@ -37,27 +41,31 @@ inputs:
     required: false
     default: "false"
   burst-gap-ms:
-    description: "Longest pause in milliseconds between two queries of the same N+1 loop. Raise it if your tests do slow work per row. Empty = STRIDE's default (500)."
+    description: "Longest pause in milliseconds between two queries of the same N+1 loop. Raise it if your tests do slow work per row. Empty = Rowtrap's default (500)."
     required: false
     default: ""
   allow-zero-queries:
-    description: "Set to true to pass when the tests send no queries through STRIDE. By default that fails with exit code 4, because nothing was checked."
+    description: "Set to true to pass when the tests send no queries through Rowtrap. By default that fails with exit code 4, because nothing was checked."
     required: false
     default: "false"
   version:
-    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.3.0). Empty = the ref this action was used at, else v1.3.0."
+    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.4.0). Empty = the ref this action was used at, else v1.4.0."
+    required: false
+    default: ""
+  rowtrap-bin:
+    description: "Path to a prebuilt rowtrap binary. Empty = download the release binary (falling back to building from source if the download is unavailable)."
     required: false
     default: ""
   stride-bin:
-    description: "Path to a prebuilt stride binary. Empty = download the release binary (falling back to building from source if the download is unavailable)."
+    description: "The old name of rowtrap-bin."
     required: false
     default: ""
   license-key:
-    description: "STRIDE licence key. Free on public repos; required on private repos (pass secrets.STRIDE_LICENSE_KEY). Verified offline, never sent anywhere."
+    description: "Rowtrap licence key. Free on public repos; required on private repos (pass secrets.ROWTRAP_LICENSE_KEY). Verified offline, never sent anywhere."
     required: false
     default: ""
   report-dir:
-    description: "Directory for n1-report.{md,xml,json,html}. Empty = $RUNNER_TEMP/stride-n1."
+    description: "Directory for n1-report.{md,xml,json,html}. Empty = $RUNNER_TEMP/rowtrap-n1."
     required: false
     default: ""
 
@@ -81,12 +89,12 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Get stride binary
+    - name: Get rowtrap binary
       id: bin
       shell: bash
       env:
-        STRIDE_BIN_INPUT: ${{ inputs.stride-bin }}
-        STRIDE_VERSION_INPUT: ${{ inputs.version }}
+        ROWTRAP_BIN_INPUT: ${{ inputs.rowtrap-bin || inputs.stride-bin }}
+        ROWTRAP_VERSION_INPUT: ${{ inputs.version }}
         ACTION_PATH: ${{ github.action_path }}
         ACTION_REPO: ${{ github.action_repository }}
         ACTION_REF: ${{ github.action_ref }}
@@ -98,22 +106,27 @@ runs:
           ACTION_ROOT="${ACTION_ROOT}/.."
         fi
 
-        if [ -n "${STRIDE_BIN_INPUT}" ]; then
-          echo "path=${STRIDE_BIN_INPUT}" >> "${GITHUB_OUTPUT}"
+        if [ -n "${ROWTRAP_BIN_INPUT}" ]; then
+          echo "path=${ROWTRAP_BIN_INPUT}" >> "${GITHUB_OUTPUT}"
           exit 0
         fi
 
-        VERSION="${STRIDE_VERSION_INPUT}"
+        VERSION="${ROWTRAP_VERSION_INPUT}"
         if [ -z "${VERSION}" ]; then
           case "${ACTION_REF}" in
             v*) VERSION="${ACTION_REF}" ;;
-            *)  VERSION="v1.3.0" ;;
+            *)  VERSION="v1.4.0" ;;
           esac
         fi
 
-        DEST="${RUNNER_TEMP:-/tmp}/stride-bin"
+        DEST="${RUNNER_TEMP:-/tmp}/rowtrap-bin"
         mkdir -p "${DEST}"
-        ASSET="stride-linux-x86_64.tar.gz"
+        # Releases before v1.4.0 have the name that Rowtrap had then.
+        case "${VERSION}" in
+          v1.[0-3] | v1.[0-3].*) NAME="stride" ;;
+          *) NAME="rowtrap" ;;
+        esac
+        ASSET="${NAME}-linux-x86_64.tar.gz"
         BASE="https://github.com/${ACTION_REPO}/releases/download/${VERSION}"
 
         downloaded=""
@@ -132,8 +145,8 @@ runs:
             fi
             echo "Checksum verified: ${actual}  ${ASSET} (${VERSION})"
             tar -xzf "${DEST}/${ASSET}" -C "${DEST}"
-            chmod +x "${DEST}/stride"
-            downloaded="${DEST}/stride"
+            chmod +x "${DEST}/${NAME}"
+            downloaded="${DEST}/${NAME}"
           else
             echo "::warning::Could not download ${BASE}/${ASSET}; falling back to building from source."
           fi
@@ -142,53 +155,55 @@ runs:
         if [ -n "${downloaded}" ]; then
           echo "path=${downloaded}" >> "${GITHUB_OUTPUT}"
         else
-          cargo build --release --locked -p stride-cli --manifest-path "${ACTION_ROOT}/Cargo.toml"
-          echo "path=${ACTION_ROOT}/target/release/stride" >> "${GITHUB_OUTPUT}"
+          cargo build --release --locked -p rowtrap-cli --manifest-path "${ACTION_ROOT}/Cargo.toml"
+          echo "path=${ACTION_ROOT}/target/release/rowtrap" >> "${GITHUB_OUTPUT}"
         fi
 
-    - name: Run tests behind the STRIDE gate
+    - name: Run tests behind the Rowtrap gate
       id: gate
       shell: bash
       env:
-        STRIDE: ${{ steps.bin.outputs.path }}
-        STRIDE_UPSTREAM: ${{ inputs.upstream }}
-        STRIDE_TEST_COMMAND: ${{ inputs.test-command }}
-        STRIDE_MAX_CHAINS: ${{ inputs.max-n1-chains }}
-        STRIDE_MAX_ELIMINATED: ${{ inputs.max-eliminated-queries }}
-        STRIDE_MAX_AMP: ${{ inputs.max-amplification }}
-        STRIDE_MAX_UNBOUNDED: ${{ inputs.max-unbounded-rows }}
-        STRIDE_BASELINE: ${{ inputs.baseline }}
-        STRIDE_BLOCK_DDL: ${{ inputs.block-unsafe-ddl }}
-        STRIDE_BURST_GAP_MS_INPUT: ${{ inputs.burst-gap-ms }}
-        STRIDE_ALLOW_ZERO: ${{ inputs.allow-zero-queries }}
-        STRIDE_LICENSE_KEY: ${{ inputs.license-key }}
+        ROWTRAP: ${{ steps.bin.outputs.path }}
+        ROWTRAP_UPSTREAM: ${{ inputs.upstream }}
+        ROWTRAP_TEST_COMMAND: ${{ inputs.test-command }}
+        ROWTRAP_MAX_CHAINS: ${{ inputs.max-n1-chains }}
+        ROWTRAP_MAX_ELIMINATED: ${{ inputs.max-eliminated-queries }}
+        ROWTRAP_MAX_AMP: ${{ inputs.max-amplification }}
+        ROWTRAP_MAX_UNBOUNDED: ${{ inputs.max-unbounded-rows }}
+        ROWTRAP_MAX_LOOPS: ${{ inputs.max-possible-loops }}
+        ROWTRAP_BASELINE: ${{ inputs.baseline }}
+        ROWTRAP_BLOCK_DDL: ${{ inputs.block-unsafe-ddl }}
+        ROWTRAP_BURST_GAP_MS_INPUT: ${{ inputs.burst-gap-ms }}
+        ROWTRAP_ALLOW_ZERO: ${{ inputs.allow-zero-queries }}
+        ROWTRAP_LICENSE_KEY: ${{ inputs.license-key }}
         # Free on public repos, paid on private repos. The binary also
         # auto-detects this from the event payload; passing it explicitly
         # keeps the gate correct even if the payload shape changes.
-        STRIDE_REPO_PRIVATE: ${{ github.event.repository.private }}
+        ROWTRAP_REPO_PRIVATE: ${{ github.event.repository.private }}
         REPORT_DIR: ${{ inputs.report-dir }}
       run: |
         set -uo pipefail
-        REPORT_DIR="${REPORT_DIR:-${RUNNER_TEMP:-/tmp}/stride-n1}"
+        REPORT_DIR="${REPORT_DIR:-${RUNNER_TEMP:-/tmp}/rowtrap-n1}"
         mkdir -p "${REPORT_DIR}"
         # An earlier step may have left its reports here. If this run stops before it writes any (a
         # licence or baseline error), they must not be published as its result.
         rm -f "${REPORT_DIR}/n1-report.md" "${REPORT_DIR}/n1-junit.xml" "${REPORT_DIR}/n1-report.json" "${REPORT_DIR}/n1-report.html"
-        args=(ci-gate --upstream "${STRIDE_UPSTREAM}" --max-n1-chains "${STRIDE_MAX_CHAINS}"
+        args=(ci-gate --upstream "${ROWTRAP_UPSTREAM}" --max-n1-chains "${ROWTRAP_MAX_CHAINS}"
               --markdown-out "${REPORT_DIR}/n1-report.md" --junit-out "${REPORT_DIR}/n1-junit.xml"
               --json-out "${REPORT_DIR}/n1-report.json" --html-out "${REPORT_DIR}/n1-report.html")
-        if [ -n "${STRIDE_MAX_ELIMINATED}" ]; then args+=(--max-eliminated-queries "${STRIDE_MAX_ELIMINATED}"); fi
-        if [ -n "${STRIDE_MAX_AMP}" ]; then args+=(--max-amplification "${STRIDE_MAX_AMP}"); fi
-        if [ -n "${STRIDE_MAX_UNBOUNDED}" ]; then args+=(--max-unbounded-rows "${STRIDE_MAX_UNBOUNDED}"); fi
-        if [ -n "${STRIDE_BASELINE}" ]; then args+=(--baseline "${STRIDE_BASELINE}"); fi
-        if [ "${STRIDE_BLOCK_DDL}" = "true" ]; then args+=(--block-unsafe-ddl); fi
-        if [ -n "${STRIDE_BURST_GAP_MS_INPUT}" ]; then args+=(--burst-gap-ms "${STRIDE_BURST_GAP_MS_INPUT}"); fi
-        if [ "${STRIDE_ALLOW_ZERO}" = "true" ]; then args+=(--allow-zero-queries); fi
-        if [ "${STRIDE_REPO_PRIVATE}" = "true" ]; then args+=(--require-license); fi
+        if [ -n "${ROWTRAP_MAX_ELIMINATED}" ]; then args+=(--max-eliminated-queries "${ROWTRAP_MAX_ELIMINATED}"); fi
+        if [ -n "${ROWTRAP_MAX_AMP}" ]; then args+=(--max-amplification "${ROWTRAP_MAX_AMP}"); fi
+        if [ -n "${ROWTRAP_MAX_UNBOUNDED}" ]; then args+=(--max-unbounded-rows "${ROWTRAP_MAX_UNBOUNDED}"); fi
+        if [ -n "${ROWTRAP_MAX_LOOPS}" ]; then args+=(--max-possible-loops "${ROWTRAP_MAX_LOOPS}"); fi
+        if [ -n "${ROWTRAP_BASELINE}" ]; then args+=(--baseline "${ROWTRAP_BASELINE}"); fi
+        if [ "${ROWTRAP_BLOCK_DDL}" = "true" ]; then args+=(--block-unsafe-ddl); fi
+        if [ -n "${ROWTRAP_BURST_GAP_MS_INPUT}" ]; then args+=(--burst-gap-ms "${ROWTRAP_BURST_GAP_MS_INPUT}"); fi
+        if [ "${ROWTRAP_ALLOW_ZERO}" = "true" ]; then args+=(--allow-zero-queries); fi
+        if [ "${ROWTRAP_REPO_PRIVATE}" = "true" ]; then args+=(--require-license); fi
         # GitHub runs this script with `bash -e`: catch the gate's exit code, or the script would
         # stop here on a blocked build and never write the outputs or the job summary.
         rc=0
-        "${STRIDE}" "${args[@]}" -- bash -c "${STRIDE_TEST_COMMAND}" || rc=$?
+        "${ROWTRAP}" "${args[@]}" -- bash -c "${ROWTRAP_TEST_COMMAND}" || rc=$?
         {
           echo "exit-code=${rc}"
           echo "markdown=${REPORT_DIR}/n1-report.md"

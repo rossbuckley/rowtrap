@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""STRIDE playground demo: run the unmodified SQLAlchemy ORM endpoint from tests/orm_benchmark.py
-back-to-back through a zero-rewrite 2 ms tap (baseline) and through STRIDE (2 ms), verify the JSON
+"""Rowtrap playground demo: run the unmodified SQLAlchemy ORM endpoint from tests/orm_benchmark.py
+back-to-back through a zero-rewrite 2 ms tap (baseline) and through Rowtrap (2 ms), verify the JSON
 responses are byte-identical to PostgreSQL queried directly, and print the side-by-side result."""
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ from orm_benchmark import render_user_orders_endpoint
 
 DIRECT = os.environ["DIRECT_DSN"]
 BASELINE = os.environ["BASELINE_DSN"]
-STRIDE = os.environ["STRIDE_DSN"]
-METRICS = os.environ["STRIDE_METRICS_URL"]
+ROWTRAP = os.environ["ROWTRAP_DSN"]
+METRICS = os.environ["ROWTRAP_METRICS_URL"]
 USERS = list(range(1, 1 + int(os.environ.get("DEMO_USERS", "5"))))
 WARMUP_USER = 100
 
@@ -53,7 +53,7 @@ def run(dsn: str, reset_metrics: bool = False) -> tuple[list[str], list[float]]:
         with engine.connect() as conn:
             with Session(bind=conn) as s:
                 render_user_orders_endpoint(s, WARMUP_USER)
-            conn.exec_driver_sql("SET application_name = 'stride_demo'")
+            conn.exec_driver_sql("SET application_name = 'rowtrap_demo'")
             if reset_metrics:
                 http_json(f"{METRICS}/metrics/reset", "POST")
             for uid in USERS:
@@ -67,12 +67,12 @@ def run(dsn: str, reset_metrics: bool = False) -> tuple[list[str], list[float]]:
 
 
 def main() -> int:
-    for dsn in (DIRECT, BASELINE, STRIDE):
+    for dsn in (DIRECT, BASELINE, ROWTRAP):
         wait_for(dsn)
     t_start = time.perf_counter()
     direct, _ = run(DIRECT)
     base, base_lat = run(BASELINE)
-    strd, strd_lat = run(STRIDE, reset_metrics=True)
+    strd, strd_lat = run(ROWTRAP, reset_metrics=True)
     m = http_json(f"{METRICS}/metrics")
     total_s = time.perf_counter() - t_start
 
@@ -82,15 +82,15 @@ def main() -> int:
     b50, s50 = statistics.median(base_lat), statistics.median(strd_lat)
     line = "=" * 78
     print(line)
-    print(" STRIDE PLAYGROUND: unmodified SQLAlchemy 2 ORM endpoint, 2 ms simulated RTT")
+    print(" ROWTRAP PLAYGROUND: unmodified SQLAlchemy 2 ORM endpoint, 2 ms simulated RTT")
     print(line)
     print(f" Cold users                 : {n} (user_ids {USERS[0]}..{USERS[-1]})")
     verdict = f"YES ({n}/{n} responses byte-for-byte)" if identical else "NO"
     print(f" JSON identical to direct PG: {verdict}")
-    print(f" Queries per request        : {fe / n:.1f} sent by the ORM -> {be / n:.1f} reach PostgreSQL via STRIDE")
+    print(f" Queries per request        : {fe / n:.1f} sent by the ORM -> {be / n:.1f} reach PostgreSQL via Rowtrap")
     print(f" Backend query reduction    : {m['query_reduction_pct']:.1f}% ({m['collapse_ratio']:.2f}x collapse)")
     print(f" p50 latency, baseline tap  : {b50:8.1f} ms  (zero rewrite, same 2 ms RTT)")
-    print(f" p50 latency, STRIDE        : {s50:8.1f} ms")
+    print(f" p50 latency, Rowtrap        : {s50:8.1f} ms")
     print(f" p50 speedup                : {b50 / max(s50, 0.001):8.1f}x")
     print(f" Demo wall-clock            : {total_s:8.1f} s")
     print(line)

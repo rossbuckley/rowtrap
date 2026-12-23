@@ -18,7 +18,7 @@ jobs:
         image: postgres:17
         env:
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: stride
+          POSTGRES_DB: rowtrap
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready
@@ -27,7 +27,7 @@ jobs:
           --health-retries 10
     env:
       PGPASSWORD: postgres
-      STRIDE_BIN: ${{ github.workspace }}/target/debug/stride
+      ROWTRAP_BIN: ${{ github.workspace }}/target/debug/rowtrap
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -44,13 +44,13 @@ jobs:
             target
           key: gate-tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
-      - name: Build stride
-        run: cargo build --locked -p stride-cli
+      - name: Build rowtrap
+        run: cargo build --locked -p rowtrap-cli
 
       - name: Install psycopg and seed the database
         run: |
           pip install --quiet "psycopg[binary]==3.3.10"
-          psql -h 127.0.0.1 -U postgres -d stride -q -v ON_ERROR_STOP=1 -f scripts/seed.sql
+          psql -h 127.0.0.1 -U postgres -d rowtrap -q -v ON_ERROR_STOP=1 -f scripts/seed.sql
 
       - name: Agent hook tests
         run: ./scripts/test-agent-hook.sh

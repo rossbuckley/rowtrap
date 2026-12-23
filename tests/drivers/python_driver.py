@@ -15,11 +15,11 @@ import psycopg
 
 PG_HOST = os.environ.get("PGHOST", "127.0.0.1")
 VANILLA_PORT = int(os.environ.get("VANILLA_PORT", "5432"))
-STRIDE_PORT = int(os.environ.get("STRIDE_PORT", "6432"))
+ROWTRAP_PORT = int(os.environ.get("ROWTRAP_PORT", "6432"))
 PG_USER = os.environ.get("PGUSER", "postgres")
 PG_PASS = os.environ.get("PGPASSWORD")
-PG_DB = os.environ.get("PGDATABASE", "stride")
-METRICS_URL = os.environ.get("STRIDE_METRICS_URL", "http://127.0.0.1:9432")
+PG_DB = os.environ.get("PGDATABASE", "rowtrap")
+METRICS_URL = os.environ.get("ROWTRAP_METRICS_URL", "http://127.0.0.1:9432")
 
 
 def dsn(port: int) -> str:
@@ -89,7 +89,7 @@ def run_psycopg_suite(port: int, binary_mode: bool, do_reset: bool) -> dict[str,
 def main() -> int:
     for binary_mode, label in [(False, "Extended Text format=0"), (True, "Extended Binary format=1")]:
         v = run_psycopg_suite(VANILLA_PORT, binary_mode, False)
-        s = run_psycopg_suite(STRIDE_PORT, binary_mode, True)
+        s = run_psycopg_suite(ROWTRAP_PORT, binary_mode, True)
         m = get_metrics()
         assert v == s, f"psycopg v3 ({label}) diverged!"
         assert m["backend_queries_total"] <= 18, f"expected <= 18 backend queries, got {m}"

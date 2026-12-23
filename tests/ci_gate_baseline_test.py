@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests `stride ci-gate --baseline` and `--write-baseline` with a real binary and a real PostgreSQL.
+"""Tests `rowtrap ci-gate --baseline` and `--write-baseline` with a real binary and a real PostgreSQL.
 
     python tests/ci_gate_baseline_test.py
 
 Uses the database from setup_pg.sh (PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE; never
-DATABASE_URL), and STRIDE_BIN or target/release/stride. It leaves nothing behind."""
+DATABASE_URL), and ROWTRAP_BIN or target/release/rowtrap. It leaves nothing behind."""
 
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parent.parent
 APP = [sys.executable, str(ROOT / "tests/ci_gate_fixtures/legacy_app_test.py")]
-STRIDE = os.environ.get("STRIDE_BIN", str(ROOT / "target/release/stride"))
+ROWTRAP = os.environ.get("ROWTRAP_BIN", str(ROOT / "target/release/rowtrap"))
 UPSTREAM = f"{os.environ.get('PGHOST', '127.0.0.1')}:{os.environ.get('PGPORT', '5432')}"
-DATABASE_URL = f"postgresql://{os.environ.get('PGUSER', 'postgres')}@{UPSTREAM}/{os.environ.get('PGDATABASE', 'stride')}"
+DATABASE_URL = f"postgresql://{os.environ.get('PGUSER', 'postgres')}@{UPSTREAM}/{os.environ.get('PGDATABASE', 'rowtrap')}"
 PRIVATE = ("PLANTED", "sk_live", "alice", "Müller", "日本")
 
 results: list[bool] = []
@@ -53,7 +53,7 @@ class Gate:
 class Workspace:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
-        self.file = folder / ".stride-baseline.json"
+        self.file = folder / ".rowtrap-baseline.json"
 
     def gate(self, app: str, *flags: str) -> Gate:
         """Runs the app's tests, for example "items events --rows 20", behind the gate."""
@@ -63,9 +63,9 @@ class Workspace:
             path.unlink(missing_ok=True)
         reports = ["--json-out", out["json"], "--markdown-out", out["md"], "--html-out", out["html"], "--junit-out", out["xml"]]
         env = {**os.environ, "DATABASE_URL": DATABASE_URL, "RAN_MARK": str(mark)}
-        env.pop("STRIDE_LICENSE_KEY", None)
+        env.pop("ROWTRAP_LICENSE_KEY", None)
         done = subprocess.run(
-            [STRIDE, "ci-gate", "--upstream", UPSTREAM, *map(str, reports), *flags, "--", *APP, *app.split()],
+            [ROWTRAP, "ci-gate", "--upstream", UPSTREAM, *map(str, reports), *flags, "--", *APP, *app.split()],
             cwd=self.folder,
             env=env,
             capture_output=True,
@@ -101,7 +101,7 @@ def test_new_problem_behind_a_fixed_one(w: Workspace) -> None:
     )
     run = w.compare("items events export_users")
     check("the same problems are suppressed", run.code == 0 and run.report["verdict"] == "PASS", run.log)
-    check("the count of suppressed findings is in every report", run.everywhere("New findings: 0. Suppressed by .stride-baseline.json: 3 (2 N+1 chains and 1 unbounded SELECT)"), run.markdown)
+    check("the count of suppressed findings is in every report", run.everywhere("New findings: 0. Suppressed by .rowtrap-baseline.json: 3 (2 N+1 chains and 1 unbounded SELECT)"), run.markdown)
 
     # `events` is fixed and `picked` is new, so the number of chains is still 2.
     run = w.gate("items picked", "--max-n1-chains", "2")
@@ -269,28 +269,30 @@ def test_action_input(w: Workspace) -> None:
     """Runs the gate step of action.yml the way GitHub does."""
     action = (ROOT / "action.yml").read_text()
     check("both copies of the action are identical", action == (ROOT / "action/action.yml").read_text())
-    step = action.split("name: Run tests behind the STRIDE gate", 1)[1]
+    step = action.split("name: Run tests behind the Rowtrap gate", 1)[1]
     script = re.sub(r"(?m)^ {8}", "", step.split("run: |\n", 1)[1])
     names = dict(re.findall(r"(?m)^ {8}(\w+): \$\{\{ inputs\.([\w-]+) \}\}$", step))
     defaults = {n: d for n, d in re.findall(r'(?ms)^  ([\w-]+):\n    description: [^\n]*\n    required: \w+\n    default: "([^"]*)"', action)}
     check("the action has an optional baseline input", defaults.get("baseline") == "" and "baseline" in names.values(), defaults)
 
-    def run(app: str, baseline: str) -> tuple[int, str]:
-        inputs = {**defaults, "upstream": UPSTREAM, "test-command": " ".join([f"'{a}'" for a in APP] + [app]), "baseline": baseline}
-        env = {**os.environ, **{var: inputs[name] for var, name in names.items()}, "STRIDE": STRIDE, "DATABASE_URL": DATABASE_URL}
-        env |= {"STRIDE_REPO_PRIVATE": "false", "REPORT_DIR": str(w.folder / "r"), "GITHUB_OUTPUT": str(w.folder / "out"), "GITHUB_STEP_SUMMARY": str(w.folder / "summary")}
+    def run(app: str, baseline: str, **more: str) -> tuple[int, str]:
+        inputs = {**defaults, "upstream": UPSTREAM, "test-command": " ".join([f"'{a}'" for a in APP] + [app]), "baseline": baseline, **more}
+        env = {**os.environ, **{var: inputs[name] for var, name in names.items()}, "ROWTRAP": ROWTRAP, "DATABASE_URL": DATABASE_URL}
+        env |= {"ROWTRAP_REPO_PRIVATE": "false", "REPORT_DIR": str(w.folder / "r"), "GITHUB_OUTPUT": str(w.folder / "out"), "GITHUB_STEP_SUMMARY": str(w.folder / "summary")}
         (w.folder / "summary").unlink(missing_ok=True)
         done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], env=env, cwd=w.folder, capture_output=True, text=True, timeout=120)
         summary = w.folder / "summary"
         return done.returncode, summary.read_text() if summary.exists() else done.stderr
 
     w.write("items")
-    code, summary = run("items", ".stride-baseline.json")
-    check("action: known problem passes, the summary says so", code == 0 and "Suppressed by .stride-baseline.json: 1" in summary, summary)
-    code, summary = run("items events", ".stride-baseline.json")
+    code, summary = run("items", ".rowtrap-baseline.json")
+    check("action: known problem passes, the summary says so", code == 0 and "Suppressed by .rowtrap-baseline.json: 1" in summary, summary)
+    code, summary = run("items events", ".rowtrap-baseline.json")
     check("action: new problem fails", code == 2 and "### New N+1 waterfall chains" in summary, summary)
     code, summary = run("items", "")
     check("action: without the input nothing changes", code == 2 and "Baseline" not in summary, summary)
+    code, summary = run("items", ".rowtrap-baseline.json", **{"max-possible-loops": "0"})
+    check("action: max-possible-loops reaches the gate", code == 0 and "| `max-possible-loops` | 0 | 0 | pass |" in summary, summary)
     code, summary = run("items", "typo.json")
     check("action: missing file fails", code == 4 and "baseline error" in summary, summary)
 
@@ -298,7 +300,7 @@ def test_action_input(w: Workspace) -> None:
 def main() -> int:
     for name, test in list(globals().items()):
         if name.startswith("test_"):
-            with tempfile.TemporaryDirectory(prefix="stride baseline ") as folder:
+            with tempfile.TemporaryDirectory(prefix="rowtrap baseline ") as folder:
                 test(Workspace(Path(folder)))
     print(f"\n{sum(results)}/{len(results)} passed")
     return 0 if all(results) else 1

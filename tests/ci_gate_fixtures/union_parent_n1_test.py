@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CI fixture: an N+1 below a parent query STRIDE's SQL parser cannot read (Django's
+"""CI fixture: an N+1 below a parent query Rowtrap's SQL parser cannot read (Django's
 `filter(fk__in=qs1.union(qs2))`). The passive gate must still report it."""
 
 from __future__ import annotations

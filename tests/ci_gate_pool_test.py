@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Tests that `stride ci-gate` finds N+1s over several connections, and names the right parent, and that
-`stride audit` finds the same, with a real binary and a real PostgreSQL.
+"""Tests that `rowtrap ci-gate` finds N+1s over several connections, and names the right parent, and that
+`rowtrap audit` finds the same, with a real binary and a real PostgreSQL.
 
     python tests/ci_gate_pool_test.py
 
-Uses PGHOST, PGPORT, PGUSER and PGPASSWORD (never DATABASE_URL), and STRIDE_BIN or
-target/release/stride. It creates two databases of its own and drops them at the end."""
+Uses PGHOST, PGPORT, PGUSER and PGPASSWORD (never DATABASE_URL), and ROWTRAP_BIN or
+target/release/rowtrap. It creates two databases of its own and drops them at the end."""
 
 from __future__ import annotations
 
@@ -28,10 +28,10 @@ import psycopg
 
 ROOT = Path(__file__).resolve().parent.parent
 APP = [sys.executable, str(ROOT / "tests/ci_gate_fixtures/pool_app_test.py")]
-STRIDE = os.environ.get("STRIDE_BIN", str(ROOT / "target/release/stride"))
+ROWTRAP = os.environ.get("ROWTRAP_BIN", str(ROOT / "target/release/rowtrap"))
 UPSTREAM = f"{os.environ.get('PGHOST', '127.0.0.1')}:{os.environ.get('PGPORT', '5432')}"
 SERVER = f"postgresql://{os.environ.get('PGUSER', 'postgres')}@{UPSTREAM}"
-DATABASES = [f"stride_pool_test_{os.getpid()}_{name}" for name in "ab"]
+DATABASES = [f"rowtrap_pool_test_{os.getpid()}_{name}" for name in "ab"]
 PRIVATE = ("PLANTED", "sk_live", "Müller", "日本")
 AUTHORS = "authors.id -> books.author_id"
 
@@ -85,16 +85,16 @@ class Gate:
 
 
 def gate(*scenarios: str, flags: tuple[str, ...] = (), comments: str = "", known: bytes = b"") -> Gate:
-    with tempfile.TemporaryDirectory(prefix="stride pool ") as folder:
+    with tempfile.TemporaryDirectory(prefix="rowtrap pool ") as folder:
         out = {kind: Path(folder, f"report.{kind}") for kind in ("json", "markdown", "html", "junit")}
         reports = [arg for kind, path in out.items() for arg in (f"--{kind}-out", str(path))]
         env = {**os.environ, "DATABASE_URL": f"{SERVER}/{DATABASES[0]}", "OTHER_DB": DATABASES[1], "SQL_COMMENTS": comments}
-        env.pop("STRIDE_LICENSE_KEY", None)
+        env.pop("ROWTRAP_LICENSE_KEY", None)
         if known:
             Path(folder, "known.json").write_bytes(known)
             flags = (*flags, "--baseline", "known.json")
         done = subprocess.run(
-            [STRIDE, "ci-gate", "--upstream", UPSTREAM, *reports, *flags, "--", *APP, *scenarios],
+            [ROWTRAP, "ci-gate", "--upstream", UPSTREAM, *reports, *flags, "--", *APP, *scenarios],
             cwd=folder, env=env, capture_output=True, text=True, timeout=120,
         )
         texts = {kind: p.read_text() for kind, p in out.items() if p.exists()}
@@ -117,14 +117,14 @@ def free_port() -> int:
 
 
 def audit(*scenarios: str, comments: str = "") -> tuple[dict[str, Any], str]:
-    """Runs the scenarios behind `stride audit` with its default settings: the JSON report and the receipt."""
+    """Runs the scenarios behind `rowtrap audit` with its default settings: the JSON report and the receipt."""
     port, metrics = free_port(), free_port()
-    with tempfile.TemporaryDirectory(prefix="stride audit ") as folder:
+    with tempfile.TemporaryDirectory(prefix="rowtrap audit ") as folder:
         out, log = Path(folder, "audit.json"), Path(folder, "log")
         env = {**os.environ, "DATABASE_URL": f"{SERVER}/{DATABASES[0]}".replace(UPSTREAM, f"127.0.0.1:{port}"), "OTHER_DB": DATABASES[1], "SQL_COMMENTS": comments}
         with log.open("w") as sink:
             tap = subprocess.Popen(
-                [STRIDE, "audit", "--listen", f"127.0.0.1:{port}", "--metrics-listen", f"127.0.0.1:{metrics}", "--upstream", UPSTREAM, "--json-out", str(out)],
+                [ROWTRAP, "audit", "--listen", f"127.0.0.1:{port}", "--metrics-listen", f"127.0.0.1:{metrics}", "--upstream", UPSTREAM, "--json-out", str(out)],
                 stdout=sink, stderr=subprocess.STDOUT,
             )
             try:
@@ -235,6 +235,18 @@ def test_baseline_and_redaction() -> None:
     check("private values are in no report, log or baseline", not leaks and "books" in run.everything, leaks)
 
 
+def test_old_names() -> None:
+    """Rowtrap was called STRIDE before v1.4.0. Test commands may still use the old variables."""
+    script = 'for v in PORT HOST ADDR METRICS_URL; do n=ROWTRAP_$v o=STRIDE_$v; [ -n "${!n}" ] && [ "${!n}" = "${!o}" ] || exit 9; done; [ -z "${ROWTRAP_LICENSE_KEY+x}${STRIDE_LICENSE_KEY+x}" ] || exit 8'
+    for name in ("ROWTRAP", "STRIDE"):
+        env = {**os.environ, f"{name}_LICENSE_KEY": "stride1.not.valid"}
+        done = subprocess.run([ROWTRAP, "ci-gate", "--upstream", UPSTREAM, "--allow-zero-queries", "--", "true"], env=env, capture_output=True, text=True)
+        check(f"{name}_LICENSE_KEY is read", done.returncode == 3, (done.returncode, done.stderr))
+        env[f"{name}_LICENSE_KEY"] = ""
+        done = subprocess.run([ROWTRAP, "ci-gate", "--upstream", UPSTREAM, "--allow-zero-queries", "--", "bash", "-c", script], env=env, capture_output=True, text=True)
+        check(f"the test command gets both sets of variables, and no {name}_LICENSE_KEY", done.returncode == 0, (done.returncode, done.stderr))
+
+
 def test_waste() -> None:
     run = gate("cheap_and_slow")
     slow, cheap = run.chains if len(run.chains) == 2 else ({}, {})
@@ -305,7 +317,7 @@ def test_comments() -> None:
 
 
 def test_audit_matches_ci_gate() -> None:
-    """`stride audit` follows loops across connections with the same index and limits as the gate."""
+    """`rowtrap audit` follows loops across connections with the same index and limits as the gate."""
     pooled = ("pooled", "pooled_min", "pooled_shared", "many_to_one", "uuid_role", "tree_down", "held", "slow_loop", "reconnect")
     clean = ("workers", "pooled_two", "eager", "reread_uuid", "role_small_ids", "seconds_apart", "busy_app", "other_database")
 

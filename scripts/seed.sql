@@ -1,4 +1,4 @@
--- STRIDE benchmark & playground dataset (shared by scripts/setup_pg.sh and docker-compose.yml).
+-- Rowtrap benchmark & playground dataset (shared by scripts/setup_pg.sh and docker-compose.yml).
 -- 10,000 users | 5,000 products | 50,000 orders | 250,000 order_items | 200,000 shipping_events
 SET synchronous_commit = off;
 SET client_min_messages = warning;
@@ -55,7 +55,7 @@ CREATE TABLE shipping_events (
 INSERT INTO users (id, email, full_name, tier, created_at)
 SELECT
     g,
-    'user_' || g || '@stride-bench.internal',
+    'user_' || g || '@rowtrap-bench.internal',
     'Customer ' || g,
     CASE (g % 3) WHEN 0 THEN 'enterprise' WHEN 1 THEN 'pro' ELSE 'standard' END,
     TIMESTAMPTZ '2026-01-01 00:00:00+00' + (g || ' minutes')::interval

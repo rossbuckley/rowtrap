@@ -1,10 +1,10 @@
-# STRIDE proxy and audit
+# Rowtrap proxy and audit
 
-The open-source core of STRIDE (Apache-2.0, never licence-checked). If you only want to block N+1 regressions in CI,
+The open-source core of Rowtrap (Apache-2.0, never licence-checked). If you only want to block N+1 regressions in CI,
 the [README](../README.md) is all you need.
 
-- [`stride proxy`](#stride-proxy) collapses N+1 waterfalls at runtime.
-- [`stride audit`](#stride-audit-and-the-executive-report) forwards everything unmodified and reports what collapsing would save.
+- [`rowtrap proxy`](#rowtrap-proxy) collapses N+1 waterfalls at runtime.
+- [`rowtrap audit`](#rowtrap-audit-and-the-executive-report) forwards everything unmodified and reports what collapsing would save.
 
 ## How it works
 
@@ -12,48 +12,48 @@ the [README](../README.md) is all you need.
 At cloud database RTTs (≈2 ms Multi-AZ), latency is dominated by round trips, not query execution.
 Fixing it means rewriting data-access code across every service, and new N+1s keep shipping.
 
-STRIDE is a single-binary PostgreSQL wire-protocol (pgwire v3) proxy. It detects N+1 waterfalls on the wire, speculatively
+Rowtrap is a single-binary PostgreSQL wire-protocol (pgwire v3) proxy. It detects N+1 waterfalls on the wire, speculatively
 fetches the remaining children in one `CROSS JOIN LATERAL unnest($1)` batch, and serves the following child queries
 from a per-connection, write-barrier-invalidated micro-buffer. No application, ORM or schema changes. Results are
-byte-identical to querying PostgreSQL directly; anything STRIDE cannot prove safe is forwarded untouched (fail closed).
+byte-identical to querying PostgreSQL directly; anything Rowtrap cannot prove safe is forwarded untouched (fail closed).
 
 ```text
-client ──pgwire──▶ STRIDE ──pgwire (optional TLS)──▶ PostgreSQL
+client ──pgwire──▶ Rowtrap ──pgwire (optional TLS)──▶ PostgreSQL
                    │ AST purity gate (sqlparser) → lineage ring → slow-start batch window → LATERAL batch
                    └ micro-buffer: per connection, flushed on any write / DDL / SET / set_config / tx-state change
 ```
 
-## `stride proxy`
+## `rowtrap proxy`
 
 ```bash
-stride proxy --listen 0.0.0.0:6432 --upstream db.internal:5432 --metrics-listen 127.0.0.1:9432
+rowtrap proxy --listen 0.0.0.0:6432 --upstream db.internal:5432 --metrics-listen 127.0.0.1:9432
 ```
 
 | Flag | Default | Purpose |
 |---|---|---|
 | `--isolation burst\|tx-only` | `burst` | `burst`: speculate outside aborted transactions; `tx-only`: speculate only inside explicit transactions |
-| `--burst-gap-ms` | 15 | idle gap after which the micro-buffer is flushed (bounds cross-connection staleness). `stride ci-gate` defaults to 500, because it never serves buffered rows |
+| `--burst-gap-ms` | 15 | idle gap after which the micro-buffer is flushed (bounds cross-connection staleness). `rowtrap ci-gate` defaults to 500, because it never serves buffered rows |
 | `--pgbouncer-compat` | off | zero named backend statements/portals: every batch is `Parse("")→Bind→Execute→Sync` (PgBouncer < 1.21 / RDS Proxy transaction pooling) |
-| `--inline-limit-max` | 1024 | bound `LIMIT $N` values `1..=N` are inlined as literals into a dedicated `__stride_b_*_l<n>` statement (per-connection LRU of 32, evicted statements closed upstream); `0` disables |
+| `--inline-limit-max` | 1024 | bound `LIMIT $N` values `1..=N` are inlined as literals into a dedicated `__rowtrap_b_*_l<n>` statement (per-connection LRU of 32, evicted statements closed upstream); `0` disables |
 | `--upstream-tls` | `disable` | `disable\|prefer\|require\|verify-ca\|verify-full`, with `--upstream-ca`, `--upstream-sni` |
 | `--tls-cert/--tls-key` | — | frontend TLS (answers `SSLRequest` with `S`) |
 | `--drain-timeout-ms` | 5000 | graceful drain budget on SIGINT/SIGTERM |
-| `--control-token` / `STRIDE_CONTROL_TOKEN` | unset | bearer token required for `POST /control/*` |
+| `--control-token` / `ROWTRAP_CONTROL_TOKEN` | unset | bearer token required for `POST /control/*` |
 | `--sim-rtt-ms` | 0 | inject upstream RTT (benchmarks only) |
 
 ### Databases that require TLS
 
-RDS for PostgreSQL 15 and later refuses plaintext connections by default. Run STRIDE next to the app and let it make the TLS connection:
+RDS for PostgreSQL 15 and later refuses plaintext connections by default. Run Rowtrap next to the app and let it make the TLS connection:
 
 ```bash
-stride proxy --listen 127.0.0.1:6432 --upstream mydb.example.eu-west-1.rds.amazonaws.com:5432 \
+rowtrap proxy --listen 127.0.0.1:6432 --upstream mydb.example.eu-west-1.rds.amazonaws.com:5432 \
   --upstream-tls verify-full --upstream-ca global-bundle.pem
 ```
 
-- **The app connects to STRIDE without TLS** (`sslmode=disable`, or libpq's default). Keep that connection on one machine.
+- **The app connects to Rowtrap without TLS** (`sslmode=disable`, or libpq's default). Keep that connection on one machine.
 - **`--upstream-ca` is needed for RDS,** because Amazon signs these certificates with its own CA. `--upstream-tls require` without it encrypts, but doesn't check who the server is.
-- **If the app needs TLS to STRIDE too,** pass `--tls-cert` and `--tls-key`, and add `channel_binding=disable` to the app's connection settings. SCRAM channel binding ties a login to one TLS connection, and here there are two.
-- **The host name is looked up once, at startup.** After a failover to another address, restart STRIDE.
+- **If the app needs TLS to Rowtrap too,** pass `--tls-cert` and `--tls-key`, and add `channel_binding=disable` to the app's connection settings. SCRAM channel binding ties a login to one TLS connection, and here there are two.
+- **The host name is looked up once, at startup.** After a failover to another address, restart Rowtrap.
 
 This is tested against a local PostgreSQL that forces TLS and SCRAM (`tests/tls_login_test.py`), not against RDS itself.
 
@@ -71,13 +71,13 @@ This is tested against a local PostgreSQL that forces TLS and SCRAM (`tests/tls_
 
 Bind the metrics/control listener to a private interface or set `--control-token`; `/control/*` changes behavior.
 
-## `stride audit` and the executive report
+## `rowtrap audit` and the executive report
 
-Passive mode: every query is forwarded unmodified, and STRIDE reports the N+1s it sees and what batching them *would* save.
+Passive mode: every query is forwarded unmodified, and Rowtrap reports the N+1s it sees and what batching them *would* save.
 
 ```bash
-stride audit --listen 0.0.0.0:6432 --upstream db.internal:5432 \
-  --html-out stride-audit.html --json-out stride-audit.json --est-rtt-ms 2.0
+rowtrap audit --listen 0.0.0.0:6432 --upstream db.internal:5432 \
+  --html-out rowtrap-audit.html --json-out rowtrap-audit.json --est-rtt-ms 2.0
 ```
 
 On shutdown it writes a single-file HTML report with no scripts, fonts or external URLs, so it is air-gap safe and
@@ -89,7 +89,7 @@ print-ready, plus a JSON version. Both contain:
 - the top N+1 chains with formatted parent and child SQL plus the join key
 - savings estimates for RDS Multi-AZ (instance-class downsize heuristic) and Aurora Serverless v2
 
-**Loops over a connection pool.** From v1.3.0 on, `stride audit` matches queries across connections, with the same index,
+**Loops over a connection pool.** From v1.3.0 on, `rowtrap audit` matches queries across connections, with the same index,
 rules and [limits](../README.md#limits) as `ci-gate`. Two things follow from that:
 - **The proxy can't make those savings.** It batches the queries of one connection. The projected totals and savings
   estimates include every N+1, so the report says how many of the eliminated queries can only be saved by fixing the code
@@ -107,13 +107,13 @@ not billing data.
 ## Measured results
 
 All numbers below are from the final verification run of `./scripts/prove_benchmark.sh` on one Apple M5 laptop
-(10 cores: 4P+6E), PostgreSQL 17.10 (Homebrew), with client, STRIDE and PostgreSQL co-located. For 2 ms RTT, the
-baseline goes through a zero-rewrite `stride audit` tap with the *same* `--sim-rtt-ms 2` as STRIDE, so both sides pay
+(10 cores: 4P+6E), PostgreSQL 17.10 (Homebrew), with client, Rowtrap and PostgreSQL co-located. For 2 ms RTT, the
+baseline goes through a zero-rewrite `rowtrap audit` tap with the *same* `--sim-rtt-ms 2` as Rowtrap, so both sides pay
 identical network cost. Each endpoint renders 50 orders → items → products → top-3 shipping events; every response is
 compared byte-for-byte (JSON / SHA-256) against vanilla. Row C was re-measured on v1.0.2, which changed how audit
 savings are attributed; the other rows are the v1.0.0 run.
 
-| Benchmark | Client | Queries / request | p50 vanilla → STRIDE | p50 speedup | p99 speedup | Gate |
+| Benchmark | Client | Queries / request | p50 vanilla → Rowtrap | p50 speedup | p99 speedup | Gate |
 |---|---|---|---|---|---|---|
 | A1 0 ms RTT | Go pgx/v5 | 351.0 → 4.0 | 12.78 → 7.62 ms | 1.68x | 2.77x | pass |
 | A2 0 ms RTT | SQLAlchemy 2 + psycopg 3 | 351.0 → 4.0 | 30.00 → 31.02 ms | 0.97x | 0.80x | pass (reduction gate only) |
@@ -124,12 +124,12 @@ savings are attributed; the other rows are the v1.0.0 run.
 
 What this shows, honestly:
 
-- **STRIDE wins where round trips cost something.** At 2 ms RTT, 98.9% of round trips disappear and endpoints get 24–47x faster.
+- **Rowtrap wins where round trips cost something.** At 2 ms RTT, 98.9% of round trips disappear and endpoints get 24–47x faster.
 - **At 0 ms on localhost the gain is small or negative** for a Python client. The ORM's own per-query CPU dominates, and a
   loopback round trip is nearly free.
-- **Benchmark D fails its gates on this machine.** Measured CPU split during the STRIDE phase: Go client ≈4.1 cores,
-  STRIDE ≈1.7, PostgreSQL ≈1. The co-located client alone costs ≈23 µs/query against ≈71 µs/query total for vanilla,
-  which caps the throughput ratio near 3x even with a zero-cost proxy and database. STRIDE does flatten tail latency
+- **Benchmark D fails its gates on this machine.** Measured CPU split during the Rowtrap phase: Go client ≈4.1 cores,
+  Rowtrap ≈1.7, PostgreSQL ≈1. The co-located client alone costs ≈23 µs/query against ≈71 µs/query total for vanilla,
+  which caps the throughput ratio near 3x even with a zero-cost proxy and database. Rowtrap does flatten tail latency
   (p99 3.51x better) because vanilla's PostgreSQL backends are starved unevenly.
 
 ### Plan preservation (`EXPLAIN (FORMAT JSON)`)
@@ -137,10 +137,10 @@ What this shows, honestly:
 The batch keeps the per-key index path the original query used:
 
 ```text
-$ stride rewrite --sql "SELECT id, product_id, qty, price_cents FROM order_items WHERE order_id = 1501 ORDER BY id" --keys 1501,1502,1503
-SELECT __stride_k.__stride_idx, __stride_sub.* FROM unnest(ARRAY[1501, 1502, 1503]::bigint[]) WITH ORDINALITY AS __stride_k(__stride_val, __stride_idx)
-CROSS JOIN LATERAL (SELECT id, product_id, qty, price_cents FROM order_items WHERE order_id = __stride_k.__stride_val ORDER BY id) AS __stride_sub
-ORDER BY __stride_k.__stride_idx
+$ rowtrap rewrite --sql "SELECT id, product_id, qty, price_cents FROM order_items WHERE order_id = 1501 ORDER BY id" --keys 1501,1502,1503
+SELECT __rowtrap_k.__rowtrap_idx, __rowtrap_sub.* FROM unnest(ARRAY[1501, 1502, 1503]::bigint[]) WITH ORDINALITY AS __rowtrap_k(__rowtrap_val, __rowtrap_idx)
+CROSS JOIN LATERAL (SELECT id, product_id, qty, price_cents FROM order_items WHERE order_id = __rowtrap_k.__rowtrap_val ORDER BY id) AS __rowtrap_sub
+ORDER BY __rowtrap_k.__rowtrap_idx
 
 EXPLAIN (FORMAT JSON) plan tree:
 Nested Loop
@@ -161,11 +161,11 @@ docker compose down -v
 
 The stack runs:
 - `postgres` (17-alpine, seeded on first boot from `scripts/seed.sql`)
-- `baseline` (`stride audit`, zero rewrite, 2 ms RTT)
-- `stride` (`stride proxy`, 2 ms RTT, exposed on `127.0.0.1:6432` / `127.0.0.1:9432`)
+- `baseline` (`rowtrap audit`, zero rewrite, 2 ms RTT)
+- `rowtrap` (`rowtrap proxy`, 2 ms RTT, exposed on `127.0.0.1:6432` / `127.0.0.1:9432`)
 - `demo`, which runs the unmodified SQLAlchemy endpoint from `tests/orm_benchmark.py` through all three. It prints query collapse, the JSON identity check and the p50 speedup, and exits non-zero if responses differ.
 
-The first `--build` compiles STRIDE in Docker, which takes minutes. "20 seconds" is the demo run itself. Both runs below
+The first `--build` compiles Rowtrap in Docker, which takes minutes. "20 seconds" is the demo run itself. Both runs below
 used 5 users, and every response was byte-identical to direct PostgreSQL:
 
 | Run | Queries per request | p50 speedup | Demo time |
@@ -223,7 +223,7 @@ Forwarded without batching:
 cargo build --release
 ```
 
-Produces `target/release/stride` and `target/release/stride-keygen`. Requires Rust ≥ 1.85 (edition 2024). TLS uses
+Produces `target/release/rowtrap` and `target/release/rowtrap-keygen`. Requires Rust ≥ 1.85 (edition 2024). TLS uses
 rustls (aws-lc-rs, which needs a C toolchain and cmake).
 
 ## Verification
@@ -248,6 +248,6 @@ RUSTFLAGS="-D warnings" cargo test --workspace
 ./scripts/prove_benchmark.sh
 ```
 
-`setup_pg.sh` seeds the local `stride` database. `prove_equivalence.sh` runs 20 adversarial differential tests against
+`setup_pg.sh` seeds the local `rowtrap` database. `prove_equivalence.sh` runs 20 adversarial differential tests against
 vanilla PostgreSQL plus a disposable TLS instance on :55433. `prove_drivers.sh` runs the 5 driver wire tests, and
 `prove_benchmark.sh` runs benchmarks A1–D.

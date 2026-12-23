@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-STRIDE Empirical SQLAlchemy ORM Benchmark Suite.
+Rowtrap Empirical SQLAlchemy ORM Benchmark Suite.
 Executes an unmodified request-scoped SQLAlchemy 2.0 ORM endpoint fetching 50 orders for a cold user
 and lazily traversing:
   - order.items
   - item.product
   - top-3 order.shipping_events (ORDER BY seq_no DESC, id DESC LIMIT 3)
-Compares Vanilla PostgreSQL vs STRIDE across 20 cold distinct users, asserting 100.0% identical
+Compares Vanilla PostgreSQL vs Rowtrap across 20 cold distinct users, asserting 100.0% identical
 serialized JSON payloads, measuring p50/p95/p99 latency speedup, and reporting exact backend query collapse.
 """
 
@@ -29,7 +29,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, rela
 PG_HOST = os.environ.get("PGHOST", "127.0.0.1")
 PG_USER = os.environ.get("PGUSER", "postgres")
 PG_PASS = os.environ.get("PGPASSWORD")
-PG_DB = os.environ.get("PGDATABASE", "stride")
+PG_DB = os.environ.get("PGDATABASE", "rowtrap")
 
 
 class Base(DeclarativeBase):
@@ -176,7 +176,7 @@ def run_suite(engine: Engine, user_ids: list[int], warmup_user_id: int = 100) ->
         # Warm connection & SQLAlchemy ORM mappers on a disjoint user, then issue a SET barrier
         with Session(bind=conn) as warm_session:
             _ = render_user_orders_endpoint(warm_session, warmup_user_id)
-        conn.exec_driver_sql("SET application_name = 'stride_orm_bench'")
+        conn.exec_driver_sql("SET application_name = 'rowtrap_orm_bench'")
         gc.collect()
         gc_was_enabled = gc.isenabled()
         gc.disable()
@@ -198,17 +198,17 @@ def run_suite(engine: Engine, user_ids: list[int], warmup_user_id: int = 100) ->
 def run_compare_mode(args: argparse.Namespace) -> int:
     user_ids = list(range(args.start_user, args.start_user + args.num_users))
     vanilla_engine = create_engine(sa_url(args.vanilla_port), isolation_level="AUTOCOMMIT")
-    stride_engine = create_engine(sa_url(args.stride_port), isolation_level="AUTOCOMMIT")
+    rowtrap_engine = create_engine(sa_url(args.rowtrap_port), isolation_level="AUTOCOMMIT")
 
     try:
         v_resps, v_lats = run_suite(vanilla_engine, user_ids, warmup_user_id=100)
 
-        # Warm STRIDE connection on disjoint user_id=100, flush MicroBuffer immediately via SET barrier,
-        # and reset STRIDE telemetry before timing the 20 cold distinct users.
-        with stride_engine.connect() as conn:
+        # Warm Rowtrap connection on disjoint user_id=100, flush MicroBuffer immediately via SET barrier,
+        # and reset Rowtrap telemetry before timing the 20 cold distinct users.
+        with rowtrap_engine.connect() as conn:
             with Session(bind=conn) as warm_session:
                 _ = render_user_orders_endpoint(warm_session, 100)
-            conn.exec_driver_sql("SET application_name = 'stride_orm_bench'")
+            conn.exec_driver_sql("SET application_name = 'rowtrap_orm_bench'")
             fetch_json(f"{args.metrics_url}/metrics/reset", method="POST")
             s_resps: list[str] = []
             s_lats: list[float] = []
@@ -230,7 +230,7 @@ def run_compare_mode(args: argparse.Namespace) -> int:
         metrics = fetch_json(f"{args.metrics_url}/metrics")
     finally:
         vanilla_engine.dispose()
-        stride_engine.dispose()
+        rowtrap_engine.dispose()
 
     # Strict 100.0% JSON equivalence check across all 20 cold users
     for idx, uid in enumerate(user_ids):
@@ -272,7 +272,7 @@ def run_compare_mode(args: argparse.Namespace) -> int:
         f" Vanilla Latency (ms)       : mean={v_mean:7.2f} | p50={v_p50:7.2f} | p95={v_p95:7.2f} | p99={v_p99:7.2f}"
     )
     print(
-        f" STRIDE  Latency (ms)       : mean={s_mean:7.2f} | p50={s_p50:7.2f} | p95={s_p95:7.2f} | p99={s_p99:7.2f}"
+        f" Rowtrap  Latency (ms)       : mean={s_mean:7.2f} | p50={s_p50:7.2f} | p95={s_p95:7.2f} | p99={s_p99:7.2f}"
     )
     print(
         f" Endpoint Speedup           : mean={speedup_mean:6.2f}x | p50={speedup_p50:6.2f}x | p99={speedup_p99:6.2f}x"
@@ -281,7 +281,7 @@ def run_compare_mode(args: argparse.Namespace) -> int:
         st = metrics["stage_timings_us"]
         n = max(len(user_ids), 1)
         print(
-            f" STRIDE Hot-Path (us/req)   : "
+            f" Rowtrap Hot-Path (us/req)   : "
             f"decode={st['frontend_decode_us']/n:.0f} | "
             f"ast={st['ast_analyze_us']/n:.0f} | "
             f"buf={st['buffer_lookup_us']/n:.0f} | "
@@ -314,7 +314,7 @@ def run_compare_mode(args: argparse.Namespace) -> int:
 
 def run_audit_traffic_mode(args: argparse.Namespace) -> int:
     user_ids = list(range(args.start_user, args.start_user + args.num_users))
-    audit_engine = create_engine(sa_url(args.stride_port), isolation_level="AUTOCOMMIT")
+    audit_engine = create_engine(sa_url(args.rowtrap_port), isolation_level="AUTOCOMMIT")
     try:
         with audit_engine.connect() as conn:
             conn.exec_driver_sql("SELECT 1")
@@ -334,7 +334,7 @@ def main() -> int:
     cmp_p = sub.add_parser("compare")
     cmp_p.add_argument("--label", required=True)
     cmp_p.add_argument("--vanilla-port", type=int, required=True)
-    cmp_p.add_argument("--stride-port", type=int, required=True)
+    cmp_p.add_argument("--rowtrap-port", type=int, required=True)
     cmp_p.add_argument("--metrics-url", default="http://127.0.0.1:9432")
     cmp_p.add_argument("--start-user", type=int, default=1)
     cmp_p.add_argument("--num-users", type=int, default=20)
@@ -343,7 +343,7 @@ def main() -> int:
     cmp_p.add_argument("--min-p99-speedup", type=float, default=0.0)
 
     aud_p = sub.add_parser("audit-traffic")
-    aud_p.add_argument("--stride-port", type=int, required=True)
+    aud_p.add_argument("--rowtrap-port", type=int, required=True)
     aud_p.add_argument("--metrics-url", default="http://127.0.0.1:9432")
     aud_p.add_argument("--start-user", type=int, default=61)
     aud_p.add_argument("--num-users", type=int, default=10)

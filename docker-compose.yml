@@ -1,18 +1,18 @@
-# STRIDE 20-second skeptic playground:
+# Rowtrap 20-second skeptic playground:
 #   docker compose up --build --abort-on-container-exit --exit-code-from demo
 #   docker compose down -v
 #
 # postgres  : PostgreSQL 17, seeded on first boot (10k users, 50k orders, 250k order_items)
-# baseline  : `stride audit` zero-rewrite tap with the SAME simulated 2 ms RTT (apples-to-apples)
-# stride    : `stride proxy` collapsing N+1 waterfalls, 2 ms simulated RTT to postgres
-# demo      : unmodified SQLAlchemy ORM endpoint run against baseline, stride and postgres directly
-name: stride-playground
+# baseline  : `rowtrap audit` zero-rewrite tap with the SAME simulated 2 ms RTT (apples-to-apples)
+# rowtrap    : `rowtrap proxy` collapsing N+1 waterfalls, 2 ms simulated RTT to postgres
+# demo      : unmodified SQLAlchemy ORM endpoint run against baseline, rowtrap and postgres directly
+name: rowtrap-playground
 
-x-stride-image: &stride-image
+x-rowtrap-image: &rowtrap-image
   build:
     context: .
     dockerfile: Dockerfile
-  image: stride:local
+  image: rowtrap:local
   restart: "no"
 
 services:
@@ -20,27 +20,27 @@ services:
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_DB: stride
+      POSTGRES_DB: rowtrap
       POSTGRES_HOST_AUTH_METHOD: trust
     volumes:
       - ./scripts/seed.sql:/docker-entrypoint-initdb.d/10-seed.sql:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d stride && psql -h 127.0.0.1 -U postgres -d stride -Atc 'SELECT count(*) FROM shipping_events' | grep -qx 200000"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d rowtrap && psql -h 127.0.0.1 -U postgres -d rowtrap -Atc 'SELECT count(*) FROM shipping_events' | grep -qx 200000"]
       interval: 1s
       timeout: 5s
       retries: 180
 
   baseline:
-    <<: *stride-image
+    <<: *rowtrap-image
     command: ["audit", "--listen", "0.0.0.0:6431", "--upstream", "postgres:5432", "--sim-rtt-ms", "2",
               "--metrics-listen", "0.0.0.0:9431", "--window", "3600"]
     depends_on:
       postgres:
         condition: service_healthy
 
-  stride:
-    <<: *stride-image
+  rowtrap:
+    <<: *rowtrap-image
     command: ["proxy", "--listen", "0.0.0.0:6432", "--upstream", "postgres:5432", "--sim-rtt-ms", "2",
               "--metrics-listen", "0.0.0.0:9432"]
     ports:
@@ -55,15 +55,15 @@ services:
       context: .
       dockerfile: docker/demo.Dockerfile
     environment:
-      DIRECT_DSN: "postgresql+psycopg://postgres@postgres:5432/stride"
-      BASELINE_DSN: "postgresql+psycopg://postgres@baseline:6431/stride"
-      STRIDE_DSN: "postgresql+psycopg://postgres@stride:6432/stride"
-      STRIDE_METRICS_URL: "http://stride:9432"
+      DIRECT_DSN: "postgresql+psycopg://postgres@postgres:5432/rowtrap"
+      BASELINE_DSN: "postgresql+psycopg://postgres@baseline:6431/rowtrap"
+      ROWTRAP_DSN: "postgresql+psycopg://postgres@rowtrap:6432/rowtrap"
+      ROWTRAP_METRICS_URL: "http://rowtrap:9432"
       DEMO_USERS: "5"
     depends_on:
       baseline:
         condition: service_started
-      stride:
+      rowtrap:
         condition: service_started
 
 volumes:

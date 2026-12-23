@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CI fixture: eager-loaded endpoint (2 queries total, no N+1). Connects via DATABASE_URL,
-which `stride ci-gate` rewrites to point at its passive audit tap."""
+which `rowtrap ci-gate` rewrites to point at its passive audit tap."""
 
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ import psycopg
 
 def main() -> int:
     url = os.environ["DATABASE_URL"]
-    tap_port = os.environ.get("STRIDE_PORT")
+    tap_port = os.environ.get("ROWTRAP_PORT")
     if tap_port is None or f":{tap_port}/" not in url:
-        print(f"DATABASE_URL was not rewritten to the STRIDE tap: {url}", file=sys.stderr)
+        print(f"DATABASE_URL was not rewritten to the Rowtrap tap: {url}", file=sys.stderr)
         return 1
     with psycopg.connect(url, autocommit=True) as conn, conn.cursor() as cur:
         cur.execute("SELECT id FROM orders WHERE user_id = %s ORDER BY id LIMIT 50", (34,))

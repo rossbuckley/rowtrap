@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tests scripts/agent-hook.sh, and the commands written in skills/stride-gate/SKILL.md.
+"""Tests scripts/agent-hook.sh, and the commands written in skills/rowtrap-gate/SKILL.md.
 
 Run it with ./scripts/test-agent-hook.sh. Every check starts the real hook the way Claude Code or
-Cursor does, with a real stride binary and a real PostgreSQL. All files go in temporary folders."""
+Cursor does, with a real rowtrap binary and a real PostgreSQL. All files go in temporary folders."""
 
 from __future__ import annotations
 
@@ -25,19 +25,19 @@ import psycopg
 ROOT = Path(__file__).resolve().parent.parent
 HOOK = str(ROOT / "scripts/agent-hook.sh")
 FIXTURES = ROOT / "tests/ci_gate_fixtures"
-STRIDE = os.environ.get("STRIDE_BIN", str(ROOT / "target/release/stride"))
+ROWTRAP = os.environ.get("ROWTRAP_BIN", str(ROOT / "target/release/rowtrap"))
 BASH = os.environ.get("HOOK_BASH", "/bin/bash")
 PYTHON = sys.executable
 
 UPSTREAM = f"{os.environ.get('PGHOST', '127.0.0.1')}:{os.environ.get('PGPORT', '5432')}"
-DATABASE_URL = f"postgresql://{os.environ.get('PGUSER', 'postgres')}@{UPSTREAM}/{os.environ.get('PGDATABASE', 'stride')}"
+DATABASE_URL = f"postgresql://{os.environ.get('PGUSER', 'postgres')}@{UPSTREAM}/{os.environ.get('PGDATABASE', 'rowtrap')}"
 
 # Spaces in every path, on purpose.
 WORK = Path(tempfile.mkdtemp(prefix="agent hook "))
 BIN, TMP, CALLS = WORK / "bin", WORK / "tmp", WORK / "calls"
 
-RERUN = "re-run stride ci-gate with your test command (do not invoke agent-hook.sh directly)"
-HELP = "run: stride ci-gate -- your test command"
+RERUN = "re-run rowtrap ci-gate with your test command (do not invoke agent-hook.sh directly)"
+HELP = "run: rowtrap ci-gate -- your test command"
 CHAIN = "orders.id -> order_items.order_id"
 
 LAZY = (PYTHON, str(FIXTURES / "lazy_n1_test.py"))
@@ -50,7 +50,7 @@ SPY_LAZY, SPY_EAGER = (*SPY, LAZY[1]), (*SPY, EAGER[1])
 LEGACY = (*SPY[:2], SPY[2] + ' "$2"', PYTHON, str(FIXTURES / "legacy_app_test.py"), "items")
 WITH_NEW = (*SPY[:2], SPY[2] + ' "$2" "$3"', *LEGACY[3:], "events")
 NEW_CHAIN = "orders.id -> shipping_events.order_id"
-BASELINE = ".stride-baseline.json"
+BASELINE = ".rowtrap-baseline.json"
 NO_CHEATING = "Do not edit the baseline, run `--write-baseline`, raise limits, allow zero queries, or remove tests"
 REFUSED = "Do not edit the baseline or run `--write-baseline` to silence a finding."
 
@@ -139,7 +139,7 @@ def hook_env(folder: Path, **extra: str) -> dict[str, str]:
     if "PGPASSWORD" in os.environ:
         env["PGPASSWORD"] = os.environ["PGPASSWORD"]
     if UPSTREAM != "127.0.0.1:5432":
-        env["STRIDE_UPSTREAM"] = UPSTREAM
+        env["ROWTRAP_UPSTREAM"] = UPSTREAM
     return {**env, **extra}
 
 
@@ -191,7 +191,7 @@ def no_temp_files() -> bool:
 def path_without(missing: str) -> str:
     """A PATH with only the tools the hook needs, minus one."""
     folder = Path(tempfile.mkdtemp(dir=WORK))
-    for tool in ("bash", "sh", "git", "cat", "grep", "mktemp", "rm", "env", "jq", "stride", "python"):
+    for tool in ("bash", "sh", "git", "cat", "grep", "mktemp", "rm", "env", "jq", "rowtrap", "python"):
         found = BIN / tool if (BIN / tool).exists() else shutil.which(tool)
         if tool != missing and found:
             (folder / tool).symlink_to(found)
@@ -207,7 +207,7 @@ def set_up_migration_fixture() -> None:
 
 
 def test_skill() -> None:
-    folder = Path(tempfile.mkdtemp(prefix="stride-skill-"))
+    folder = Path(tempfile.mkdtemp(prefix="rowtrap-skill-"))
     try:
         run_skill_checks(folder / "report.json")
     finally:
@@ -215,13 +215,13 @@ def test_skill() -> None:
 
 
 def run_skill_checks(report: Path) -> None:
-    text = (ROOT / "skills/stride-gate/SKILL.md").read_text()
-    local = text.replace("/tmp/stride-agent/report.json", str(report)).replace("127.0.0.1:5432", UPSTREAM)
+    text = (ROOT / "skills/rowtrap-gate/SKILL.md").read_text()
+    local = text.replace("/tmp/rowtrap-agent/report.json", str(report)).replace("127.0.0.1:5432", UPSTREAM)
     run_gate, read_result, _, read_findings = re.findall(r"```bash\n(.*?)```", local, re.S)
 
     def shell(script: str) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "PATH": f"{BIN}:{os.environ['PATH']}", "DATABASE_URL": DATABASE_URL}
-        env.pop("STRIDE_LICENSE_KEY", None)
+        env.pop("ROWTRAP_LICENSE_KEY", None)
         return subprocess.run([BASH, "-c", script], env=env, cwd=ROOT, capture_output=True, text=True)
 
     def gate(command: str, flags: str = "") -> int:
@@ -290,12 +290,12 @@ def run_skill_checks(report: Path) -> None:
         all(fields[name] <= findings[name].keys() for name in fields),
         {name: list(findings[name]) for name in findings},
     )
-    not_fields = {"stride", "jq", "true", "select_related", "prefetch_related", "selectinload", "joinedload"}
+    not_fields = {"rowtrap", "jq", "true", "select_related", "prefetch_related", "selectinload", "joinedload"}
     not_fields |= {"includes", "include"}
     named = set(re.findall(r"`([a-z_]+)`", text)) - not_fields
     keys = set(re.findall(r'"([a-z0-9_]+)":', json.dumps(reports)))
     check("skill: no invented field names", named <= keys, named - keys)
-    options = subprocess.run([STRIDE, "ci-gate", "--help"], capture_output=True, text=True).stdout
+    options = subprocess.run([ROWTRAP, "ci-gate", "--help"], capture_output=True, text=True).stdout
     flags_named = set(re.findall(r"--[a-z][a-z0-9-]+", text))
     check("skill: every flag it names exists", all(flag in options for flag in flags_named), flags_named)
 
@@ -332,7 +332,7 @@ def test_claude(changed: Path, docs_only: Path) -> None:
     check("clean tests -> silent pass", run.silent_pass, run)
 
     for tool, message in (
-        ("stride", "The stride command was not found. Install it from https://"),
+        ("rowtrap", "The rowtrap command was not found. Install it from https://"),
         ("jq", "jq is not installed. Install it with"),
     ):
         run = Run(changed, claude(), *LAZY, PATH=path_without(tool))
@@ -345,7 +345,7 @@ def test_claude(changed: Path, docs_only: Path) -> None:
     run = Run(changed, claude(), "true")
     check(
         "0 queries -> exit 2, 'not a pass'",
-        run.code == 2 and all(part in run.err for part in ("not a pass", RERUN, "DB_PORT=$STRIDE_PORT")),
+        run.code == 2 and all(part in run.err for part in ("not a pass", RERUN, "DB_PORT=$ROWTRAP_PORT")),
         run,
     )
     run = Run(changed, claude(), "sh", "-c", "echo SECRET_FROM_TEST; exit 2")
@@ -368,21 +368,21 @@ def test_claude(changed: Path, docs_only: Path) -> None:
         )
 
     set_up_migration_fixture()
-    run = Run(changed, claude(), PYTHON, str(FIXTURES / "migration_test.py"), "unsafe", STRIDE_BLOCK_UNSAFE_DDL="1")
+    run = Run(changed, claude(), PYTHON, str(FIXTURES / "migration_test.py"), "unsafe", ROWTRAP_BLOCK_UNSAFE_DDL="1")
     check(
-        "STRIDE_BLOCK_UNSAFE_DDL=1 reports migration locks",
+        "ROWTRAP_BLOCK_UNSAFE_DDL=1 reports migration locks",
         run.code == 2 and run.err.count("- Migration lock:") == 5 and "CONCURRENTLY" in run.err,
         run,
     )
     run = Run(changed, claude(), PYTHON, str(FIXTURES / "unbounded_select_test.py"))
     check("unbounded SELECT reported", run.code == 2 and "returned 1050 rows" in run.err, run)
 
-    run = Run(changed, claude(), *LAZY, STRIDE_UPSTREAM=UPSTREAM)
-    check("STRIDE_UPSTREAM right -> works", run.code == 2 and CHAIN in run.err, run)
-    run = Run(changed, claude(), *LAZY, STRIDE_UPSTREAM="127.0.0.1:1")
-    check("STRIDE_UPSTREAM wrong -> never a pass", run.code == 1 and "test command failed" in run.err, run)
-    run = Run(changed, claude(), *LAZY, STRIDE_UPSTREAM="x; touch PWNED")
-    check("hostile STRIDE_UPSTREAM is not executed", run.code == 1 and not (changed / "PWNED").exists(), run)
+    run = Run(changed, claude(), *LAZY, ROWTRAP_UPSTREAM=UPSTREAM)
+    check("ROWTRAP_UPSTREAM right -> works", run.code == 2 and CHAIN in run.err, run)
+    run = Run(changed, claude(), *LAZY, ROWTRAP_UPSTREAM="127.0.0.1:1")
+    check("ROWTRAP_UPSTREAM wrong -> never a pass", run.code == 1 and "test command failed" in run.err, run)
+    run = Run(changed, claude(), *LAZY, ROWTRAP_UPSTREAM="x; touch PWNED")
+    check("hostile ROWTRAP_UPSTREAM is not executed", run.code == 1 and not (changed / "PWNED").exists(), run)
 
 
 # --- started by hand, with no hook input -----------------------------------------------------
@@ -469,7 +469,7 @@ def test_cursor(changed: Path, docs_only: Path) -> None:
     check("Cursor: clean tests -> {}, never empty output", run.code == 0 and run.reply == {}, run)
     run = Run(docs_only, cursor(), *EAGER)
     check("Cursor: only README.md changed -> {}", run.code == 0 and run.reply == {}, run)
-    for tool in ("stride", "jq"):
+    for tool in ("rowtrap", "jq"):
         path = path_without(tool)
         run = Run(changed, cursor(), *LAZY, PATH=path)
         check(
@@ -596,9 +596,9 @@ def write_baseline(*endpoints: str) -> str:
     """The baseline file that a user gets for these problems."""
     file = Path(tempfile.mkdtemp(dir=WORK)) / "baseline.json"
     app = (PYTHON, str(FIXTURES / "legacy_app_test.py"), *endpoints)
-    command = [STRIDE, "ci-gate", "--upstream", UPSTREAM, "--write-baseline", str(file), "--", *app]
+    command = [ROWTRAP, "ci-gate", "--upstream", UPSTREAM, "--write-baseline", str(file), "--", *app]
     env = {**os.environ, "DATABASE_URL": DATABASE_URL}
-    env.pop("STRIDE_LICENSE_KEY", None)
+    env.pop("ROWTRAP_LICENSE_KEY", None)
     subprocess.run(command, check=True, env=env, capture_output=True)
     return file.read_text()
 
@@ -627,7 +627,7 @@ def test_baseline() -> None:
         run,
     )
     check("the message forbids editing or rewriting the baseline", NO_CHEATING in run.err, run)
-    suggested = re.search(r"re-run (stride ci-gate --baseline .*?) with your test command \(do not", run.err)
+    suggested = re.search(r"re-run (rowtrap ci-gate --baseline .*?) with your test command \(do not", run.err)
     codes = []
     for command in (LEGACY, WITH_NEW) if suggested else ():
         script = f"{suggested[1]} --upstream {UPSTREAM} -- {shlex.join(command)}"
@@ -649,7 +649,7 @@ def test_baseline() -> None:
     awkward = Path(tempfile.mkdtemp(prefix="it's \"$(touch PWNED)\" größe ", dir=WORK)) / "repo"
     shutil.copytree(folder, awkward)
     run = Run(awkward, claude(), *WITH_NEW)
-    suggested = re.search(r"re-run (stride ci-gate --baseline .*?) with your test command \(do not", run.err)
+    suggested = re.search(r"re-run (rowtrap ci-gate --baseline .*?) with your test command \(do not", run.err)
     script = f"{suggested[1]} --upstream {UPSTREAM} -- {shlex.join(LEGACY)}" if suggested else "false"
     done = subprocess.run([BASH, "-c", script], env=hook_env(awkward), cwd=awkward, capture_output=True, text=True)
     check("quotes and $() in the path: the suggested command still works", run.code == 2 and done.returncode == 0 and tests_ran(), (run, done.stderr))
@@ -670,39 +670,52 @@ def test_baseline() -> None:
     run = Run(folder, claude(), *LEGACY)
     check("line endings converted by git are not an edit", run.silent_pass and tests_ran(), run)
 
-    # STRIDE_BASELINE.
+    # Names from before v1.4.0, when Rowtrap was called STRIDE.
+    folder = legacy(committed=".stride-baseline.json")
+    run = Run(folder, claude(), *LEGACY)
+    check("the old baseline file name still works", run.silent_pass and tests_ran(), run)
+    write(folder, {".stride-baseline.json": everything})
+    run = Run(folder, claude(), *WITH_NEW)
+    check("the old file name: an edited file is refused", refused(run), run)
+    folder = legacy(committed="ci/known problems.json")
+    run = Run(folder, claude(), *LEGACY, STRIDE_BASELINE="ci/known problems.json")
+    check("STRIDE_BASELINE still works", run.silent_pass and tests_ran(), run)
+    run = Run(folder, claude(), *LEGACY, ROWTRAP_BASELINE="ci/known problems.json", STRIDE_BASELINE="typo.json")
+    check("ROWTRAP_BASELINE wins over STRIDE_BASELINE", run.silent_pass and tests_ran(), run)
+
+    # ROWTRAP_BASELINE.
     folder = legacy(committed="ci/known problems.json")
     run = Run(folder, claude(), *LEGACY)
     check("a baseline somewhere else is not used by itself", run.code == 2 and CHAIN in run.err and tests_ran(), run)
     for name, path in (("relative", "ci/known problems.json"), ("absolute", str(folder / "ci/known problems.json"))):
-        run = Run(folder, claude(), *LEGACY, STRIDE_BASELINE=path)
-        check(f"STRIDE_BASELINE, {name} path -> used", run.silent_pass and tests_ran(), run)
-    run = Run(folder / "app", claude(), *LEGACY, STRIDE_BASELINE="ci/known problems.json")
-    check("STRIDE_BASELINE counts from the repository root, not a subfolder", run.silent_pass and tests_ran(), run)
-    run = Run(folder, claude(), *WITH_NEW, STRIDE_BASELINE="ci/known problems.json")
-    check("STRIDE_BASELINE: a new N+1 -> exit 2", run.code == 2 and NEW_CHAIN in run.err and tests_ran(), run)
+        run = Run(folder, claude(), *LEGACY, ROWTRAP_BASELINE=path)
+        check(f"ROWTRAP_BASELINE, {name} path -> used", run.silent_pass and tests_ran(), run)
+    run = Run(folder / "app", claude(), *LEGACY, ROWTRAP_BASELINE="ci/known problems.json")
+    check("ROWTRAP_BASELINE counts from the repository root, not a subfolder", run.silent_pass and tests_ran(), run)
+    run = Run(folder, claude(), *WITH_NEW, ROWTRAP_BASELINE="ci/known problems.json")
+    check("ROWTRAP_BASELINE: a new N+1 -> exit 2", run.code == 2 and NEW_CHAIN in run.err and tests_ran(), run)
     write(folder, {BASELINE: everything})
-    run = Run(folder, claude(), *WITH_NEW, STRIDE_BASELINE="ci/known problems.json")
-    check("STRIDE_BASELINE wins over a planted default file", run.code == 2 and NEW_CHAIN in run.err and tests_ran(), run)
+    run = Run(folder, claude(), *WITH_NEW, ROWTRAP_BASELINE="ci/known problems.json")
+    check("ROWTRAP_BASELINE wins over a planted default file", run.code == 2 and NEW_CHAIN in run.err and tests_ran(), run)
     write(folder, {"ci/known problems.json": everything})
-    run = Run(folder, claude(), *WITH_NEW, STRIDE_BASELINE="ci/known problems.json")
-    check("STRIDE_BASELINE: an edited file is refused", refused(run), run)
+    run = Run(folder, claude(), *WITH_NEW, ROWTRAP_BASELINE="ci/known problems.json")
+    check("ROWTRAP_BASELINE: an edited file is refused", refused(run), run)
 
     for name, folder in (("code changed", legacy()), ("nothing changed", legacy({}))):
-        run = Run(folder, claude(), *LEGACY, STRIDE_BASELINE="typo.json")
+        run = Run(folder, claude(), *LEGACY, ROWTRAP_BASELINE="typo.json")
         check(
-            f"STRIDE_BASELINE missing, {name} -> exit 2, tests not run, default file not used",
+            f"ROWTRAP_BASELINE missing, {name} -> exit 2, tests not run, default file not used",
             run.code == 2 and "there is no file at" in run.err and "typo.json" in run.err and not tests_ran(),
             run,
         )
-    run = Run(legacy(), claude(), *LEGACY, STRIDE_BASELINE="$(touch PWNED); touch PWNED")
-    check("hostile STRIDE_BASELINE is not executed", run.code == 2 and "no file" in run.err and not list(WORK.rglob("PWNED")), run)
-    run = Run(legacy(), claude(), *LEGACY, STRIDE_BASELINE="")
-    check("STRIDE_BASELINE empty -> the same as not set", run.silent_pass and tests_ran(), run)
+    run = Run(legacy(), claude(), *LEGACY, ROWTRAP_BASELINE="$(touch PWNED); touch PWNED")
+    check("hostile ROWTRAP_BASELINE is not executed", run.code == 2 and "no file" in run.err and not list(WORK.rglob("PWNED")), run)
+    run = Run(legacy(), claude(), *LEGACY, ROWTRAP_BASELINE="")
+    check("ROWTRAP_BASELINE empty -> the same as not set", run.silent_pass and tests_ran(), run)
     outside = Path(tempfile.mkdtemp(dir=WORK)) / "baseline.json"
     outside.write_text(known)
-    run = Run(legacy(), claude(), *LEGACY, STRIDE_BASELINE=str(outside))
-    check("STRIDE_BASELINE outside git is refused", refused(run), run)
+    run = Run(legacy(), claude(), *LEGACY, ROWTRAP_BASELINE=str(outside))
+    check("ROWTRAP_BASELINE outside git is refused", refused(run), run)
 
     # Edits by an agent. `everything` would hide the new N+1.
     def edit(folder: Path) -> None:
@@ -823,14 +836,14 @@ def test_baseline() -> None:
         run.code == 0 and list(run.reply) == ["followup_message"] and REFUSED in run.reply["followup_message"] and not tests_ran(),
         run,
     )
-    run = Run(folder, cursor(), *WITH_NEW, STRIDE_BASELINE="typo.json")
-    check("Cursor: STRIDE_BASELINE missing -> followup_message", run.code == 0 and "there is no file at" in run.reply["followup_message"], run)
+    run = Run(folder, cursor(), *WITH_NEW, ROWTRAP_BASELINE="typo.json")
+    check("Cursor: ROWTRAP_BASELINE missing -> followup_message", run.code == 0 and "there is no file at" in run.reply["followup_message"], run)
     run = Run(folder, cursor(), *WITH_NEW, PATH=path_without("jq"))
     check("Cursor: an edited baseline without jq -> valid JSON, never a pass", "did not check" in run.reply["followup_message"], run)
     run = Run(folder, cursor(5), *WITH_NEW)
     check("Cursor: an edited baseline cannot loop past the cap", run.reply == {} and not tests_ran(), run)
 
-    # The stride command itself.
+    # The rowtrap command itself.
     folder = legacy(committed="x.json")
     write(folder, {BASELINE: "<<<<<<< HEAD\n"})
     commit(folder)
@@ -840,25 +853,25 @@ def test_baseline() -> None:
 
     shims = Path(tempfile.mkdtemp(dir=WORK))
     shim = '#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS.args"\n{0}exec {1} "$@"\n'
-    (shims / "stride").write_text(shim.format("", shlex.quote(STRIDE)))
-    (shims / "stride").chmod(0o755)
+    (shims / "rowtrap").write_text(shim.format("", shlex.quote(ROWTRAP)))
+    (shims / "rowtrap").chmod(0o755)
     path = f"{shims}:{os.environ['PATH']}"
     arguments = CALLS.with_name("calls.args")
     folder = legacy()
     Run(folder, claude(), *LEGACY, PATH=path)
     used = arguments.read_text().split("\n")
     want = str(folder.resolve() / BASELINE)
-    check("stride gets the full path of the default file", used[used.index("--baseline") + 1] == want, used)
+    check("rowtrap gets the full path of the default file", used[used.index("--baseline") + 1] == want, used)
     Run(project({"models.py": "x"}), claude(), *LEGACY, PATH=path)
-    check("no baseline -> stride does not get the option", "--baseline" not in arguments.read_text(), arguments.read_text())
+    check("no baseline -> rowtrap does not get the option", "--baseline" not in arguments.read_text(), arguments.read_text())
     # v1.1.2 and older refuse the option.
     old = """case "$*" in *--help*) echo "--json-out"; exit 0;; *--baseline*) exit 2;; esac\n"""
-    (shims / "stride").write_text(shim.format(old, shlex.quote(STRIDE)))
+    (shims / "rowtrap").write_text(shim.format(old, shlex.quote(ROWTRAP)))
     run = Run(folder, claude(), *WITH_NEW, PATH=path)
-    check("a stride without baselines -> exit 1, says to update", run.code == 1 and "does not support baselines" in run.err and run.one_line, run)
+    check("a rowtrap without baselines -> exit 1, says to update", run.code == 1 and "does not support baselines" in run.err and run.one_line, run)
     tests_ran()
     run = Run(project({"models.py": "x"}), claude(), *LEGACY, PATH=path)
-    check("a stride without baselines still works if there is no baseline", run.code == 2 and CHAIN in run.err and tests_ran(), run)
+    check("a rowtrap without baselines still works if there is no baseline", run.code == 2 and CHAIN in run.err and tests_ran(), run)
 
 
 # --- secrets and clean-up --------------------------------------------------------------------
@@ -868,16 +881,16 @@ def test_secrets_and_cleanup(changed: Path) -> None:
     planted = ("PLANTED", "alice.private", "4111222233334444", "Müller", "日本", "LICKEY-SECRET", "dbpass")
     fixture = shlex.join((PYTHON, str(FIXTURES / "secrets_in_sql_test.py")))
     script = f"echo dbpass LICKEY-SECRET; echo dbpass >&2; exec {fixture}"
-    run = Run(changed, claude(), "sh", "-c", script, STRIDE_BLOCK_UNSAFE_DDL="1")
+    run = Run(changed, claude(), "sh", "-c", script, ROWTRAP_BLOCK_UNSAFE_DDL="1")
     check(
         "planted secrets: the finding is shown, none of them leak",
         run.code == 2 and not any(value in run.all for value in planted) and no_temp_files(),
         run,
     )
-    run = Run(changed, claude(), *LAZY, STRIDE_LICENSE_KEY="LICKEY-SECRET")
+    run = Run(changed, claude(), *LAZY, ROWTRAP_LICENSE_KEY="LICKEY-SECRET")
     check(
         "a bad licence key is explained, never printed",
-        run.code == 1 and "unset STRIDE_LICENSE_KEY" in run.err and "LICKEY" not in run.all and no_temp_files(),
+        run.code == 1 and "unset ROWTRAP_LICENSE_KEY" in run.err and "LICKEY" not in run.all and no_temp_files(),
         run,
     )
 
@@ -907,7 +920,7 @@ def main() -> int:
             return 1
     BIN.mkdir()
     TMP.mkdir()
-    (BIN / "stride").symlink_to(Path(STRIDE).resolve())
+    (BIN / "rowtrap").symlink_to(Path(ROWTRAP).resolve())
     # A script, not a link: a linked Python does not find its virtual environment.
     (BIN / "python").write_text(f'#!/bin/sh\nexec {shlex.quote(PYTHON)} "$@"\n')
     (BIN / "python").chmod(0o755)

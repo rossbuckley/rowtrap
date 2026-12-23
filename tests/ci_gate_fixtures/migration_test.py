@@ -11,7 +11,7 @@ import sys
 
 import psycopg
 
-SCHEMA = "stride_gate_fixture"
+SCHEMA = "rowtrap_gate_fixture"
 UNSAFE = [
     f"CREATE INDEX idx_t_ref ON {SCHEMA}.t (ref)",
     f"ALTER TABLE {SCHEMA}.t ADD CONSTRAINT fk_ref FOREIGN KEY (ref) REFERENCES {SCHEMA}.r (id)",

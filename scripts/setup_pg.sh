@@ -6,14 +6,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PGHOST="${PGHOST:-127.0.0.1}"
 PGPORT="${PGPORT:-5432}"
 PGUSER="${PGUSER:-postgres}"
-PGDATABASE="${PGDATABASE:-stride}"
+PGDATABASE="${PGDATABASE:-rowtrap}"
 TLS_PGPORT="${TLS_PGPORT:-55433}"
-TLS_PGDATA="/tmp/stride_pgdata_tls"
-TLS_CERT_DIR="/tmp/stride_tls_certs"
+TLS_PGDATA="/tmp/rowtrap_pgdata_tls"
+TLS_CERT_DIR="/tmp/rowtrap_tls_certs"
 
 # macOS postmaster refuses to start ("postmaster became multithreaded during startup") when the
 # inherited locale is unset or invalid. Pin a valid, deterministic locale for disposable instances.
-export LC_ALL="${STRIDE_PG_LOCALE:-C}"
+export LC_ALL="${ROWTRAP_PG_LOCALE:-C}"
 export LANG="${LC_ALL}"
 
 seed_schema() {
@@ -49,7 +49,7 @@ setup_tls_pg() {
 
     # Generate ephemeral CA and SAN server certificate (localhost + 127.0.0.1)
     openssl req -new -x509 -days 7 -nodes \
-        -subj "/CN=STRIDE Test Root CA" \
+        -subj "/CN=Rowtrap Test Root CA" \
         -keyout "${TLS_CERT_DIR}/ca.key" \
         -out "${TLS_CERT_DIR}/ca.crt" >/dev/null 2>&1
 
@@ -130,10 +130,10 @@ if pg_ready; then
 else
     echo "[setup_pg] No active PostgreSQL on ${PGHOST}:${PGPORT}; launching disposable instance..."
     if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-        echo "[setup_pg] Starting Docker container stride-pg (postgres:16-alpine) on port ${PGPORT}..."
-        docker rm -f stride-pg >/dev/null 2>&1 || true
+        echo "[setup_pg] Starting Docker container rowtrap-pg (postgres:16-alpine) on port ${PGPORT}..."
+        docker rm -f rowtrap-pg >/dev/null 2>&1 || true
         docker run -d \
-            --name stride-pg \
+            --name rowtrap-pg \
             -e POSTGRES_USER="${PGUSER}" \
             -e POSTGRES_HOST_AUTH_METHOD=trust \
             -e POSTGRES_DB=postgres \
@@ -141,7 +141,7 @@ else
             postgres:16-alpine \
             postgres -c shared_preload_libraries=pg_stat_statements -c max_connections=200 >/dev/null
     else
-        PGDATA="/tmp/stride_pgdata"
+        PGDATA="/tmp/rowtrap_pgdata"
         echo "[setup_pg] Starting local PostgreSQL via initdb/pg_ctl in ${PGDATA} on port ${PGPORT}..."
         if [ -d "${PGDATA}" ]; then
             pg_ctl -D "${PGDATA}" stop -m immediate >/dev/null 2>&1 || true

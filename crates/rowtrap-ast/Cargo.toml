@@ -1,0 +1,11 @@
+[package]
+name = "rowtrap-ast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+sqlparser.workspace = true
+rowtrap-wire = { path = "../rowtrap-wire" }
+thiserror.workspace = true

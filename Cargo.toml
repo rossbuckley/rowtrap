@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/stride-wire",
-    "crates/stride-ast",
-    "crates/stride-engine",
-    "crates/stride-cli",
-    "crates/stride-license",
+    "crates/rowtrap-wire",
+    "crates/rowtrap-ast",
+    "crates/rowtrap-engine",
+    "crates/rowtrap-cli",
+    "crates/rowtrap-license",
 ]
 
 [workspace.package]
-version = "1.3.0"
+version = "1.4.0"
 edition = "2024"
 license = "Apache-2.0"
-authors = ["STRIDE Authors"]
+authors = ["Rowtrap Authors"]
 
 [workspace.dependencies]
 base64 = "0.22"

@@ -5,11 +5,11 @@ const { Client } = pg;
 
 const PGHOST = process.env.PGHOST || "127.0.0.1";
 const VANILLA_PORT = Number(process.env.VANILLA_PORT || "5432");
-const STRIDE_PORT = Number(process.env.STRIDE_PORT || "6432");
+const ROWTRAP_PORT = Number(process.env.ROWTRAP_PORT || "6432");
 const PGUSER = process.env.PGUSER || "postgres";
 const PGPASSWORD = process.env.PGPASSWORD || undefined;
-const PGDATABASE = process.env.PGDATABASE || "stride";
-const METRICS_URL = process.env.STRIDE_METRICS_URL || "http://127.0.0.1:9432";
+const PGDATABASE = process.env.PGDATABASE || "rowtrap";
+const METRICS_URL = process.env.ROWTRAP_METRICS_URL || "http://127.0.0.1:9432";
 
 async function resetMetrics() {
   const res = await fetch(`${METRICS_URL}/metrics/reset`, { method: "POST" });
@@ -88,10 +88,10 @@ async function runNodeWorkload(port, shouldReset) {
 }
 
 const vanilla = await runNodeWorkload(VANILLA_PORT, false);
-const stride = await runNodeWorkload(STRIDE_PORT, true);
+const rowtrap = await runNodeWorkload(ROWTRAP_PORT, true);
 const m = await getMetrics();
 
-assert.deepStrictEqual(stride, vanilla, "node-postgres output diverged between Vanilla and STRIDE!");
+assert.deepStrictEqual(rowtrap, vanilla, "node-postgres output diverged between Vanilla and Rowtrap!");
 assert.equal(m.frontend_queries_total, 152, `expected 152 frontend queries, got ${m.frontend_queries_total}`);
 assert.ok(
   m.backend_queries_total <= 18,

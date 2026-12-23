@@ -1,0 +1,15 @@
+[package]
+name = "rowtrap-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+rowtrap-ast = { path = "../rowtrap-ast" }
+rowtrap-wire = { path = "../rowtrap-wire" }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true

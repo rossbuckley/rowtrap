@@ -20,7 +20,7 @@ jobs:
         image: postgres:17
         env:
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: stride
+          POSTGRES_DB: rowtrap
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready
@@ -36,14 +36,14 @@ jobs:
       - name: Install psycopg and seed the database
         run: |
           pip install --quiet "psycopg[binary]==3.3.10"
-          psql "postgresql://postgres:postgres@127.0.0.1:5432/stride" -q -v ON_ERROR_STOP=1 -f scripts/seed.sql
+          psql "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap" -q -v ON_ERROR_STOP=1 -f scripts/seed.sql
 
       - name: N+1 test (the gate is expected to fail this step)
         id: lazy
         continue-on-error: true
-        uses: rossbuckley/stride@v1.3.0
+        uses: rossbuckley/rowtrap@v1.4.0
         env:
-          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         with:
           upstream: "127.0.0.1:5432"
           test-command: "python tests/ci_gate_fixtures/lazy_n1_test.py"
@@ -60,7 +60,7 @@ jobs:
           HTML: ${{ steps.lazy.outputs.html-report }}
         run: |
           report="${RUNNER_TEMP}/lazy/n1-report.json"
-          jq -r '.audit | "\(.intercepted_queries) -> \(.projected_stride_queries), \(.queries_eliminated) eliminable, \(.chains | length) chain(s)"' "${report}"
+          jq -r '.audit | "\(.intercepted_queries) -> \(.projected_queries), \(.queries_eliminated) eliminable, \(.chains | length) chain(s)"' "${report}"
           echo "step outcome=${OUTCOME} exit-code=${EXIT_CODE}"
           test "${OUTCOME}" = "failure"
           test "${EXIT_CODE}" = "2"
@@ -70,16 +70,16 @@ jobs:
             .exit_code == 2 and .test_exit_code == 0
             and .audit.intercepted_queries == 51
             and .audit.queries_eliminated >= 40
-            and .audit.projected_stride_queries + .audit.queries_eliminated == 51
+            and .audit.projected_queries + .audit.queries_eliminated == 51
             and [.audit.chains[].join_key] == ["orders.id -> order_items.order_id"]
           ' "${report}"
 
       - name: Unbounded SELECT (the gate is expected to fail this step)
         id: unbounded
         continue-on-error: true
-        uses: rossbuckley/stride@v1.3.0
+        uses: rossbuckley/rowtrap@v1.4.0
         env:
-          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         with:
           upstream: "127.0.0.1:5432"
           test-command: "python tests/ci_gate_fixtures/unbounded_select_test.py"
@@ -87,15 +87,15 @@ jobs:
 
       - name: Create the tables that the migration changes (outside the gate)
         env:
-          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         run: python tests/ci_gate_fixtures/migration_test.py setup
 
       - name: Unsafe migration (the gate is expected to fail this step)
         id: migration
         continue-on-error: true
-        uses: rossbuckley/stride@v1.3.0
+        uses: rossbuckley/rowtrap@v1.4.0
         env:
-          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         with:
           upstream: "127.0.0.1:5432"
           test-command: "python tests/ci_gate_fixtures/migration_test.py unsafe"
@@ -115,9 +115,9 @@ jobs:
 
       - name: Eager-loaded test (must pass)
         id: eager
-        uses: rossbuckley/stride@v1.3.0
+        uses: rossbuckley/rowtrap@v1.4.0
         env:
-          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/stride"
+          DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         with:
           upstream: "127.0.0.1:5432"
           test-command: "python tests/ci_gate_fixtures/eager_test.py"
@@ -129,4 +129,4 @@ jobs:
         run: |
           test "${EXIT_CODE}" = "0"
           jq -e '.exit_code == 0 and .audit.chains == []' "${RUNNER_TEMP}/eager/n1-report.json"
-          "${RUNNER_TEMP}/stride-bin/stride" --version | grep -Fx "stride 1.3.0"
+          "${RUNNER_TEMP}/rowtrap-bin/rowtrap" --version | grep -Fx "rowtrap 1.4.0"

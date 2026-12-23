@@ -6,36 +6,36 @@ cd "${ROOT_DIR}"
 
 PGHOST="${PGHOST:-127.0.0.1}"
 PGPORT="${PGPORT:-5432}"
-STRIDE_PORT="${STRIDE_PORT:-6432}"
+ROWTRAP_PORT="${ROWTRAP_PORT:-6432}"
 METRICS_PORT="${METRICS_PORT:-9432}"
 
-if ! psql -h "${PGHOST}" -p "${PGPORT}" -U "${PGUSER:-postgres}" -d "${PGDATABASE:-stride}" -Atc "SELECT count(*) FROM order_items" 2>/dev/null | grep -q "^250000$"; then
+if ! psql -h "${PGHOST}" -p "${PGPORT}" -U "${PGUSER:-postgres}" -d "${PGDATABASE:-rowtrap}" -Atc "SELECT count(*) FROM order_items" 2>/dev/null | grep -q "^250000$"; then
     ./scripts/setup_pg.sh
 fi
 
-if [ ! -x "${ROOT_DIR}/target/release/stride" ]; then
+if [ ! -x "${ROOT_DIR}/target/release/rowtrap" ]; then
     RUSTFLAGS="-D warnings" cargo build --release
 fi
 
-STRIDE_PID=""
+ROWTRAP_PID=""
 cleanup() {
-    if [ -n "${STRIDE_PID}" ] && kill -0 "${STRIDE_PID}" 2>/dev/null; then
-        kill "${STRIDE_PID}" 2>/dev/null || true
-        wait "${STRIDE_PID}" 2>/dev/null || true
+    if [ -n "${ROWTRAP_PID}" ] && kill -0 "${ROWTRAP_PID}" 2>/dev/null; then
+        kill "${ROWTRAP_PID}" 2>/dev/null || true
+        wait "${ROWTRAP_PID}" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
 
-pkill -f "target/release/stride" 2>/dev/null || true
+pkill -f "target/release/rowtrap" 2>/dev/null || true
 sleep 0.2
 
-./target/release/stride proxy \
-    --listen "${PGHOST}:${STRIDE_PORT}" \
+./target/release/rowtrap proxy \
+    --listen "${PGHOST}:${ROWTRAP_PORT}" \
     --upstream "${PGHOST}:${PGPORT}" \
     --isolation burst \
     --burst-gap-ms 15 \
-    --metrics-listen "${PGHOST}:${METRICS_PORT}" >/tmp/stride_drivers.log 2>&1 &
-STRIDE_PID=$!
+    --metrics-listen "${PGHOST}:${METRICS_PORT}" >/tmp/rowtrap_drivers.log 2>&1 &
+ROWTRAP_PID=$!
 
 for _ in $(seq 1 40); do
     if curl -fsS "http://${PGHOST}:${METRICS_PORT}/metrics" >/dev/null 2>&1; then
@@ -45,14 +45,14 @@ for _ in $(seq 1 40); do
 done
 
 echo "================================================================================"
-echo " STRIDE MULTI-DRIVER WIRE-PROTOCOL EQUIVALENCE MATRIX"
-echo " Vanilla PostgreSQL -> ${PGHOST}:${PGPORT} | STRIDE Proxy -> ${PGHOST}:${STRIDE_PORT}"
+echo " Rowtrap MULTI-DRIVER WIRE-PROTOCOL EQUIVALENCE MATRIX"
+echo " Vanilla PostgreSQL -> ${PGHOST}:${PGPORT} | Rowtrap Proxy -> ${PGHOST}:${ROWTRAP_PORT}"
 echo "================================================================================"
 
 export PGHOST
 export VANILLA_PORT="${PGPORT}"
-export STRIDE_PORT
-export STRIDE_METRICS_URL="http://${PGHOST}:${METRICS_PORT}"
+export ROWTRAP_PORT
+export ROWTRAP_METRICS_URL="http://${PGHOST}:${METRICS_PORT}"
 
 # 1. Python psycopg v3 (Text & Binary wire format=1)
 PYTHON_BIN="${ROOT_DIR}/.venv/bin/python"

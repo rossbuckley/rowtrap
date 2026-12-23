@@ -1,12 +1,13 @@
-# STRIDE: the Postgres production-safety gate for CI
+# Rowtrap: the Postgres production-safety gate for CI
 
-[![smoke](https://github.com/rossbuckley/stride/actions/workflows/smoke.yml/badge.svg?branch=main)](https://github.com/rossbuckley/stride/actions/workflows/smoke.yml)
+[![smoke](https://github.com/rossbuckley/rowtrap/actions/workflows/smoke.yml/badge.svg?branch=main)](https://github.com/rossbuckley/rowtrap/actions/workflows/smoke.yml)
 
-**STRIDE runs your existing tests behind a PostgreSQL wire-protocol tap, and fails the build when the real queries would hurt production.** It is a single binary, written in Rust, for CI and for local use by you or your coding agent.
+**Rowtrap runs your existing tests behind a PostgreSQL wire-protocol tap, and fails the build when the real queries would hurt production.** It is a single binary, written in Rust, for CI and for local use by you or your coding agent.
 
 | Check | What it catches | Default |
 |---|---|---|
 | **N+1 queries** | one query for 50 orders, then one more per order, even when a connection pool spreads the loop out | on |
+| **Possible loops** | a query that repeats with 5 or more different values, but without a known parent query | [listed only](#possible-loops) |
 | **Unbounded `SELECT`s** | a query with no `LIMIT` that returns 1,000 rows or more | on |
 | **Dangerous migration locks** | `CREATE INDEX` without `CONCURRENTLY`, and other DDL that blocks a live table | [opt-in](#check-your-migrations) |
 
@@ -16,22 +17,24 @@
 
 **Free** locally and on public repositories. Private repositories: **$499 per organisation per year**, flat.
 
+> **Rowtrap was called STRIDE until v1.4.0.** Licence keys, baselines and the old `STRIDE_*` settings keep working. [What to change](#coming-from-stride)
+
 [Quick start](#quick-start) · [Existing problems](#already-have-problems) · [Migrations](#check-your-migrations) · [Coding agents](#claude-code-and-cursor-grok-build) · [Test results](#tested-on-real-suites) · [Limits](#limits) · [FAQ](docs/FAQ.md) · [Pricing](#pricing) · [Security](SECURITY.md)
 
-![STRIDE terminal demo](stride-terminal.gif)
+![Rowtrap terminal demo](rowtrap-terminal.gif)
 
 ## Quick start
 
 **In GitHub Actions,** replace your test step with this:
 
 ```yaml
-- uses: rossbuckley/stride@v1.3.0
+- uses: rossbuckley/rowtrap@v1.4.0
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
     upstream: "127.0.0.1:5432"
     test-command: "npm test"
-    license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
+    license-key: ${{ secrets.ROWTRAP_LICENSE_KEY }} # private repositories only
 ```
 
 | Your stack | `test-command` |
@@ -44,20 +47,20 @@
 **On your machine,** [install the binary](#run-it-locally-or-in-other-ci), then:
 
 ```bash
-DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app_test stride ci-gate -- npm test
+DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app_test rowtrap ci-gate -- npm test
 ```
 
 **On an older codebase, start with a baseline.** Record today's findings once, commit the file, and only new ones fail the build:
 
 ```bash
-DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app_test stride ci-gate --write-baseline .stride-baseline.json -- npm test
+DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app_test rowtrap ci-gate --write-baseline .rowtrap-baseline.json -- npm test
 ```
 
-Then add `baseline: .stride-baseline.json` to the action. [How baselines work](#already-have-problems).
+Then add `baseline: .rowtrap-baseline.json` to the action. [How baselines work](#already-have-problems).
 
 ### How the action works
 
-STRIDE points `DATABASE_URL` at the tap, runs your tests, and adds the report to the job summary. On x86-64 Linux it downloads a prebuilt static binary, which also runs on older distributions and Alpine, and stops if the checksum can't be verified. (In a container job the action needs `bash` and `curl`.) Other runners build it from source, which needs a Rust toolchain.
+Rowtrap points `DATABASE_URL` at the tap, runs your tests, and adds the report to the job summary. On x86-64 Linux it downloads a prebuilt static binary, which also runs on older distributions and Alpine, and stops if the checksum can't be verified. (In a container job the action needs `bash` and `curl`.) Other runners build it from source, which needs a Rust toolchain.
 
 <details>
 <summary><b>Full workflow with a PostgreSQL service</b> (copy, paste, adjust the install step)</summary>
@@ -91,13 +94,13 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements.txt
 
-      - uses: rossbuckley/stride@v1.3.0
+      - uses: rossbuckley/rowtrap@v1.4.0
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
         with:
           upstream: "127.0.0.1:5432"
           test-command: "pytest -q"
-          license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
+          license-key: ${{ secrets.ROWTRAP_LICENSE_KEY }} # private repositories only
 ```
 
 </details>
@@ -107,13 +110,13 @@ jobs:
 If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 
 ```yaml
-- uses: rossbuckley/stride@v1.3.0
+- uses: rossbuckley/rowtrap@v1.4.0
   env:
     DB_HOST: "127.0.0.1"
   with:
     upstream: "127.0.0.1:5432"
-    test-command: "DB_PORT=$STRIDE_PORT python manage.py test"
-    license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
+    test-command: "DB_PORT=$ROWTRAP_PORT python manage.py test"
+    license-key: ${{ secrets.ROWTRAP_LICENSE_KEY }} # private repositories only
 ```
 
 ### Check your migrations
@@ -121,14 +124,14 @@ If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 Turn on `block-unsafe-ddl` in the step that runs your migrations:
 
 ```yaml
-- uses: rossbuckley/stride@v1.3.0
+- uses: rossbuckley/rowtrap@v1.4.0
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
     upstream: "127.0.0.1:5432"
     test-command: "alembic upgrade head"
     block-unsafe-ddl: "true"
-    license-key: ${{ secrets.STRIDE_LICENSE_KEY }} # private repositories only
+    license-key: ${{ secrets.ROWTRAP_LICENSE_KEY }} # private repositories only
 ```
 
 It flags `CREATE INDEX` and `DROP INDEX` without `CONCURRENTLY`, `FOREIGN KEY` and `CHECK` constraints added without `NOT VALID`, and `ALTER COLUMN … TYPE`.
@@ -137,47 +140,47 @@ It flags `CREATE INDEX` and `DROP INDEX` without `CONCURRENTLY`, `FOREIGN KEY` a
 
 ## Claude Code and Cursor (Grok Build)
 
-An optional hook runs your tests behind STRIDE when the agent finishes a turn that changed database code. If a check fails:
+An optional hook runs your tests behind Rowtrap when the agent finishes a turn that changed database code. If a check fails:
 
 1. The agent gets the findings: the SQL with its values hidden, the join key or lock, and how to fix it. In Claude Code the hook exits `2`. In Cursor it sends a follow-up message.
 2. The agent changes the query or the migration.
-3. The [STRIDE skill](skills/stride-gate/SKILL.md) tells it to run the gate again until it exits `0`, before you review the diff.
+3. The [Rowtrap skill](skills/rowtrap-gate/SKILL.md) tells it to run the gate again until it exits `0`, before you review the diff.
 
 The hook can't trap the agent in a loop: it steps in once per turn in Claude Code, and at most 5 times in Cursor. It also refuses a baseline with uncommitted changes, so an agent can't quietly add its own N+1 to the list. Agent runs are free and need no licence key. Setup, including Codex CLI and Gemini CLI: [docs/AGENTS.md](docs/AGENTS.md).
 
 ## What a failure looks like
 
-These are unedited v1.3.0 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
+These are unedited v1.4.0 reports. Values are hidden by default: strings show as `'?'` and numbers as `?`. Each of these builds exits `2`.
 
 **N+1**, from [`lazy_n1_test.py`](tests/ci_gate_fixtures/lazy_n1_test.py), a test that passes while running 51 queries:
 
 ````markdown
-## ❌ STRIDE Gate: FAIL: N+1 policy violation
+## ❌ Rowtrap Gate: FAIL: N+1 policy violation
 
-`python3 lazy_n1_test.py` | license: **community** | STRIDE 1.3.0
+`python3 lazy_n1_test.py` | license: **community** | Rowtrap 1.4.0
 
 | Policy | Limit | Observed | Result |
 |---|---:|---:|:---:|
 | `max-n1-chains` | 0 | 1 | **FAIL** |
 | `max-unbounded-rows` | 1000 | none | pass |
 
-**51 queries intercepted → 5 with STRIDE** (46 eliminated, 10.20x collapse, 90.2% fewer backend round trips; ~92.0 ms saved at 2.0 ms RTT).
+**51 queries intercepted → 5 with Rowtrap** (46 eliminated, 10.20x collapse, 90.2% fewer backend round trips; ~92.0 ms saved at 2.0 ms RTT).
 
 ### Waste summary
 
-**1 N+1 chain took 98.0% of all queries and 75.4% of the DB time.** 46 of these 50 queries are avoidable.
+**1 N+1 chain took 98.0% of all queries and 36.0% of the DB time.** 46 of these 50 queries are avoidable.
 
 | Chain | Origin | Queries | DB Time | Share of Total |
 |---|---|---:|---:|---|
-| `orders.id -> order_items.order_id` | - | 50 | 5.1 ms | 75.4% of DB time, 98.0% of queries |
-| **Whole run** | | 51 | 6.7 ms | |
+| `orders.id -> order_items.order_id` | - | 50 | 2.6 ms | 36.0% of DB time, 98.0% of queries |
+| **Whole run** | | 51 | 7.3 ms | |
 
 _DB time is the round trip of each query, measured on the wire and added up over all connections._
 
 ### Detected N+1 waterfall chains
 
 #### Chain 1: `orders.id -> order_items.order_id` — **violates policy**
-50 child queries for one parent result → 4 with STRIDE (3 batched) — **12.5x amplification**, 46 round trips eliminated
+50 child queries for one parent result → 4 with Rowtrap (3 batched) — **12.5x amplification**, 46 round trips eliminated
 
 Parent:
 ```sql
@@ -220,20 +223,26 @@ _Fix: Add a LIMIT and paginate, or stream the rows with a cursor. The result gro
 
 **CREATE INDEX without CONCURRENTLY**: Takes a SHARE lock: every write to the table waits until the index is built.
 ```sql
-CREATE INDEX idx_t_ref ON stride_gate_fixture.t (ref)
+CREATE INDEX idx_t_ref ON rowtrap_gate_fixture.t (ref)
 ```
 _Fix: Use CREATE INDEX CONCURRENTLY, outside a transaction._
 ````
 
 ### What the waste summary shows
 
-For each N+1, the report gives its share of all queries and of the time spent waiting for PostgreSQL. The chain that costs the most time comes first. STRIDE times each query on the wire, from sending it to PostgreSQL until the answer is complete, and sends no queries of its own to do so.
+For each N+1, the report gives its share of all queries and of the time spent waiting for PostgreSQL. The chain that costs the most time comes first. Rowtrap times each query on the wire, from sending it to PostgreSQL until the answer is complete, and sends no queries of its own to do so.
 
-- **The numbers describe what STRIDE saw:** your test run in `ci-gate`, or the observed traffic in `stride audit`. Test databases are small and close by, so a share of a test run is not a share of production load, p99 latency or your RDS bill.
+- **The numbers describe what Rowtrap saw:** your test run in `ci-gate`, or the observed traffic in `rowtrap audit`. Test databases are small and close by, so a share of a test run is not a share of production load, p99 latency or your RDS bill.
 - **They change from run to run,** so they never affect the verdict and are never written to a baseline.
-- **Origin is the call site,** if your SQL says so. STRIDE reads [SQLCommenter](https://google.github.io/sqlcommenter/) and Marginalia comments, and plain ones like `/* app/views.py:42 */`. The report then shows the most common one for each N+1 and unbounded `SELECT`, for example `app/views.py:42 (/authors)`. Without comments, it shows `-`. Comments never change what is found, or a baseline.
+- **Origin is the call site,** if your SQL says so. Rowtrap reads [SQLCommenter](https://google.github.io/sqlcommenter/) and Marginalia comments, and plain ones like `/* app/views.py:42 */`. The report then shows the most common one for each N+1 and unbounded `SELECT`, for example `app/views.py:42 (/authors)`. Without comments, it shows `-`. Comments never change what is found, or a baseline.
 
 The same results are written as JUnit XML, JSON and a self-contained HTML page. The file paths and exit code are also available as step outputs, including when the gate fails the build.
+
+### Possible loops
+
+An N+1 is only reported if Rowtrap saw where the keys came from: the rows of an earlier query. A loop over ids from a request, a file or a cache has no such query. Rowtrap lists it as a possible loop, with its call site if the SQL has one, **and the build still passes**, because a test that loads several records one by one looks the same.
+
+A loop is listed when a query with a `WHERE` runs on one connection with at least 5 different values, with no pause over 1 second. A `ROLLBACK` or a schema change ends it, so lookups in separate tests are not added up. To fail the build on them, set `max-possible-loops: "0"`, or a number you can live with. Baselines don't cover them.
 
 ## Already have problems?
 
@@ -256,33 +265,33 @@ Unmodified open-source projects, with the default settings:
 |---|---|---:|---:|---|
 | [healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 pass | 56,317 | 0 in each of 3 runs |
 | [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLAlchemy, psycopg 3 | 58 of 58 pass | about 580 | 0 |
-| [Umami](https://github.com/umami-software/umami) API suite | Next.js, Prisma | 278 of 279 pass; the other also fails without STRIDE | about 4,980 | 0 in 11 of 12 runs; [one false positive](docs/FAQ.md#will-it-spam-our-ci-with-false-positives) in the other |
+| [Umami](https://github.com/umami-software/umami) API suite | Next.js, Prisma | 278 of 279 pass; the other also fails without Rowtrap | about 4,980 | 0 in 11 of 12 runs; [one false positive](docs/FAQ.md#will-it-spam-our-ci-with-false-positives) in the other |
 
-Healthchecks and FastAPI ran on a v1.3.0 build, and Umami on a build of the v1.2.0 code. No unbounded `SELECT`s were reported. These projects are not affiliated with STRIDE.
+Healthchecks and FastAPI ran on a v1.3.0 build, and Umami on a build of the v1.2.0 code. No unbounded `SELECT`s were reported. These projects are not affiliated with Rowtrap.
 
 A clean result means little if the gate can't fail, so [this repository's smoke test](.github/workflows/smoke.yml) checks that the published action still blocks an N+1, an unbounded `SELECT` and five unsafe migration statements.
 
 ## Limits
 
 - **PostgreSQL only.**
-- **N+1: your tests have to exercise the loop with at least 3 different parent rows.** With one or two rows, batching saves nothing, so STRIDE reports nothing.
+- **N+1: your tests have to exercise the loop with at least 3 different parent rows.** With one or two rows, batching saves nothing, so Rowtrap reports nothing.
 - **N+1: very slow loops need a setting.** A loop is only recognised if the pause between its queries stays under 500 ms. If your tests do slower work on each row, raise `burst-gap-ms`.
-- **N+1: loops spread over a connection pool are found from v1.2.0 on.** v1.1.2 and older track each connection separately, so they miss or undercount `Promise.all` over a Node pool, or goroutines in Go. STRIDE now also matches queries across connections that use the same database and user, with stricter rules than on a single connection:
+- **N+1: loops spread over a connection pool are found from v1.2.0 on.** v1.1.2 and older track each connection separately, so they miss or undercount `Promise.all` over a Node pool, or goroutines in Go. Rowtrap now also matches queries across connections that use the same database and user, with stricter rules than on a single connection:
   - **The column has to name the parent table,** like `author_id` for `authors`. A role name like `owner_id` is matched across connections only if the keys are UUIDs, because small ids are the same in every table.
   - **No more than `burst-gap-ms` (500 ms) may pass** between the parent query and the first child query, or between two child queries.
   - **Each parent query has to return at least 3 different keys.** In a chain like post → author → profile, a level that fetches one row per query is found, but not the level below it.
   - **Parallel tests should not share a database.** If one test lists authors while others each look up a different author's books, that looks exactly like an N+1. Give each worker its own database, as `pytest-django` does with `-n`. Requests within one test can look the same: one lists books, and then at least 3 of their authors sign in.
   - **Re-reading a table by the column it was listed by is ignored,** for small ids and UUIDs alike: a query that lists users, then one `WHERE users.id = …` per user. Unrelated requests do the same when they check who is signed in. On a single connection it is still reported, as in v1.1.2. An app that re-reads the signed-in user can therefore still be flagged now and then, when its pool happens to reuse the connection that ran the list. Self-references such as `categories.id` → `categories.parent_id` use another column, so they follow the first rule above.
-  - **STRIDE remembers the last 256 parent results, up to 16 MiB,** across all connections, databases and users. When that is full, the oldest result is dropped first, even if its loop is still running. Under very heavy parallel load, an N+1 can then be missed or undercounted, without a warning.
-  - **STRIDE follows at most 4,096 possible loops across connections** (16 groups of 256). When a group is full, the one that has been idle longest is dropped. On a single connection, it compares possible parents for up to 512 loops whose column doesn't name the parent, and starts over when that is full. Chains it has already found stay in the report.
-- **N+1: the parent can be a guess if ids are small and the column doesn't name it.** For a column like `assigned_object_id`, STRIDE picks the parent whose ids fit the loop best, and otherwise the most recent one. If two tables fit equally well, the reported parent can be the wrong one. The child query in the report is still right. (v1.1.2 always takes the most recent one.)
-- **N+1: some query forms are not matched:** `IN (…)` or `= ANY(…)` with a single id, `SELECT EXISTS (…)`, `SELECT … FOR UPDATE`, SQL-level `PREPARE`/`EXECUTE`, and one `INSERT` per row.
-- **N+1: loops that also write are missed.** A write on the same connection between the reads resets detection, because those reads can't safely be batched. Across connections, writes don't reset it, so such a loop can be reported.
-- **Unbounded `SELECT`: your test data has to reach the threshold.** STRIDE counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
-- **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. STRIDE can't know how big your production table is, so it also flags changes that would be quick on a small one.
-- **Query-heavy suites run slower.** The healthchecks suite (56,317 queries) took about 16% longer behind STRIDE: 12.6 s instead of 10.9 s, the average of three runs each on an Apple M5 laptop.
+  - **Rowtrap remembers the last 256 parent results, up to 16 MiB,** across all connections, databases and users. When that is full, the oldest result is dropped first, even if its loop is still running. Under very heavy parallel load, an N+1 can then be missed or undercounted, without a warning.
+  - **Rowtrap follows at most 4,096 possible loops across connections** (16 groups of 256). When a group is full, the one that has been idle longest is dropped. On a single connection, it compares possible parents for up to 512 loops whose column doesn't name the parent, and starts over when that is full. Chains it has already found stay in the report.
+- **N+1: the parent can be a guess if ids are small and the column doesn't name it.** For a column like `assigned_object_id`, Rowtrap picks the parent whose ids fit the loop best, and otherwise the most recent one. If two tables fit equally well, the reported parent can be the wrong one. The child query in the report is still right. (v1.1.2 always takes the most recent one.)
+- **N+1: some query forms are not matched:** `IN (…)` or `= ANY(…)` with a single id, `SELECT EXISTS (…)`, SQL-level `PREPARE`/`EXECUTE`, and one `INSERT` per row.
+- **N+1: loops that lock rows, write or commit on every pass are found from v1.4.0 on.** One form is still missed: if each pass writes something and then also reads a new list of 2 or more rows that doesn't belong to the loop, the loop ends there.
+- **Unbounded `SELECT`: your test data has to reach the threshold.** Rowtrap counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
+- **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. Rowtrap can't know how big your production table is, so it also flags changes that would be quick on a small one.
+- **Query-heavy suites run slower.** The healthchecks suite (56,317 queries) took about 16% longer behind Rowtrap: 12.6 s instead of 10.9 s, the average of three runs each on an Apple M5 laptop.
 - **Waste summary: some queries fit two N+1s.** The table then counts them in both, the headline once, and the report says so. It can tell for the first 4,096 different child queries of a run. The terminal lists the 5 most expensive chains and says how many more there are; the job summary and the JSON report list all of them.
-- **Call sites depend on your comments.** STRIDE shows only what they say, which can be a controller and route without a file or line. It reads nine keys (`action`, `application`, `controller`, `db_driver`, `file`, `framework`, `job`, `line`, `route`) and ignores the rest. A comment over 2,048 bytes is not read. Values are cut to 80 characters, and file paths to their last 120. For each finding, it remembers the first 64 different call sites and shows the most common of those.
+- **Call sites depend on your comments.** Rowtrap shows only what they say, which can be a controller and route without a file or line. It reads nine keys (`action`, `application`, `controller`, `db_driver`, `file`, `framework`, `job`, `line`, `route`) and ignores the rest. A comment over 2,048 bytes is not read. Values are cut to 80 characters, and file paths to their last 120. For each finding, it remembers the first 64 different call sites and shows the most common of those.
 - **Plain connections only.** The tap doesn't offer TLS to your tests, so `sslmode=require` in `DATABASE_URL` fails, with a hint. Use `sslmode=disable` for this step.
 - **Reports list at most 500 unbounded `SELECT`s and 500 migration statements.** If there are more, the report says so and gives the total.
 - **Projected savings can shift by a query or two between runs** on a busy machine, so prefer `max-n1-chains` over exact query budgets.
@@ -297,6 +306,7 @@ A clean result means little if the gate can't fail, so [this repository's smoke 
 | `max-unbounded-rows` | `--max-unbounded-rows` | `1000` | fail when a `SELECT` without `LIMIT` or `FETCH FIRST` returns at least this many rows; `0` turns the check off |
 | `baseline` | `--baseline` | none | file of known N+1s and unbounded `SELECT`s that don't fail the build ([how](#already-have-problems)); from v1.2.0 |
 | — | `--write-baseline` | — | write that file from this run, and pass if the tests passed; from v1.2.0 |
+| `max-possible-loops` | `--max-possible-loops` | list only | fail when there are more [possible loops](#possible-loops) than this; from v1.4.0 |
 | `block-unsafe-ddl` | `--block-unsafe-ddl` | `false` | fail on migration statements that take dangerous locks |
 | `max-eliminated-queries` | `--max-eliminated-queries` | unlimited | redundant queries allowed |
 | `max-amplification` | `--max-amplification` | unlimited | child queries issued ÷ child queries needed, per chain |
@@ -304,11 +314,11 @@ A clean result means little if the gate can't fail, so [this repository's smoke 
 | `allow-zero-queries` | `--allow-zero-queries` | `false` | pass even when no query went through the tap |
 | — | `--show-sql-literals` | off | show real values in reported SQL, for local debugging; deliberately not an action input |
 | `license-key` | `--license-key` | — | required on private repositories |
-| `report-dir` | `--markdown-out`, `--junit-out`, `--json-out`, `--html-out` | `$RUNNER_TEMP/stride-n1` | where reports are written |
+| `report-dir` | `--markdown-out`, `--junit-out`, `--json-out`, `--html-out` | `$RUNNER_TEMP/rowtrap-n1` | where reports are written |
 
-Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. Set `DATABASE_URL` in `env:` as shown above. Setting it inside `test-command` would bypass the tap.
+Your test command also receives `ROWTRAP_HOST`, `ROWTRAP_PORT` and `ROWTRAP_ADDR`. Set `DATABASE_URL` in `env:` as shown above. Setting it inside `test-command` would bypass the tap.
 
-**If the gate exits `4` with `0 queries intercepted`,** your tests passed but never went through the tap, so nothing was checked. Set `DATABASE_URL` in `env:`, or pass `DB_PORT=$STRIDE_PORT` as in the Django example. For a suite that really runs no queries, set `allow-zero-queries: "true"`.
+**If the gate exits `4` with `0 queries intercepted`,** your tests passed but never went through the tap, so nothing was checked. Set `DATABASE_URL` in `env:`, or pass `DB_PORT=$ROWTRAP_PORT` as in the Django example. For a suite that really runs no queries, set `allow-zero-queries: "true"`.
 
 | Exit code | Meaning |
 |---|---|
@@ -323,20 +333,32 @@ Your test command also receives `STRIDE_HOST`, `STRIDE_PORT` and `STRIDE_ADDR`. 
 Local runs are free and need no key. On a Mac with Apple Silicon:
 
 ```bash
-sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/stride/releases/download/v1.3.0/stride-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
+sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/rowtrap/releases/download/v1.4.0/rowtrap-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
 
-On x86-64 Linux, download the static binary from [Releases](https://github.com/rossbuckley/stride/releases/latest). Anywhere else, including Intel Macs, build it (needs Rust, a C toolchain and cmake):
+On x86-64 Linux, download the static binary from [Releases](https://github.com/rossbuckley/rowtrap/releases/latest). Anywhere else, including Intel Macs, build it (needs Rust, a C toolchain and cmake):
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/stride --tag v1.3.0 stride-cli
+cargo install --locked --git https://github.com/rossbuckley/rowtrap --tag v1.4.0 rowtrap-cli
 ```
 
 Then run your tests behind it:
 
 ```bash
-stride ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
+rowtrap ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
 ```
+
+### Coming from STRIDE
+
+Same tool, new name. These keep working: licence keys (they still start with `stride1.`), baseline files, the variables `STRIDE_LICENSE_KEY`, `STRIDE_PORT`, `STRIDE_HOST` and `STRIDE_ADDR`, the agent hook's `STRIDE_*` settings and its `.stride-baseline.json`, and the action input `stride-bin`.
+
+**The upgrade can show new findings.** v1.4.0 also finds loops that lock rows, write or commit on every pass. If you use a baseline, write it again once.
+
+These you have to change:
+
+- **The action:** `uses: rossbuckley/rowtrap@v1.4.0`. GitHub does not redirect actions of a renamed repository, so `rossbuckley/stride@…` stops working.
+- **The command:** `rowtrap` instead of `stride`.
+- **Scripts that read the JSON report:** `stride_version` is now `rowtrap_version`, `projected_stride_queries` is `projected_queries`, and `stride_listen` is `listen`. JUnit class names start with `rowtrap.`.
 
 ## Pricing
 
@@ -344,32 +366,32 @@ stride ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
 
 **Private repositories in CI: $499/org/year** (+ applicable tax; one-time annual payment, no auto-renewal; Stripe checkout billed by Crucible Governance). One flat price covers unlimited private repositories and people. [Buy with Stripe](https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00). You get an offline Ed25519 licence key by email, an automatic PDF invoice from Stripe, and support by email at ross.buckley@icloud.com: best effort, no SLA.
 
-Keys usually arrive within a few hours (24 hours at most). **Try it first:** email ross.buckley@icloud.com for a free 14-day evaluation key for your private repos. If you buy and STRIDE doesn't work on your stack, you get a full refund within 14 days.
+Keys usually arrive within a few hours (24 hours at most). **Try it first:** email ross.buckley@icloud.com for a free 14-day evaluation key for your private repos. If you buy and Rowtrap doesn't work on your stack, you get a full refund within 14 days.
 
-Your CI licence key starts with `stride1.` Save it as a repository secret named `STRIDE_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. [Why pay, if the code is Apache-2.0?](docs/FAQ.md#why-pay-499-if-the-code-is-apache-20-and-there-is-no-licence-server) STRIDE removes the key from your test command's environment, though other processes on the same runner could still read it ([details](SECURITY.md#licence-key)).
+Your CI licence key starts with `stride1.` Save it as a repository secret named `ROWTRAP_LICENSE_KEY` and pass it as `license-key`. It is verified offline, inside the binary, against an embedded Ed25519 public key that can't be overridden at runtime. There is no licence server. [Why pay, if the code is Apache-2.0?](docs/FAQ.md#why-pay-499-if-the-code-is-apache-20-and-there-is-no-licence-server) Rowtrap removes the key from your test command's environment, though other processes on the same runner could still read it ([details](SECURITY.md#licence-key)).
 
 **Ask your manager to expense it** (copy and paste for Slack):
-> Can I expense $499/year for STRIDE? It fails builds on Postgres problems that pass tests and review, then hurt prod: N+1 queries, unbounded SELECTs and migrations that lock live tables.
+> Can I expense $499/year for Rowtrap? It fails builds on Postgres problems that pass tests and review, then hurt prod: N+1 queries, unbounded SELECTs and migrations that lock live tables.
 > One flat price covers every private repo in our organisation, with an invoice from Stripe. It runs entirely in our own CI and makes no outbound requests: https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00
 > It's free on public repos and locally, so we can try it first.
 
 ## Security
 
-STRIDE runs inside your own runner, makes no outbound requests, and hides the values in the SQL it reports. GitHub itself stores your job logs and the job summary, and on a public repository anyone can read them, including table and column names. [SECURITY.md](SECURITY.md) covers this and what STRIDE doesn't protect against.
+Rowtrap runs inside your own runner, makes no outbound requests, and hides the values in the SQL it reports. GitHub itself stores your job logs and the job summary, and on a public repository anyone can read them, including table and column names. [SECURITY.md](SECURITY.md) covers this and what Rowtrap doesn't protect against.
 
 To check that a downloaded release was built by this repository's public workflow:
 
 ```bash
-gh attestation verify stride-linux-x86_64.tar.gz --repo rossbuckley/stride
-gh attestation verify stride-macos-arm64.tar.gz --repo rossbuckley/stride
+gh attestation verify rowtrap-linux-x86_64.tar.gz --repo rossbuckley/rowtrap
+gh attestation verify rowtrap-macos-arm64.tar.gz --repo rossbuckley/rowtrap
 ```
 
 ## Also in this repo
 
 The same binary includes two other commands that can sit in front of a live database, but only if you deploy them there yourself. `ci-gate` never rewrites a query. Both are open source and never ask for a licence; architecture, benchmarks and supported drivers are in [docs/PROXY.md](docs/PROXY.md).
 
-- `stride proxy` collapses N+1s at runtime, with no application code changes. A **commercial production sidecar** is in early access at **$249/month per cluster**: fail-open guardrails and commercial support. Email ross.buckley@icloud.com to join.
-- `stride audit` forwards every query unchanged, and reports the N+1s in the traffic it sees, with a waste summary and projected savings. Like `ci-gate`, it follows loops across a connection pool, and says which savings need a code fix because the proxy can't make them. [What to know on live traffic](docs/PROXY.md#stride-audit-and-the-executive-report).
+- `rowtrap proxy` collapses N+1s at runtime, with no application code changes. A **commercial production sidecar** is in early access at **$249/month per cluster**: fail-open guardrails and commercial support. Email ross.buckley@icloud.com to join.
+- `rowtrap audit` forwards every query unchanged, and reports the N+1s in the traffic it sees, with a waste summary and projected savings. Like `ci-gate`, it follows loops across a connection pool, and says which savings need a code fix because the proxy can't make them. [What to know on live traffic](docs/PROXY.md#rowtrap-audit-and-the-executive-report).
 
 The `pgwire` v3 engine, written in Rust, is also available for commercial OEM licensing.
 

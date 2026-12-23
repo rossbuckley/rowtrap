@@ -566,6 +566,74 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowtrap-ast"
+version = "1.4.0"
+dependencies = [
+ "bytes",
+ "rowtrap-wire",
+ "sqlparser",
+ "thiserror",
+]
+
+[[package]]
+name = "rowtrap-cli"
+version = "1.4.0"
+dependencies = [
+ "clap",
+ "rowtrap-ast",
+ "rowtrap-engine",
+ "rowtrap-license",
+ "rowtrap-wire",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rowtrap-engine"
+version = "1.4.0"
+dependencies = [
+ "bytes",
+ "rowtrap-ast",
+ "rowtrap-wire",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
+name = "rowtrap-license"
+version = "1.4.0"
+dependencies = [
+ "base64",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "rowtrap-wire"
+version = "1.4.0"
+dependencies = [
+ "bytes",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -764,74 +832,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "stride-ast"
-version = "1.3.0"
-dependencies = [
- "bytes",
- "sqlparser",
- "stride-wire",
- "thiserror",
-]
-
-[[package]]
-name = "stride-cli"
-version = "1.3.0"
-dependencies = [
- "clap",
- "serde",
- "serde_json",
- "sha2",
- "stride-ast",
- "stride-engine",
- "stride-license",
- "stride-wire",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "stride-engine"
-version = "1.3.0"
-dependencies = [
- "bytes",
- "serde",
- "stride-ast",
- "stride-wire",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tracing",
-]
-
-[[package]]
-name = "stride-license"
-version = "1.3.0"
-dependencies = [
- "base64",
- "clap",
- "ed25519-dalek",
- "getrandom 0.2.17",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "stride-wire"
-version = "1.3.0"
-dependencies = [
- "bytes",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "webpki-roots",
 ]
 
 [[package]]

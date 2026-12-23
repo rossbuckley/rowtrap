@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CI fixture: flagged queries full of private values and non-ASCII text, sent as literals the way
-Django's psycopg backend does. None of these values may appear in any STRIDE output."""
+Django's psycopg backend does. None of these values may appear in any Rowtrap output."""
 
 from __future__ import annotations
 

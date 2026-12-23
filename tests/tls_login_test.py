@@ -1,7 +1,7 @@
-"""Logins through STRIDE to a PostgreSQL that forces TLS and SCRAM passwords, as RDS for PostgreSQL 15+ does.
+"""Logins through Rowtrap to a PostgreSQL that forces TLS and SCRAM passwords, as RDS for PostgreSQL 15+ does.
 
 Starts its own throwaway server, so it needs initdb, pg_ctl, psql and openssl on the PATH, and no database.
-Set STRIDE_BIN to test another binary than target/release/stride.
+Set ROWTRAP_BIN to test another binary than target/release/rowtrap.
 """
 import os
 import shutil
@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STRIDE = os.environ.get("STRIDE_BIN", str(ROOT / "target/release/stride"))
+ROWTRAP = os.environ.get("ROWTRAP_BIN", str(ROOT / "target/release/rowtrap"))
 HOST = "db.example.test"
 ENV = {**os.environ, "LC_ALL": "C", "PGPASSWORD": "throwaway-test"}
 results: list[bool] = []
@@ -38,12 +38,12 @@ def certificate(folder: Path, name: str, san: str) -> None:
 
 
 def login(folder: Path, command: str, server: int, flags: list[str], conninfo: str) -> tuple[str, str]:
-    """What psql says, and what STRIDE logs."""
+    """What psql says, and what Rowtrap logs."""
     port, metrics = free_port(), free_port()
-    log = folder / "stride.log"
+    log = folder / "rowtrap.log"
     with log.open("w") as out:
         process = subprocess.Popen(
-            [STRIDE, command, "--listen", f"127.0.0.1:{port}", "--metrics-listen", f"127.0.0.1:{metrics}", "--upstream", f"127.0.0.1:{server}", *flags],
+            [ROWTRAP, command, "--listen", f"127.0.0.1:{port}", "--metrics-listen", f"127.0.0.1:{metrics}", "--upstream", f"127.0.0.1:{server}", *flags],
             stdout=out, stderr=out, env=ENV,
         )
         try:
@@ -63,12 +63,12 @@ def login(folder: Path, command: str, server: int, flags: list[str], conninfo: s
 
 
 def main() -> int:
-    folder = Path(tempfile.mkdtemp(prefix="stride-tls-"))
+    folder = Path(tempfile.mkdtemp(prefix="rowtrap-tls-"))
     data, server = folder / "data", free_port()
     try:
         run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test CA", "-keyout", "ca.key", "-out", "ca.crt", cwd=folder)
         certificate(folder, "server", f"DNS:{HOST}")
-        certificate(folder, "stride", "DNS:localhost,IP:127.0.0.1")
+        certificate(folder, "rowtrap", "DNS:localhost,IP:127.0.0.1")
         run("initdb", "-D", str(data), "-U", "postgres", "--auth=trust", "--locale=C", "-E", "UTF8")
         with (data / "postgresql.conf").open("a") as conf:
             conf.write(
@@ -81,7 +81,7 @@ def main() -> int:
 
         ca, sni = ["--upstream-ca", str(folder / "ca.crt")], ["--upstream-sni", HOST]
         require, full = ["--upstream-tls", "require"], ["--upstream-tls", "verify-full"]
-        front = ["--tls-cert", str(folder / "stride.crt"), "--tls-key", str(folder / "stride.key")]
+        front = ["--tls-cert", str(folder / "rowtrap.crt"), "--tls-key", str(folder / "rowtrap.key")]
         plain, tls, off = "sslmode=disable", "sslmode=require", "channel_binding=disable"
         verified = f"sslmode=verify-full sslrootcert={folder}/ca.crt {off}"
         for name, flags, conninfo, expected, logged in (

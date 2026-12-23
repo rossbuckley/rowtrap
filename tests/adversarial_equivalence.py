@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-STRIDE 20-Case Adversarial Differential Equivalence Suite.
-Runs every workload identically against Vanilla PostgreSQL (:5432 / :55433 TLS) and STRIDE (:6432+),
+Rowtrap 20-Case Adversarial Differential Equivalence Suite.
+Runs every workload identically against Vanilla PostgreSQL (:5432 / :55433 TLS) and Rowtrap (:6432+),
 asserting 100.0% bit-for-bit identical results, ordering, NULLs, types, MVCC write barriers,
 burst-gap & tx-only cross-connection isolation, end-to-end TLS negotiation, fail-closed purity,
 EXPLAIN index plan preservation, and exact backend query collapse.
@@ -29,19 +29,19 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, rela
 PG_HOST = os.environ.get("PGHOST", "127.0.0.1")
 VANILLA_PORT = int(os.environ.get("VANILLA_PORT", "5432"))
 TLS_PG_PORT = int(os.environ.get("TLS_PGPORT", "55433"))
-TLS_CERT_DIR = os.environ.get("TLS_CERT_DIR", "/tmp/stride_tls_certs")
-STRIDE_PORT = int(os.environ.get("STRIDE_PORT", "6432"))
-METRICS_URL = os.environ.get("STRIDE_METRICS_URL", "http://127.0.0.1:9432")
+TLS_CERT_DIR = os.environ.get("TLS_CERT_DIR", "/tmp/rowtrap_tls_certs")
+ROWTRAP_PORT = int(os.environ.get("ROWTRAP_PORT", "6432"))
+METRICS_URL = os.environ.get("ROWTRAP_METRICS_URL", "http://127.0.0.1:9432")
 PG_USER = os.environ.get("PGUSER", "postgres")
 PG_PASS = os.environ.get("PGPASSWORD")
-PG_DB = os.environ.get("PGDATABASE", "stride")
-STRIDE_BIN = os.environ.get(
-    "STRIDE_BIN",
+PG_DB = os.environ.get("PGDATABASE", "rowtrap")
+ROWTRAP_BIN = os.environ.get(
+    "ROWTRAP_BIN",
     os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "target",
         "release",
-        "stride",
+        "rowtrap",
     ),
 )
 
@@ -79,7 +79,7 @@ def wait_for_metrics(base_url: str, timeout_s: float = 5.0) -> None:
             return
         except Exception:
             time.sleep(0.05)
-    raise RuntimeError(f"Timed out waiting for STRIDE metrics endpoint {base_url}")
+    raise RuntimeError(f"Timed out waiting for Rowtrap metrics endpoint {base_url}")
 
 
 class Base(DeclarativeBase):
@@ -144,10 +144,10 @@ def test_01_cold_n_plus_1_simple_query() -> str:
                 return out
 
     vanilla = workload(VANILLA_PORT, False)
-    stride = workload(STRIDE_PORT, True)
+    rowtrap = workload(ROWTRAP_PORT, True)
     m = get_metrics()
 
-    assert vanilla == stride, "Simple Query N+1 rows diverged between Vanilla and STRIDE!"
+    assert vanilla == rowtrap, "Simple Query N+1 rows diverged between Vanilla and Rowtrap!"
     assert m["frontend_queries_total"] == 51, f"expected 51 frontend queries, got {m}"
     assert m["backend_queries_total"] <= 6, (
         f"expected backend queries <= 6, got {m['backend_queries_total']} ({m})"
@@ -192,10 +192,10 @@ def test_02_cold_n_plus_1_extended_prepared() -> str:
             engine.dispose()
 
     vanilla = workload(VANILLA_PORT, False)
-    stride = workload(STRIDE_PORT, True)
+    rowtrap = workload(ROWTRAP_PORT, True)
     m = get_metrics()
 
-    assert vanilla == stride, "SQLAlchemy Extended Query N+1 output diverged!"
+    assert vanilla == rowtrap, "SQLAlchemy Extended Query N+1 output diverged!"
     assert m["frontend_queries_total"] == 51, f"expected 51 frontend queries, got {m}"
     assert m["backend_queries_total"] <= 6, (
         f"expected backend queries <= 6, got {m['backend_queries_total']} ({m})"
@@ -242,10 +242,10 @@ def test_03_nested_multi_hop_waterfall() -> str:
             engine.dispose()
 
     vanilla = workload(VANILLA_PORT, False)
-    stride = workload(STRIDE_PORT, True)
+    rowtrap = workload(ROWTRAP_PORT, True)
     m = get_metrics()
 
-    assert vanilla == stride, "Multi-hop waterfall output diverged!"
+    assert vanilla == rowtrap, "Multi-hop waterfall output diverged!"
     fe = m["frontend_queries_total"]
     be = m["backend_queries_total"]
     reduction = (1.0 - (be / fe)) * 100.0
@@ -281,10 +281,10 @@ def test_04_limit_order_by_per_key() -> str:
                 return out
 
     vanilla = workload(VANILLA_PORT, False)
-    stride = workload(STRIDE_PORT, True)
+    rowtrap = workload(ROWTRAP_PORT, True)
     m = get_metrics()
 
-    assert vanilla == stride, "Per-key ORDER BY + LIMIT 2 results diverged!"
+    assert vanilla == rowtrap, "Per-key ORDER BY + LIMIT 2 results diverged!"
     assert m["backend_queries_total"] <= 6, f"expected <= 6 backend queries, got {m}"
     return (
         f"Top-2 per order bit-for-bit identical | queries collapsed "
@@ -331,10 +331,10 @@ def test_05_empty_keys_and_nulls() -> str:
                 return out, empty_count, null_fk_count
 
     vanilla, v_empty, v_nulls = workload(VANILLA_PORT, False)
-    stride, s_empty, s_nulls = workload(STRIDE_PORT, True)
+    rowtrap, s_empty, s_nulls = workload(ROWTRAP_PORT, True)
     m = get_metrics()
 
-    assert vanilla == stride, "Empty keys / NULL foreign keys output diverged!"
+    assert vanilla == rowtrap, "Empty keys / NULL foreign keys output diverged!"
     assert v_empty == 15 and s_empty == 15, f"expected 15 zero-item orders, got {v_empty}"
     assert v_nulls >= 5 and s_nulls >= 5, f"expected >= 5 NULL FKs, got {v_nulls}"
     assert m["negative_cache_hits_total"] >= 14, (
@@ -374,10 +374,10 @@ def test_06_duplicate_parent_keys() -> str:
                 return out
 
     vanilla = workload(VANILLA_PORT, False)
-    stride = workload(STRIDE_PORT, True)
+    rowtrap = workload(ROWTRAP_PORT, True)
     m = get_metrics()
 
-    assert vanilla == stride, "Duplicate parent keys output diverged!"
+    assert vanilla == rowtrap, "Duplicate parent keys output diverged!"
     assert m["frontend_queries_total"] == 41
     assert m["backend_queries_total"] <= 4, (
         f"expected <= 4 backend queries for 3 distinct customer_ids across 40 lookups, got {m}"
@@ -415,11 +415,11 @@ def test_07_early_loop_break_slow_start() -> str:
                 return out
 
     vanilla = workload(VANILLA_PORT, False)
-    stride = workload(STRIDE_PORT, True)
+    rowtrap = workload(ROWTRAP_PORT, True)
     m = get_metrics()
 
-    assert vanilla == stride, "Early loop break results diverged!"
-    assert len(stride) == 4
+    assert vanilla == rowtrap, "Early loop break results diverged!"
+    assert len(rowtrap) == 4
     assert m["prefetched_keys_total"] <= 16, (
         f"Slow-start over-fetched! Expected <= 16 prefetched keys on 500-row parent, "
         f"got {m['prefetched_keys_total']} ({m})"
@@ -530,7 +530,7 @@ def test_08_mid_loop_mvcc_write_invalidation() -> str:
                         )
 
     v_tx, v_rb = run_tx_update_and_rollback(VANILLA_PORT, False)
-    s_tx, s_rb = run_tx_update_and_rollback(STRIDE_PORT, True)
+    s_tx, s_rb = run_tx_update_and_rollback(ROWTRAP_PORT, True)
     m = get_metrics()
 
     assert v_tx == s_tx, "Mid-loop MVCC write transaction results diverged!"
@@ -569,7 +569,7 @@ def test_09_fail_closed_volatile_and_for_update() -> str:
                 return locked
 
     v_lock = run_for_update(VANILLA_PORT, False)
-    s_lock = run_for_update(STRIDE_PORT, True)
+    s_lock = run_for_update(ROWTRAP_PORT, True)
     m_lock = get_metrics()
     assert v_lock == s_lock, "FOR UPDATE rows diverged!"
     assert m_lock["batch_queries_total"] == 0, f"FOR UPDATE must NEVER batch! Got {m_lock}"
@@ -596,7 +596,7 @@ def test_09_fail_closed_volatile_and_for_update() -> str:
                 return ids_per_order, rand_samples
 
     v_ids, _ = run_volatile(VANILLA_PORT, False)
-    s_ids, s_rands = run_volatile(STRIDE_PORT, True)
+    s_ids, s_rands = run_volatile(ROWTRAP_PORT, True)
     m_vol = get_metrics()
 
     assert v_ids == s_ids, "Volatile query IDs diverged!"
@@ -615,7 +615,7 @@ def test_09_fail_closed_volatile_and_for_update() -> str:
 def test_10_index_plan_preservation() -> str:
     proc = subprocess.run(
         [
-            STRIDE_BIN,
+            ROWTRAP_BIN,
             "rewrite",
             "--sql",
             "SELECT * FROM order_items WHERE order_id = 42 ORDER BY price_cents DESC, id ASC LIMIT 2",
@@ -669,7 +669,7 @@ def test_10_index_plan_preservation() -> str:
 # 11. Cross-Connection Burst-Gap Auto-Flush & `--isolation tx-only` Mode
 # ---------------------------------------------------------------------------
 def test_11_burst_gap_and_tx_only_isolation() -> str:
-    # Part A: `--isolation burst --burst-gap-ms 15` on primary STRIDE (:6432)
+    # Part A: `--isolation burst --burst-gap-ms 15` on primary Rowtrap (:6432)
     with psycopg.connect(dsn(VANILLA_PORT), autocommit=True) as conn_b:
         with conn_b.cursor() as cur_b:
             cur_b.execute(
@@ -678,7 +678,7 @@ def test_11_burst_gap_and_tx_only_isolation() -> str:
             saved_qtys = cur_b.fetchall()
 
         try:
-            with psycopg.connect(dsn(STRIDE_PORT), autocommit=True) as conn_a:
+            with psycopg.connect(dsn(ROWTRAP_PORT), autocommit=True) as conn_a:
                 reset_metrics()
                 with conn_a.cursor() as cur_a:
                     cur_a.execute(
@@ -734,7 +734,7 @@ def test_11_burst_gap_and_tx_only_isolation() -> str:
     tx_metrics_url = f"http://{PG_HOST}:9434"
     tx_proc = subprocess.Popen(
         [
-            STRIDE_BIN,
+            ROWTRAP_BIN,
             "proxy",
             "--listen",
             f"{PG_HOST}:{tx_port}",
@@ -774,16 +774,16 @@ def test_11_burst_gap_and_tx_only_isolation() -> str:
                     return out
 
         vanilla_50 = fetch_50_orders(VANILLA_PORT, False, None)
-        stride_autocommit = fetch_50_orders(tx_port, False, tx_metrics_url)
+        rowtrap_autocommit = fetch_50_orders(tx_port, False, tx_metrics_url)
         m_auto = get_metrics(tx_metrics_url)
-        assert vanilla_50 == stride_autocommit, "tx-only autocommit rows diverged!"
+        assert vanilla_50 == rowtrap_autocommit, "tx-only autocommit rows diverged!"
         assert m_auto["batch_queries_total"] == 0, (
             f"tx-only MUST NOT batch in autocommit ('I'), got {m_auto}"
         )
 
-        stride_in_tx = fetch_50_orders(tx_port, True, tx_metrics_url)
+        rowtrap_in_tx = fetch_50_orders(tx_port, True, tx_metrics_url)
         m_tx = get_metrics(tx_metrics_url)
-        assert vanilla_50 == stride_in_tx, "tx-only BEGIN...COMMIT rows diverged!"
+        assert vanilla_50 == rowtrap_in_tx, "tx-only BEGIN...COMMIT rows diverged!"
         # 51 workload queries + 1 trailing COMMIT = 6 backend queries (5 workload + 1 COMMIT)
         workload_backend = m_tx["backend_queries_total"] - 1
         assert workload_backend <= 6, (
@@ -800,10 +800,10 @@ def test_11_burst_gap_and_tx_only_isolation() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 12. End-to-End Encrypted TLS Collapse (Client -> TLS -> STRIDE -> TLS -> PG)
+# 12. End-to-End Encrypted TLS Collapse (Client -> TLS -> Rowtrap -> TLS -> PG)
 # ---------------------------------------------------------------------------
 def test_12_end_to_end_tls_collapse() -> str:
-    tls_stride_port = 6435
+    tls_rowtrap_port = 6435
     tls_metrics_url = f"http://{PG_HOST}:9435"
     ca_crt = os.path.join(TLS_CERT_DIR, "ca.crt")
     server_crt = os.path.join(TLS_CERT_DIR, "server.crt")
@@ -815,10 +815,10 @@ def test_12_end_to_end_tls_collapse() -> str:
 
     tls_proc = subprocess.Popen(
         [
-            STRIDE_BIN,
+            ROWTRAP_BIN,
             "proxy",
             "--listen",
-            f"{PG_HOST}:{tls_stride_port}",
+            f"{PG_HOST}:{tls_rowtrap_port}",
             "--upstream",
             f"{PG_HOST}:{TLS_PG_PORT}",
             "--upstream-tls",
@@ -862,10 +862,10 @@ def test_12_end_to_end_tls_collapse() -> str:
                     return out
 
         vanilla_tls = tls_workload(TLS_PG_PORT, None)
-        stride_tls = tls_workload(tls_stride_port, tls_metrics_url)
+        rowtrap_tls = tls_workload(tls_rowtrap_port, tls_metrics_url)
         m_tls = get_metrics(tls_metrics_url)
 
-        assert vanilla_tls == stride_tls, "End-to-end TLS query results diverged!"
+        assert vanilla_tls == rowtrap_tls, "End-to-end TLS query results diverged!"
         assert m_tls["frontend_queries_total"] == 51
         assert m_tls["backend_queries_total"] <= 5, (
             f"Expected 51 -> <= 5 queries over TLS, got {m_tls['backend_queries_total']} ({m_tls})"
@@ -875,7 +875,7 @@ def test_12_end_to_end_tls_collapse() -> str:
         tls_proc.wait(timeout=5)
 
     return (
-        f"Dual-leg TLS (psycopg sslmode=require -> STRIDE tokio-rustls -> PG ssl=on) matched | "
+        f"Dual-leg TLS (psycopg sslmode=require -> Rowtrap tokio-rustls -> PG ssl=on) matched | "
         f"queries collapsed {m_tls['frontend_queries_total']} -> {m_tls['backend_queries_total']}"
     )
 
@@ -887,8 +887,8 @@ def test_13_rls_set_config_tenant_isolation() -> str:
     with psycopg.connect(dsn(VANILLA_PORT), autocommit=True) as admin:
         with admin.cursor() as cur:
             cur.execute("DROP TABLE IF EXISTS tenant_secrets, tenant_keys CASCADE")
-            cur.execute("DROP ROLE IF EXISTS stride_rls_app_role")
-            cur.execute("CREATE ROLE stride_rls_app_role NOSUPERUSER NOBYPASSRLS")
+            cur.execute("DROP ROLE IF EXISTS rowtrap_rls_app_role")
+            cur.execute("CREATE ROLE rowtrap_rls_app_role NOSUPERUSER NOBYPASSRLS")
             cur.execute("CREATE TABLE tenant_keys (key_id INT PRIMARY KEY)")
             cur.execute(
                 "CREATE TABLE tenant_secrets ("
@@ -914,14 +914,14 @@ def test_13_rls_set_config_tenant_isolation() -> str:
                 "CREATE POLICY tenant_rls_pol ON tenant_secrets FOR SELECT "
                 "USING (tenant_id = current_setting('app.tenant_id', true))"
             )
-            cur.execute("GRANT SELECT ON tenant_keys, tenant_secrets TO stride_rls_app_role")
+            cur.execute("GRANT SELECT ON tenant_keys, tenant_secrets TO rowtrap_rls_app_role")
 
     try:
         def run_pooled_tenant_handoff(port: int, reset_m: bool) -> tuple[list[Any], list[Any], float]:
             with psycopg.connect(dsn(port), autocommit=True, prepare_threshold=None) as conn:
                 with conn.cursor() as cur:
                     # Drop superuser BYPASSRLS so PostgreSQL enforces RLS policies strictly
-                    cur.execute("SET ROLE stride_rls_app_role")
+                    cur.execute("SET ROLE rowtrap_rls_app_role")
                     cur.execute("SELECT set_config('app.tenant_id', 'tenant_a', false)")
                     if reset_m:
                         reset_metrics()
@@ -954,7 +954,7 @@ def test_13_rls_set_config_tenant_isolation() -> str:
                     return tenant_a_rows, tenant_b_rows, switch_ms
 
         v_a, v_b, _ = run_pooled_tenant_handoff(VANILLA_PORT, False)
-        s_a, s_b, sw_ms = run_pooled_tenant_handoff(STRIDE_PORT, True)
+        s_a, s_b, sw_ms = run_pooled_tenant_handoff(ROWTRAP_PORT, True)
         m = get_metrics()
 
         assert v_a == s_a, f"Tenant A rows diverged: {v_a} vs {s_a}"
@@ -968,7 +968,7 @@ def test_13_rls_set_config_tenant_isolation() -> str:
         with psycopg.connect(dsn(VANILLA_PORT), autocommit=True) as admin:
             with admin.cursor() as cur:
                 cur.execute("DROP TABLE IF EXISTS tenant_secrets, tenant_keys CASCADE")
-                cur.execute("DROP ROLE IF EXISTS stride_rls_app_role")
+                cur.execute("DROP ROLE IF EXISTS rowtrap_rls_app_role")
 
     return (
         f"RLS pooled handoff in {sw_ms:.2f}ms (< 15ms burst-gap) verified 0 cross-tenant bytes leaked | "
@@ -980,7 +980,7 @@ def test_13_rls_set_config_tenant_isolation() -> str:
 # 14. `DISCARD ALL` & `DEALLOCATE ALL` Backend Plan Hygiene & Recovery
 # ---------------------------------------------------------------------------
 def test_14_discard_and_deallocate_plan_recovery() -> str:
-    def run_plan_reset_sequence(port: int, track_stride: bool) -> list[Any]:
+    def run_plan_reset_sequence(port: int, track_rowtrap: bool) -> list[Any]:
         results = []
         with psycopg.connect(dsn(port), autocommit=True, prepare_threshold=None) as conn:
             with conn.cursor() as cur:
@@ -996,20 +996,20 @@ def test_14_discard_and_deallocate_plan_recovery() -> str:
                         acc.append((oid, cur.fetchall()))
                     return acc
 
-                # 1. Warm backend prepared `__stride_b_*` statements
-                if track_stride:
+                # 1. Warm backend prepared `__rowtrap_b_*` statements
+                if track_rowtrap:
                     reset_metrics()
                 results.append(n_plus_1(51))
-                if track_stride:
+                if track_rowtrap:
                     m_warm = get_metrics()
                     assert m_warm["backend_queries_total"] <= 5, f"Warm collapse failed: {m_warm}"
 
                 # 2. DISCARD ALL followed immediately by autocommit ('I') N+1 loop
                 cur.execute("DISCARD ALL")
-                if track_stride:
+                if track_rowtrap:
                     reset_metrics()
                 results.append(n_plus_1(52))
-                if track_stride:
+                if track_rowtrap:
                     m_after_discard_i = get_metrics()
                     assert m_after_discard_i["backend_queries_total"] <= 5, (
                         f"Post-DISCARD ALL autocommit collapse failed: {m_after_discard_i}"
@@ -1018,11 +1018,11 @@ def test_14_discard_and_deallocate_plan_recovery() -> str:
                 # 3. DISCARD ALL followed by explicit BEGIN ... COMMIT ('T') N+1 loop
                 cur.execute("DISCARD ALL")
                 cur.execute("BEGIN")
-                if track_stride:
+                if track_rowtrap:
                     reset_metrics()
                 results.append(n_plus_1(53))
                 cur.execute("COMMIT")
-                if track_stride:
+                if track_rowtrap:
                     m_after_discard_t = get_metrics()
                     # 51 workload queries + 1 COMMIT -> <= 6 backend queries (<= 5 workload)
                     assert m_after_discard_t["backend_queries_total"] - 1 <= 5, (
@@ -1033,11 +1033,11 @@ def test_14_discard_and_deallocate_plan_recovery() -> str:
                 cur.execute("DEALLOCATE ALL")
                 cur.execute("DISCARD PLANS")
                 cur.execute("BEGIN")
-                if track_stride:
+                if track_rowtrap:
                     reset_metrics()
                 results.append(n_plus_1(54))
                 cur.execute("COMMIT")
-                if track_stride:
+                if track_rowtrap:
                     m_after_dealloc = get_metrics()
                     assert m_after_dealloc["backend_queries_total"] - 1 <= 5, (
                         f"Post-DEALLOCATE ALL in-tx collapse failed: {m_after_dealloc}"
@@ -1046,7 +1046,7 @@ def test_14_discard_and_deallocate_plan_recovery() -> str:
         return results
 
     v_res = run_plan_reset_sequence(VANILLA_PORT, False)
-    s_res = run_plan_reset_sequence(STRIDE_PORT, True)
+    s_res = run_plan_reset_sequence(ROWTRAP_PORT, True)
     m_final = get_metrics()
     assert v_res == s_res, "Results diverged after DISCARD ALL / DEALLOCATE ALL!"
 
@@ -1060,14 +1060,14 @@ def test_14_discard_and_deallocate_plan_recovery() -> str:
 # 15. TCP Reno `ssthresh` Promotion & Multiplicative Decrease
 # ---------------------------------------------------------------------------
 def test_15_ssthresh_promotion_and_multiplicative_demotion() -> str:
-    def run_mixed_loops(port: int, is_stride: bool) -> tuple[list[Any], dict[str, Any]]:
+    def run_mixed_loops(port: int, is_rowtrap: bool) -> tuple[list[Any], dict[str, Any]]:
         collected = []
         stats: dict[str, Any] = {}
         with psycopg.connect(dsn(port), autocommit=True, prepare_threshold=None) as conn:
             with conn.cursor() as cur:
                 # Step A: 3 consecutive full 100-order N+1 loops -> promotes ssthresh to 512
                 for loop_idx in range(3):
-                    if is_stride and loop_idx == 2:
+                    if is_rowtrap and loop_idx == 2:
                         reset_metrics()
                     lo = 4001 + loop_idx * 100
                     hi = lo + 99
@@ -1085,14 +1085,14 @@ def test_15_ssthresh_promotion_and_multiplicative_demotion() -> str:
                         )
                         batch_rows.append((oid, cur.fetchall()))
                     collected.append(batch_rows)
-                    if is_stride and loop_idx == 2:
+                    if is_rowtrap and loop_idx == 2:
                         m_prom = get_metrics()
                         stats["promoted_backend_queries"] = m_prom["backend_queries_total"]
 
                 # Step B: Early-break requests (fetch 500-order parent, break after item #4!)
                 early_prefetched = []
                 for eb_idx in range(3):
-                    if is_stride:
+                    if is_rowtrap:
                         reset_metrics()
                     lo = 6001 + eb_idx * 500
                     hi = lo + 499
@@ -1112,14 +1112,14 @@ def test_15_ssthresh_promotion_and_multiplicative_demotion() -> str:
                         )
                         eb_rows.append((oid, cur.fetchall()))
                     collected.append(eb_rows)
-                    if is_stride:
+                    if is_rowtrap:
                         early_prefetched.append(get_metrics()["prefetched_keys_total"])
 
                 # Trigger final window close check via barrier to verify cumulative demotion counter
-                if is_stride:
+                if is_rowtrap:
                     reset_metrics()
                     # Re-check across all 3 early breaks by running one harmless barrier
-                    cur.execute("SET application_name = 'stride_test_15'")
+                    cur.execute("SET application_name = 'rowtrap_test_15'")
                 stats["early_prefetched"] = early_prefetched
         return collected, stats
 
@@ -1128,7 +1128,7 @@ def test_15_ssthresh_promotion_and_multiplicative_demotion() -> str:
 
     # Measure cumulative demotions without resetting mid-demotion on a quick second verification pass,
     # or check per-step prefetched step-down + demotions directly!
-    s_out, s_stats = run_mixed_loops(STRIDE_PORT, True)
+    s_out, s_stats = run_mixed_loops(ROWTRAP_PORT, True)
     assert v_out == s_out, "Mixed promotion/demotion workload rows diverged!"
 
     # Verify Step A promoted (101 queries collapsed to <= 3 backend queries on loop #3)
@@ -1146,7 +1146,7 @@ def test_15_ssthresh_promotion_and_multiplicative_demotion() -> str:
 
     # Confirm ssthresh_demotions_total increments in /metrics across a 2-request promote->demote cycle
     reset_metrics()
-    with psycopg.connect(dsn(STRIDE_PORT), autocommit=True, prepare_threshold=None) as conn:
+    with psycopg.connect(dsn(ROWTRAP_PORT), autocommit=True, prepare_threshold=None) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT id FROM orders WHERE id BETWEEN 8001 AND 8100 ORDER BY id")
             for (oid,) in cur.fetchall():
@@ -1160,7 +1160,7 @@ def test_15_ssthresh_promotion_and_multiplicative_demotion() -> str:
             for (oid,) in cur.fetchall()[:4]:
                 cur.execute("SELECT id, qty FROM order_items WHERE order_id = %s ORDER BY id", (oid,))
                 _ = cur.fetchall()
-            cur.execute("SET application_name = 'stride_demote_check'")
+            cur.execute("SET application_name = 'rowtrap_demote_check'")
     m_dem = get_metrics()
     assert m_dem["ssthresh_demotions_total"] >= 2, (
         f"Expected ssthresh_demotions_total >= 2, got {m_dem}"
@@ -1190,9 +1190,9 @@ def test_16_live_alter_table_0a000_and_open_tx_safety() -> str:
     try:
         with (
             psycopg.connect(dsn(VANILLA_PORT), autocommit=False, prepare_threshold=None) as v_conn,
-            psycopg.connect(dsn(STRIDE_PORT), autocommit=False, prepare_threshold=None) as s_conn,
+            psycopg.connect(dsn(ROWTRAP_PORT), autocommit=False, prepare_threshold=None) as s_conn,
         ):
-            # 1. Warm `SELECT *` N+1 loop on both connections (prepares `__stride_b_*` on STRIDE with 5 cols)
+            # 1. Warm `SELECT *` N+1 loop on both connections (prepares `__rowtrap_b_*` on Rowtrap with 5 cols)
             for conn in (v_conn, s_conn):
                 with conn.cursor() as cur:
                     cur.execute("SELECT id FROM orders WHERE id BETWEEN 1 AND 50 ORDER BY id")
@@ -1276,7 +1276,7 @@ def test_17_copy_stream_and_listen_notify_passthrough() -> str:
         expected_tsv_lines = [f"{i}\trow_label_{i:04d}\n" for i in range(1, 1001)]
         expected_payload = "".join(expected_tsv_lines).encode("utf-8")
 
-        with psycopg.connect(dsn(STRIDE_PORT), autocommit=True) as s_conn:
+        with psycopg.connect(dsn(ROWTRAP_PORT), autocommit=True) as s_conn:
             with s_conn.cursor() as cur:
                 with cur.copy("COPY temp_copy_test (id, label) FROM STDIN") as copy_in:
                     for line in expected_tsv_lines:
@@ -1286,7 +1286,7 @@ def test_17_copy_stream_and_listen_notify_passthrough() -> str:
                 with cur.copy("COPY temp_copy_test (id, label) TO STDOUT") as copy_out:
                     for block in copy_out:
                         out_chunks.append(bytes(block))
-                stride_copy_bytes = b"".join(out_chunks)
+                rowtrap_copy_bytes = b"".join(out_chunks)
 
                 # Verify Vanilla COPY TO STDOUT matches byte-for-byte
                 with psycopg.connect(dsn(VANILLA_PORT), autocommit=True) as v_conn:
@@ -1297,21 +1297,21 @@ def test_17_copy_stream_and_listen_notify_passthrough() -> str:
                                 v_chunks.append(bytes(block))
                         vanilla_copy_bytes = b"".join(v_chunks)
 
-                assert stride_copy_bytes == expected_payload == vanilla_copy_bytes, (
-                    f"COPY payload mismatch: len={len(stride_copy_bytes)} vs {len(expected_payload)}"
+                assert rowtrap_copy_bytes == expected_payload == vanilla_copy_bytes, (
+                    f"COPY payload mismatch: len={len(rowtrap_copy_bytes)} vs {len(expected_payload)}"
                 )
 
                 # Immediately run a normal 50-order N+1 loop on the exact same connection post-COPY!
                 reset_metrics()
                 cur.execute("SELECT id FROM orders WHERE user_id = 58 ORDER BY id LIMIT 50")
                 oids = [r[0] for r in cur.fetchall()]
-                stride_post_copy = []
+                rowtrap_post_copy = []
                 for oid in oids:
                     cur.execute(
                         "SELECT id, product_id, qty FROM order_items WHERE order_id = %s ORDER BY id",
                         (oid,),
                     )
-                    stride_post_copy.append((oid, cur.fetchall()))
+                    rowtrap_post_copy.append((oid, cur.fetchall()))
                 m_post_copy = get_metrics()
 
                 with psycopg.connect(dsn(VANILLA_PORT), autocommit=True) as v_conn:
@@ -1326,23 +1326,23 @@ def test_17_copy_stream_and_listen_notify_passthrough() -> str:
                             )
                             vanilla_post_copy.append((oid, v_cur.fetchall()))
 
-                assert stride_post_copy == vanilla_post_copy, "Post-COPY N+1 results diverged!"
+                assert rowtrap_post_copy == vanilla_post_copy, "Post-COPY N+1 results diverged!"
                 assert m_post_copy["backend_queries_total"] <= 6, (
                     f"Expected post-COPY N+1 collapse 51 -> <= 6, got {m_post_copy}"
                 )
 
         # Part B: Async LISTEN / NOTIFY real-time forwarding while connection is idle (< 200ms)
         with (
-            psycopg.connect(dsn(STRIDE_PORT), autocommit=True) as listen_conn,
+            psycopg.connect(dsn(ROWTRAP_PORT), autocommit=True) as listen_conn,
             psycopg.connect(dsn(VANILLA_PORT), autocommit=True) as notify_conn,
         ):
-            listen_conn.execute("LISTEN stride_events")
+            listen_conn.execute("LISTEN rowtrap_events")
             t_notify = time.perf_counter()
-            notify_conn.execute("NOTIFY stride_events, 'hello_async'")
+            notify_conn.execute("NOTIFY rowtrap_events, 'hello_async'")
 
             received_payload = None
             for note in listen_conn.notifies(timeout=0.5, stop_after=1):
-                if note.channel == "stride_events":
+                if note.channel == "rowtrap_events":
                     received_payload = note.payload
                     break
             notify_latency_ms = (time.perf_counter() - t_notify) * 1000.0
@@ -1377,10 +1377,10 @@ def http_call(url: str, method: str = "GET") -> tuple[int, dict[str, Any]]:
         return err.code, json.loads(body)
 
 
-def start_stride(port: int, metrics_port: int, *extra: str) -> subprocess.Popen[bytes]:
+def start_rowtrap(port: int, metrics_port: int, *extra: str) -> subprocess.Popen[bytes]:
     proc = subprocess.Popen(
         [
-            STRIDE_BIN,
+            ROWTRAP_BIN,
             "proxy",
             "--listen",
             f"{PG_HOST}:{port}",
@@ -1397,7 +1397,7 @@ def start_stride(port: int, metrics_port: int, *extra: str) -> subprocess.Popen[
     return proc
 
 
-def stop_stride(proc: subprocess.Popen[bytes]) -> None:
+def stop_rowtrap(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is None:
         proc.terminate()
         try:
@@ -1428,20 +1428,20 @@ def vanilla_n1(user_id: int) -> list[Any]:
             return n1_loop(cur, user_id)
 
 
-def stride_backend_prepared_names(cur: Any) -> list[str]:
+def rowtrap_backend_prepared_names(cur: Any) -> list[str]:
     cur.execute(
-        "SELECT name FROM pg_prepared_statements WHERE name LIKE '\\_\\_stride%%' ORDER BY name"
+        "SELECT name FROM pg_prepared_statements WHERE name LIKE '\\_\\_rowtrap%%' ORDER BY name"
     )
     return [r[0] for r in cur.fetchall()]
 
 
 # ---------------------------------------------------------------------------
-# 18. --pgbouncer-compat: unnamed backend batches, zero __stride_b_* statements
+# 18. --pgbouncer-compat: unnamed backend batches, zero __rowtrap_b_* statements
 # ---------------------------------------------------------------------------
 def test_18_pgbouncer_compat_unnamed_batches() -> str:
     port, mport = 6435, 9435
     murl = f"http://{PG_HOST}:{mport}"
-    proc = start_stride(port, mport, "--pgbouncer-compat")
+    proc = start_rowtrap(port, mport, "--pgbouncer-compat")
     try:
         results: dict[str, tuple[int, int, int]] = {}
         for label, cursor_factory, user_id in (
@@ -1456,33 +1456,33 @@ def test_18_pgbouncer_compat_unnamed_batches() -> str:
                     reset_metrics(murl)
                     got = n1_loop(cur, user_id)
                     m = get_metrics(murl)
-                    leaked = stride_backend_prepared_names(cur)
+                    leaked = rowtrap_backend_prepared_names(cur)
             assert got == expected, f"pgbouncer-compat {label} rows diverged from vanilla!"
             assert m["frontend_queries_total"] == 51, f"{label}: expected 51 frontend, got {m}"
             assert m["batch_queries_total"] >= 1, f"{label}: expected batching, got {m}"
             assert m["backend_queries_total"] <= 5, (
                 f"{label}: expected 51 -> <= 5 backend queries, got {m['backend_queries_total']}"
             )
-            assert leaked == [], f"{label}: named STRIDE statements leaked on backend: {leaked}"
+            assert leaked == [], f"{label}: named Rowtrap statements leaked on backend: {leaked}"
             results[label] = (m["frontend_queries_total"], m["backend_queries_total"], len(leaked))
     finally:
-        stop_stride(proc)
+        stop_rowtrap(proc)
 
-    # Control: the default (named-statement) mode DOES persist __stride_b_* on the backend session,
+    # Control: the default (named-statement) mode DOES persist __rowtrap_b_* on the backend session,
     # proving the pg_prepared_statements probe is meaningful.
-    with psycopg.connect(dsn(STRIDE_PORT), autocommit=True, prepare_threshold=None) as conn:
+    with psycopg.connect(dsn(ROWTRAP_PORT), autocommit=True, prepare_threshold=None) as conn:
         with conn.cursor() as cur:
             _ = n1_loop(cur, 38)
-            control_names = stride_backend_prepared_names(cur)
-    assert any(n.startswith("__stride_b_") for n in control_names), (
-        f"control: expected named __stride_b_* statements in default mode, got {control_names}"
+            control_names = rowtrap_backend_prepared_names(cur)
+    assert any(n.startswith("__rowtrap_b_") for n in control_names), (
+        f"control: expected named __rowtrap_b_* statements in default mode, got {control_names}"
     )
 
     s_fe, s_be, s_leak = results["simple"]
     e_fe, e_be, e_leak = results["extended"]
     return (
         f"Simple {s_fe} -> {s_be}, Extended {e_fe} -> {e_be} bit-for-bit | "
-        f"__stride_b_* on backend: compat={s_leak + e_leak} vs default-mode control={len(control_names)}"
+        f"__rowtrap_b_* on backend: compat={s_leak + e_leak} vs default-mode control={len(control_names)}"
     )
 
 
@@ -1492,7 +1492,7 @@ def test_18_pgbouncer_compat_unnamed_batches() -> str:
 def test_19_live_fail_open_passthrough_and_graceful_drain() -> str:
     port, mport = 6436, 9436
     murl = f"http://{PG_HOST}:{mport}"
-    proc = start_stride(port, mport, "--drain-timeout-ms", "5000")
+    proc = start_rowtrap(port, mport, "--drain-timeout-ms", "5000")
     try:
         exp_a, exp_b, exp_c = vanilla_n1(39), vanilla_n1(40), vanilla_n1(41)
         with psycopg.connect(dsn(port), autocommit=True, cursor_factory=psycopg.ClientCursor) as conn:
@@ -1574,7 +1574,7 @@ def test_19_live_fail_open_passthrough_and_graceful_drain() -> str:
         assert exit_code == 0, f"expected clean exit 0 after drain, got {exit_code}: {stderr_tail[-800:]}"
         assert "drain complete" in stderr_tail, f"missing drain-complete log: {stderr_tail[-800:]}"
     finally:
-        stop_stride(proc)
+        stop_rowtrap(proc)
 
     return (
         f"collapse {m_a['backend_queries_total']} -> passthrough 51/51 (batches=0, same socket) -> "
@@ -1584,7 +1584,7 @@ def test_19_live_fail_open_passthrough_and_graceful_drain() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 20. stride ci-gate detects and blocks an N+1 regression
+# 20. rowtrap ci-gate detects and blocks an N+1 regression
 # ---------------------------------------------------------------------------
 def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     import re
@@ -1593,14 +1593,14 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     fixtures = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci_gate_fixtures")
     out_dir = "/tmp"
     md, xml_path, html, js = (
-        f"{out_dir}/stride_ci.md",
-        f"{out_dir}/stride_ci.xml",
-        f"{out_dir}/stride_ci.html",
-        f"{out_dir}/stride_ci.json",
+        f"{out_dir}/rowtrap_ci.md",
+        f"{out_dir}/rowtrap_ci.xml",
+        f"{out_dir}/rowtrap_ci.html",
+        f"{out_dir}/rowtrap_ci.json",
     )
     env = dict(os.environ)
     env["DATABASE_URL"] = f"postgresql://{PG_USER}@{PG_HOST}:{VANILLA_PORT}/{PG_DB}"
-    env.pop("STRIDE_LICENSE_KEY", None)
+    env.pop("ROWTRAP_LICENSE_KEY", None)
 
     def action_text() -> str:
         return open(os.path.join(os.path.dirname(fixtures), "..", "action.yml")).read()
@@ -1611,7 +1611,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
                 os.remove(f)
         return subprocess.run(
             [
-                STRIDE_BIN,
+                ROWTRAP_BIN,
                 "ci-gate",
                 "--upstream",
                 f"{PG_HOST}:{VANILLA_PORT}",
@@ -1675,7 +1675,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     from union_parent_n1_test import run as run_union_parent
 
     reset_metrics()
-    assert run_union_parent(dsn(STRIDE_PORT)) == run_union_parent(dsn(VANILLA_PORT))
+    assert run_union_parent(dsn(ROWTRAP_PORT)) == run_union_parent(dsn(VANILLA_PORT))
     proxied = get_metrics()
     assert proxied["batch_queries_total"] == 0, f"active proxy must stay fail-closed: {proxied}"
 
@@ -1692,7 +1692,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     no_queries = [sys.executable, "-c", "pass"]
     bypassed = gate(no_queries)
     assert bypassed.returncode == 4, f"0 queries must exit 4: rc={bypassed.returncode}\n{bypassed.stderr[-1500:]}"
-    assert "DB_PORT=$STRIDE_PORT" in bypassed.stderr and "0 queries intercepted" in open(md).read()
+    assert "DB_PORT=$ROWTRAP_PORT" in bypassed.stderr and "0 queries intercepted" in open(md).read()
     assert gate(no_queries, "--allow-zero-queries").returncode == 0
 
     # Unbounded SELECT: on by default at 1,000 rows, off with 0, silent when a LIMIT is present.
@@ -1720,7 +1720,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
         "alter-column-type",
         "drop-index-without-concurrently",
     ], locks
-    assert locks[0]["sql"] == "CREATE INDEX idx_t_ref ON stride_gate_fixture.t (ref)", locks[0]
+    assert locks[0]["sql"] == "CREATE INDEX idx_t_ref ON rowtrap_gate_fixture.t (ref)", locks[0]
     for report in (md, xml_path):
         assert locks[0]["sql"] in open(report).read(), report
     subprocess.run([*migration, "setup"], env=env, check=True)
@@ -1748,7 +1748,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     # Test code cannot reset the gate or switch it off through its metrics port.
     switch_off = (
         "import os,urllib.request as u,urllib.error\n"
-        "b=os.environ['STRIDE_METRICS_URL']\n"
+        "b=os.environ['ROWTRAP_METRICS_URL']\n"
         "def hit(m,p):\n"
         "    try: return u.urlopen(u.Request(b+p,method=m)).status\n"
         "    except urllib.error.HTTPError as e: return e.code\n"
@@ -1761,14 +1761,14 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
 
     # A URL that insists on TLS gets a one-line explanation.
     tls_env = {**env, "DATABASE_URL": env["DATABASE_URL"] + "?sslmode=require"}
-    tls = subprocess.run([STRIDE_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, lazy_path], env=tls_env, capture_output=True, text=True, timeout=60)
+    tls = subprocess.run([ROWTRAP_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, lazy_path], env=tls_env, capture_output=True, text=True, timeout=60)
     assert tls.returncode == 1 and "hint: DATABASE_URL (sslmode=require) asks for TLS" in tls.stderr, tls.stderr[-800:]
-    hidden = subprocess.run([STRIDE_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, "-c", "import os,psycopg; psycopg.connect(os.environ['DATABASE_URL'], sslmode='require')"], env=env, capture_output=True, text=True, timeout=60)
+    hidden = subprocess.run([ROWTRAP_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, "-c", "import os,psycopg; psycopg.connect(os.environ['DATABASE_URL'], sslmode='require')"], env=env, capture_output=True, text=True, timeout=60)
     assert "insisted on TLS and gave up" in hidden.stderr, hidden.stderr[-800:]
 
     # The action refuses a binary it cannot verify. `curl` and `uname` are stubbed: no network.
     download_step = action_text()
-    download_script = textwrap.dedent(download_step[download_step.index("- name: Get stride binary"):].split("run: |\n", 1)[1].split("\n    - name:", 1)[0])
+    download_script = textwrap.dedent(download_step[download_step.index("- name: Get rowtrap binary"):].split("run: |\n", 1)[1].split("\n    - name:", 1)[0])
 
     def run_download(checksum: str) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1781,7 +1781,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
 while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; url="$1"; shift; done
 case "$url" in
   *.sha256) {checksum};;
-  *) mkdir -p "{tmp}/p" && echo 'echo fake' > "{tmp}/p/stride" && tar -czf "$out" -C "{tmp}/p" stride;;
+  *) mkdir -p "{tmp}/p" && echo 'echo fake' > "{tmp}/p/rowtrap" && tar -czf "$out" -C "{tmp}/p" rowtrap;;
 esac
 """,
             }
@@ -1795,7 +1795,7 @@ esac
             open(script, "w").write(download_script)
             step = subprocess.run(
                 ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script],
-                env={**env, "PATH": f"{stubs}:{env['PATH']}", "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": output, "STRIDE_BIN_INPUT": "", "STRIDE_VERSION_INPUT": "", "ACTION_PATH": tmp, "ACTION_REPO": "x/y", "ACTION_REF": "v9.9.9"},
+                env={**env, "PATH": f"{stubs}:{env['PATH']}", "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": output, "ROWTRAP_BIN_INPUT": "", "ROWTRAP_VERSION_INPUT": "", "ACTION_PATH": tmp, "ACTION_REPO": "x/y", "ACTION_REF": "v9.9.9"},
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -1803,11 +1803,11 @@ esac
             step.stderr += open(output).read() if os.path.exists(output) else ""
             return step
 
-    good = run_download('d=$(dirname "$out"); (cd "$d" && shasum -a 256 stride-linux-x86_64.tar.gz) > "$out"')
+    good = run_download('d=$(dirname "$out"); (cd "$d" && shasum -a 256 rowtrap-linux-x86_64.tar.gz) > "$out"')
     assert good.returncode == 0 and "path=" in good.stderr, (good.stdout, good.stderr)
     for label, checksum, message in (
         ("missing", "exit 22", "Could not download the checksum"),
-        ("wrong", 'echo "$(printf 0%.0s {1..64})  stride-linux-x86_64.tar.gz" > "$out"', "Checksum mismatch"),
+        ("wrong", 'echo "$(printf 0%.0s {1..64})  rowtrap-linux-x86_64.tar.gz" > "$out"', "Checksum mismatch"),
         ("empty", ': > "$out"', "Checksum mismatch"),
     ):
         bad = run_download(checksum)
@@ -1816,7 +1816,7 @@ esac
     # The GitHub Action must publish its outputs and job summary on a blocked build too. Run its
     # script with the shell flags GitHub uses, `-e` included.
     action = action_text()
-    gate_step = action[action.index("- name: Run tests behind the STRIDE gate"):]
+    gate_step = action[action.index("- name: Run tests behind the Rowtrap gate"):]
     action_script = textwrap.dedent(gate_step.split("run: |\n", 1)[1])
 
     def run_action(test_command: str, block_ddl: str = "false") -> tuple[int, dict[str, str], str]:
@@ -1827,19 +1827,20 @@ esac
                 ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script],
                 env={
                     **env,
-                    "STRIDE": STRIDE_BIN,
-                    "STRIDE_UPSTREAM": f"{PG_HOST}:{VANILLA_PORT}",
-                    "STRIDE_TEST_COMMAND": test_command,
-                    "STRIDE_MAX_CHAINS": "0",
-                    "STRIDE_MAX_ELIMINATED": "",
-                    "STRIDE_MAX_AMP": "",
-                    "STRIDE_MAX_UNBOUNDED": "1000",
-                    "STRIDE_BASELINE": "",
-                    "STRIDE_BLOCK_DDL": block_ddl,
-                    "STRIDE_BURST_GAP_MS_INPUT": "",
-                    "STRIDE_ALLOW_ZERO": "false",
-                    "STRIDE_LICENSE_KEY": "",
-                    "STRIDE_REPO_PRIVATE": "false",
+                    "ROWTRAP": ROWTRAP_BIN,
+                    "ROWTRAP_UPSTREAM": f"{PG_HOST}:{VANILLA_PORT}",
+                    "ROWTRAP_TEST_COMMAND": test_command,
+                    "ROWTRAP_MAX_CHAINS": "0",
+                    "ROWTRAP_MAX_ELIMINATED": "",
+                    "ROWTRAP_MAX_AMP": "",
+                    "ROWTRAP_MAX_UNBOUNDED": "1000",
+                    "ROWTRAP_MAX_LOOPS": "",
+                    "ROWTRAP_BASELINE": "",
+                    "ROWTRAP_BLOCK_DDL": block_ddl,
+                    "ROWTRAP_BURST_GAP_MS_INPUT": "",
+                    "ROWTRAP_ALLOW_ZERO": "false",
+                    "ROWTRAP_LICENSE_KEY": "",
+                    "ROWTRAP_REPO_PRIVATE": "false",
                     "REPORT_DIR": os.path.join(tmp, "reports"),
                     "GITHUB_OUTPUT": output,
                     "GITHUB_STEP_SUMMARY": summary,
@@ -1856,7 +1857,7 @@ esac
     for fixture, want in (("lazy_n1_test.py", 2), ("eager_test.py", 0)):
         rc, outputs, summary = run_action(f"{sys.executable} {os.path.join(fixtures, fixture)}")
         assert (rc, outputs["exit-code"]) == (want, str(want)), (fixture, rc, outputs)
-        assert "STRIDE Gate" in summary, "the job summary must carry the report"
+        assert "Rowtrap Gate" in summary, "the job summary must carry the report"
     subprocess.run([*migration, "setup"], env=env, check=True)
     for command, ddl, text in (
         (" ".join(export), "false", "Unbounded SELECTs"),
@@ -1903,7 +1904,7 @@ ALL_TESTS: list[tuple[str, Callable[[], str]]] = [
 
 
 def selected_tests() -> list[tuple[str, Callable[[], str]]]:
-    only = os.environ.get("STRIDE_TESTS", "").strip()
+    only = os.environ.get("ROWTRAP_TESTS", "").strip()
     if not only:
         return ALL_TESTS
     wanted = {int(x) for x in only.split(",") if x.strip()}
@@ -1914,8 +1915,8 @@ def main() -> int:
     tests = selected_tests()
     total = len(tests)
     print("================================================================================")
-    print(f" STRIDE {total}-CASE ADVERSARIAL DIFFERENTIAL EQUIVALENCE SUITE")
-    print(f" Vanilla PostgreSQL -> {PG_HOST}:{VANILLA_PORT} (TLS :{TLS_PG_PORT}) | STRIDE -> {PG_HOST}:{STRIDE_PORT}")
+    print(f" Rowtrap {total}-CASE ADVERSARIAL DIFFERENTIAL EQUIVALENCE SUITE")
+    print(f" Vanilla PostgreSQL -> {PG_HOST}:{VANILLA_PORT} (TLS :{TLS_PG_PORT}) | Rowtrap -> {PG_HOST}:{ROWTRAP_PORT}")
     print("================================================================================")
     passed = 0
     failed = 0

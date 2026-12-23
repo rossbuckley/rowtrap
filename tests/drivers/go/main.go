@@ -241,10 +241,10 @@ func main() {
 	ctx := context.Background()
 	host := envOr("PGHOST", "127.0.0.1")
 	vPort := envOr("VANILLA_PORT", "5432")
-	sPort := envOr("STRIDE_PORT", "6432")
+	sPort := envOr("ROWTRAP_PORT", "6432")
 	user := envOr("PGUSER", "postgres")
-	db := envOr("PGDATABASE", "stride")
-	metricsURL := envOr("STRIDE_METRICS_URL", "http://127.0.0.1:9432")
+	db := envOr("PGDATABASE", "rowtrap")
+	metricsURL := envOr("ROWTRAP_METRICS_URL", "http://127.0.0.1:9432")
 
 	passPart := ""
 	if pw := os.Getenv("PGPASSWORD"); pw != "" {
@@ -269,7 +269,7 @@ func main() {
 		}
 		sRes, err := runPgxWorkload(ctx, sURL, mSpec.mode, true, metricsURL)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "STRIDE pgx error (%s): %v\n", mSpec.name, err)
+			fmt.Fprintf(os.Stderr, "Rowtrap pgx error (%s): %v\n", mSpec.name, err)
 			os.Exit(1)
 		}
 		if !reflect.DeepEqual(vRes, sRes) {
