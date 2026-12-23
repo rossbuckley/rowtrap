@@ -509,6 +509,17 @@ mod tests {
         assert!(s.summary().contains("community"));
     }
 
+    /// Minted by the v1.3.0 `stride-keygen` with a throwaway signing key. Customers have keys like
+    /// this one, so it must verify for as long as the format is `stride1`.
+    #[test]
+    fn a_key_from_before_the_rename_still_verifies() {
+        let vk = decode_public_key_b64("XAneqkeq1XOw63pPqp6mE2n4kQr3cl6Pcwzk47uSQjA").unwrap();
+        let token = "stride1.eyJ0aWVyIjoicHJvIiwib3JnIjoiVGVzdCIsImV4cCI6NDEwMjQ0NDgwMCwiZmVhdHVyZXMiOlsiY2lfZ2F0ZSIsImh0bWxfcmVwb3J0Il19.mXM-QtGwg62ooRbrIVoIlCTHfWupCR4Jj4KkwirOa2FbACNzfL3r-aWUaXTSD8-oyOB1s8J7uo4QxDBkT8Q_Bw";
+        let status = resolve_license_with_key(Some(token), None, true, &vk, 1_800_000_000).unwrap();
+        assert_eq!(status.tier_label(), "pro");
+        assert!(status.has_feature(FEATURE_CI_GATE));
+    }
+
     #[test]
     fn the_old_variable_still_works() {
         let env = |new: Option<&str>, old: Option<&str>| {

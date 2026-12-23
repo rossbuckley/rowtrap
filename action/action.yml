@@ -200,6 +200,11 @@ runs:
         if [ -n "${ROWTRAP_BURST_GAP_MS_INPUT}" ]; then args+=(--burst-gap-ms "${ROWTRAP_BURST_GAP_MS_INPUT}"); fi
         if [ "${ROWTRAP_ALLOW_ZERO}" = "true" ]; then args+=(--allow-zero-queries); fi
         if [ "${ROWTRAP_REPO_PRIVATE}" = "true" ]; then args+=(--require-license); fi
+        # Binaries before v1.4.0 read the licence key only under its old name, and would pass the new
+        # one on to the tests.
+        case "$("${ROWTRAP}" --version 2>/dev/null || true)" in
+          "stride "*) export STRIDE_LICENSE_KEY="${ROWTRAP_LICENSE_KEY}"; unset ROWTRAP_LICENSE_KEY ;;
+        esac
         # GitHub runs this script with `bash -e`: catch the gate's exit code, or the script would
         # stop here on a blocked build and never write the outputs or the job summary.
         rc=0

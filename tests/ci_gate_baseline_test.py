@@ -275,9 +275,9 @@ def test_action_input(w: Workspace) -> None:
     defaults = {n: d for n, d in re.findall(r'(?ms)^  ([\w-]+):\n    description: [^\n]*\n    required: \w+\n    default: "([^"]*)"', action)}
     check("the action has an optional baseline input", defaults.get("baseline") == "" and "baseline" in names.values(), defaults)
 
-    def run(app: str, baseline: str, **more: str) -> tuple[int, str]:
+    def run(app: str, baseline: str, binary: str = ROWTRAP, key: str = "", **more: str) -> tuple[int, str]:
         inputs = {**defaults, "upstream": UPSTREAM, "test-command": " ".join([f"'{a}'" for a in APP] + [app]), "baseline": baseline, **more}
-        env = {**os.environ, **{var: inputs[name] for var, name in names.items()}, "ROWTRAP": ROWTRAP, "DATABASE_URL": DATABASE_URL}
+        env = {**os.environ, **{var: inputs[name] for var, name in names.items()}, "ROWTRAP": binary, "DATABASE_URL": DATABASE_URL, "ROWTRAP_LICENSE_KEY": key}
         env |= {"ROWTRAP_REPO_PRIVATE": "false", "REPORT_DIR": str(w.folder / "r"), "GITHUB_OUTPUT": str(w.folder / "out"), "GITHUB_STEP_SUMMARY": str(w.folder / "summary")}
         (w.folder / "summary").unlink(missing_ok=True)
         done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], env=env, cwd=w.folder, capture_output=True, text=True, timeout=120)
@@ -295,6 +295,14 @@ def test_action_input(w: Workspace) -> None:
     check("action: max-possible-loops reaches the gate", code == 0 and "| `max-possible-loops` | 0 | 0 | pass |" in summary, summary)
     code, summary = run("items", "typo.json")
     check("action: missing file fails", code == 4 and "baseline error" in summary, summary)
+
+    # `version: v1.3.0` still works, but that binary knows only the old name of the licence key.
+    for name, version, expected in (("stride", "stride 1.3.0", "unset key"), ("rowtrap", "rowtrap 1.4.0", "key unset")):
+        fake = w.folder / name
+        fake.write_text(f'#!/bin/sh\n[ "$1" = --version ] && echo "{version}" && exit\necho "${{ROWTRAP_LICENSE_KEY-unset}} ${{STRIDE_LICENSE_KEY-unset}}" >&2\n')
+        fake.chmod(0o755)
+        _, seen = run("items", "", binary=str(fake), key="key")
+        check(f"action: {version} gets the licence key under the name it knows, and only that", seen.strip() == expected, seen)
 
 
 def main() -> int:

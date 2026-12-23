@@ -2,7 +2,7 @@
 name: rowtrap-gate
 description: Checks Postgres safety after code changes by running the project's tests or migrations behind `rowtrap ci-gate`, then fixing what it reports. Use after editing ORM models, SQL queries, API endpoints, GraphQL resolvers or Postgres migrations, and before saying that work is done. Catches N+1 queries, unbounded SELECTs and migrations that lock live tables.
 license: Apache-2.0
-compatibility: Needs the rowtrap CLI (v1.1.1 or later), jq, and a local PostgreSQL that the tests can use.
+compatibility: Needs the rowtrap CLI, jq, and a local PostgreSQL that the tests can use.
 ---
 
 # Rowtrap gate
@@ -21,7 +21,7 @@ echo "exit $?"
 
 - Prefer the tests that cover what you changed. They must load at least 3 parent rows, or an N+1 cannot show up.
 - For a migration, add `--block-unsafe-ddl` and run the migration command instead of the tests. Start from a database that already has the old schema.
-- If `ROWTRAP_BASELINE` is set, or the repository root has a `.rowtrap-baseline.json`, add `--baseline <path>` with that file. It lists known problems, so Rowtrap fails only on new ones. This needs rowtrap v1.2.0 or later.
+- If `ROWTRAP_BASELINE` is set, or the repository root has a `.rowtrap-baseline.json`, add `--baseline <path>` with that file. It lists known problems, so Rowtrap fails only on new ones.
 - If `rowtrap` is missing, stop and tell the user: https://github.com/rossbuckley/rowtrap#run-it-locally-or-in-other-ci
 
 ## 2. Read the result

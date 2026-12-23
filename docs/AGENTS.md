@@ -154,7 +154,7 @@ rowtrap ci-gate --write-baseline .rowtrap-baseline.json -- pytest -q
 git add .rowtrap-baseline.json && git commit -m "Add Rowtrap baseline"
 ```
 
-The hook picks up `.rowtrap-baseline.json` by itself. For another path, set `ROWTRAP_BASELINE`. Baselines need rowtrap v1.2.0 or later. With an older version, the hook says so and doesn't report a pass.
+The hook picks up `.rowtrap-baseline.json` by itself. For another path, set `ROWTRAP_BASELINE`.
 
 **The file must be committed.** The easiest way for an agent to silence a new N+1 is to add it to the baseline, so the hook refuses a baseline that differs from your last commit, even if it is the only file that changed.
 

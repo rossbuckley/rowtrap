@@ -630,11 +630,7 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
     let http_state = Arc::new(HttpState {
         telemetry: telemetry.clone(),
         started_at,
-        // The variable had another name before v1.4.0. Ignoring it would leave the endpoint open.
-        control_token: s
-            .control_token
-            .or_else(|| std::env::var("STRIDE_CONTROL_TOKEN").ok())
-            .filter(|t| !t.is_empty()),
+        control_token: first_token(s.control_token, std::env::var("STRIDE_CONTROL_TOKEN").ok()),
         read_only: s.read_only_http,
     });
     tokio::spawn(async move {
@@ -1079,6 +1075,12 @@ async fn serve_http(mut stream: TcpStream, st: Arc<HttpState>) -> Result<(), std
     Ok(())
 }
 
+/// The variable was called `STRIDE_CONTROL_TOKEN` before v1.4.0. Ignoring the old one, also when the
+/// new one is set but empty, would leave the endpoint open.
+fn first_token(token: Option<String>, old: Option<String>) -> Option<String> {
+    token.filter(|t| !t.is_empty()).or(old).filter(|t| !t.is_empty())
+}
+
 // -------------------------------------------------------------------------------------------
 // rowtrap ci-gate
 // -------------------------------------------------------------------------------------------
@@ -1485,6 +1487,15 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_control_token_does_not_hide_the_old_one() {
+        let first = |new: Option<&str>, old: Option<&str>| first_token(new.map(str::to_owned), old.map(str::to_owned));
+        assert_eq!(first(Some(""), Some("old")).as_deref(), Some("old"));
+        assert_eq!(first(None, Some("old")).as_deref(), Some("old"));
+        assert_eq!(first(Some("new"), Some("old")).as_deref(), Some("new"));
+        assert_eq!(first(Some(""), Some("")), None);
+    }
 
     #[test]
     fn burst_gap_default_is_raised_for_ci_gate_only() {

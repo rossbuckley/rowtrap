@@ -56,7 +56,9 @@ One page. Every claim below can be checked in this repository's source.
   gh attestation verify rowtrap-linux-x86_64.tar.gz --repo rossbuckley/rowtrap
   ```
 
-  The macOS binary (`rowtrap-macos-arm64.tar.gz`, from v1.1.2 on) is attested the same way. Its code
+  Files from releases before v1.4.0 have names that start with `stride` instead.
+
+  The macOS binary (`rowtrap-macos-arm64.tar.gz`) is attested the same way, from v1.1.2 on. Its code
   signature is ad-hoc: it says nothing about who built it, so rely on the attestation.
 
 - **Pinning:** a commit SHA pins the action's code, not the binary it downloads. The checksum comes

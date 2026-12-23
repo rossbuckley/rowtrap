@@ -358,6 +358,8 @@ These you have to change:
 
 - **The action:** `uses: rossbuckley/rowtrap@v1.4.0`. GitHub does not redirect actions of a renamed repository, so `rossbuckley/stride@…` stops working.
 - **The command:** `rowtrap` instead of `stride`.
+- **The agent hook and skill:** [install them again](docs/AGENTS.md). The old ones call `stride`.
+- **Steps that upload reports:** the default folder is now `$RUNNER_TEMP/rowtrap-n1`. The step outputs (`markdown`, `junit`, `json`, `html`) always have the right path.
 - **Scripts that read the JSON report:** `stride_version` is now `rowtrap_version`, `projected_stride_queries` is `projected_queries`, and `stride_listen` is `listen`. JUnit class names start with `rowtrap.`.
 
 ## Pricing
