@@ -257,8 +257,9 @@ ORIGINS = {
 
 
 def test_comments() -> None:
-    # Every query here fits only one parent, so the numbers must be the same in each run.
-    scenarios = ("pooled_shared", "many_to_one", "netbox_fit")
+    # Every query here fits only one parent, and no loop is counted partly by its parent's connection
+    # (as in `pooled_shared`, whose savings vary by one), so the numbers must be the same in each run.
+    scenarios = ("pooled", "many_to_one", "netbox_fit")
     plain = gate(*scenarios, flags=("--write-baseline", "b.json"))
     for (kind, origin), run in zip(ORIGINS.items(), RUNNERS.map(lambda k: gate(*scenarios, flags=("--write-baseline", "b.json"), comments=k), ORIGINS)):
         check(f"{kind}: comments do not change the baseline", plain.baseline and run.baseline == plain.baseline, run.baseline)
