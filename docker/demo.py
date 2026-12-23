@@ -90,7 +90,7 @@ def main() -> int:
     print(f" Queries per request        : {fe / n:.1f} sent by the ORM -> {be / n:.1f} reach PostgreSQL via Rowtrap")
     print(f" Backend query reduction    : {m['query_reduction_pct']:.1f}% ({m['collapse_ratio']:.2f}x collapse)")
     print(f" p50 latency, baseline tap  : {b50:8.1f} ms  (zero rewrite, same 2 ms RTT)")
-    print(f" p50 latency, Rowtrap        : {s50:8.1f} ms")
+    print(f" p50 latency, Rowtrap       : {s50:8.1f} ms")
     print(f" p50 speedup                : {b50 / max(s50, 0.001):8.1f}x")
     print(f" Demo wall-clock            : {total_s:8.1f} s")
     print(line)

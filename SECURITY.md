@@ -56,7 +56,8 @@ One page. Every claim below can be checked in this repository's source.
   gh attestation verify rowtrap-linux-x86_64.tar.gz --repo rossbuckley/rowtrap
   ```
 
-  Files from releases before v1.4.0 have names that start with `stride` instead.
+  Releases before v1.4.0 were built when this repository was called `stride`. Their file names start
+  with `stride`, and they verify with `--owner rossbuckley` in place of `--repo rossbuckley/rowtrap`.
 
   The macOS binary (`rowtrap-macos-arm64.tar.gz`) is attested the same way, from v1.1.2 on. Its code
   signature is ad-hoc: it says nothing about who built it, so rely on the attestation.

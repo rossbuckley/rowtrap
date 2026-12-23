@@ -19,7 +19,7 @@ pub const MIN_LOOP_VALUES: usize = 5;
 const MAX_PAUSE: Duration = Duration::from_secs(1);
 /// Query shapes followed at once on one connection.
 const MAX_OPEN: usize = 256;
-/// Different values remembered for one loop. Later ones all count as new.
+/// Different values remembered for one loop. Later executions still count, only their values are not kept.
 const MAX_VALUES: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

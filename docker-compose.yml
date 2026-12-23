@@ -4,7 +4,7 @@
 #
 # postgres  : PostgreSQL 17, seeded on first boot (10k users, 50k orders, 250k order_items)
 # baseline  : `rowtrap audit` zero-rewrite tap with the SAME simulated 2 ms RTT (apples-to-apples)
-# rowtrap    : `rowtrap proxy` collapsing N+1 waterfalls, 2 ms simulated RTT to postgres
+# rowtrap   : `rowtrap proxy` collapsing N+1 waterfalls, 2 ms simulated RTT to postgres
 # demo      : unmodified SQLAlchemy ORM endpoint run against baseline, rowtrap and postgres directly
 name: rowtrap-playground
 
