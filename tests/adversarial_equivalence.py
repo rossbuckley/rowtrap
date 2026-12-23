@@ -1762,7 +1762,7 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     # A URL that insists on TLS gets a one-line explanation.
     tls_env = {**env, "DATABASE_URL": env["DATABASE_URL"] + "?sslmode=require"}
     tls = subprocess.run([ROWTRAP_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, lazy_path], env=tls_env, capture_output=True, text=True, timeout=60)
-    assert tls.returncode == 1 and "hint: DATABASE_URL (sslmode=require) asks for TLS" in tls.stderr, tls.stderr[-800:]
+    assert tls.returncode == 1 and "hint: DATABASE_URL asks for TLS" in tls.stderr, tls.stderr[-800:]
     hidden = subprocess.run([ROWTRAP_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, "-c", "import os,psycopg; psycopg.connect(os.environ['DATABASE_URL'], sslmode='require')"], env=env, capture_output=True, text=True, timeout=60)
     assert "insisted on TLS and gave up" in hidden.stderr, hidden.stderr[-800:]
 

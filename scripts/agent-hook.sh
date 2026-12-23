@@ -216,7 +216,7 @@ if ! jq -e '.exit_code' "$report" >/dev/null 2>&1; then
       cannot_check "This version of rowtrap does not support baselines. Update it to v1.2.0 or later: $INSTALL"
     fi
     if [ "$code" -eq 4 ]; then
-      cannot_check "rowtrap exited 4 without a report. The baseline file $baseline may be invalid. Run rowtrap ci-gate by hand to see why."
+      cannot_check "rowtrap exited 4 without a report. The baseline file $baseline may be invalid, or DATABASE_URL may not name one server (then set ROWTRAP_UPSTREAM). Run rowtrap ci-gate by hand to see why."
     fi
   fi
   cannot_check "rowtrap exited $code without a report. Run rowtrap ci-gate by hand to see why."

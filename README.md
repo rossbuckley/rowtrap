@@ -307,7 +307,7 @@ A clean result means little if the gate can't fail, so [this repository's smoke 
 
 | Action input | CLI flag | Default | Purpose |
 |---|---|---|---|
-| `upstream` | `--upstream` | required (CLI: `127.0.0.1:5432`) | PostgreSQL `host:port` your tests normally use |
+| `upstream` | `--upstream` | required (CLI: [found for you](#run-it-locally-or-in-other-ci)) | PostgreSQL `host:port` your tests normally use |
 | `test-command` | after `--` | required | command to run behind the tap |
 | `max-n1-chains` | `--max-n1-chains` | `0` | N+1 chains allowed |
 | `max-unbounded-rows` | `--max-unbounded-rows` | `1000` | fail when a `SELECT` without `LIMIT` or `FETCH FIRST` returns at least this many rows; `0` turns the check off |
@@ -332,7 +332,7 @@ Your test command also receives `ROWTRAP_HOST`, `ROWTRAP_PORT` and `ROWTRAP_ADDR
 | `0` | tests passed, policy passed |
 | `2` | tests passed, but a check failed: N+1, unbounded `SELECT` or migration lock |
 | `3` | licence error |
-| `4` | nothing was checked: no queries went through the tap, the baseline file is missing or invalid, or an internal error |
+| `4` | nothing was checked: no queries went through the tap, the baseline file is missing or invalid, it is unclear which server to use, or an internal error |
 | other | your test command failed; its own exit code is kept |
 
 ## Run it locally or in other CI
@@ -354,6 +354,8 @@ Then run your tests behind it:
 ```bash
 rowtrap ci-gate --upstream 127.0.0.1:5432 --html-out n1-report.html -- pytest -q
 ```
+
+Without `--upstream`, Rowtrap uses the server in `DATABASE_URL`, then `PGHOST` and `PGPORT`, and `127.0.0.1:5432` only if none of them is set. The first lines of the output say which one it took. If `DATABASE_URL` names a Unix socket, several servers or none, or disagrees with `PGHOST` or `PGPORT`, Rowtrap stops before your tests start and asks for `--upstream`.
 
 ### Coming from STRIDE
 

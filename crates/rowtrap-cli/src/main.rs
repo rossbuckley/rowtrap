@@ -1,5 +1,6 @@
 mod baseline;
 mod report;
+mod upstream;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::baseline::{Baseline, BaselineReport};
+use crate::upstream::DEFAULT_UPSTREAM;
 use crate::report::{
     AuditReport, CiGateReport, CiPolicy, CostAssumptions, TAP_BYPASSED_HELP, counted, loop_line, loops_note,
     new_table_note, render_audit_html, render_ci_junit, render_ci_markdown,
@@ -78,9 +80,11 @@ impl From<CliUpstreamTlsMode> for UpstreamTlsMode {
 /// Upstream connectivity & engine tuning flags shared by `proxy`, `audit` and `ci-gate`.
 #[derive(Debug, Clone, Args)]
 struct UpstreamArgs {
-    /// Upstream PostgreSQL backend host:port (IP or DNS hostname)
-    #[arg(long, default_value = "127.0.0.1:5432")]
-    upstream: String,
+    /// PostgreSQL server to forward to, as host:port (IP or DNS hostname) [default:
+    /// 127.0.0.1:5432. `ci-gate` first takes the server that DATABASE_URL names, then PGHOST and
+    /// PGPORT, and stops if they don't name exactly one]
+    #[arg(long)]
+    upstream: Option<String>,
 
     /// Cross-connection MVCC isolation policy (`burst` or `tx-only`)
     #[arg(long, value_enum, default_value_t = CliIsolationMode::Burst)]
@@ -109,7 +113,7 @@ struct UpstreamArgs {
     #[arg(long)]
     upstream_ca: Option<PathBuf>,
 
-    /// Optional TLS SNI / hostname override for upstream verification (defaults to host in `--upstream`)
+    /// Optional TLS SNI / hostname override for upstream verification (defaults to the upstream's host)
     #[arg(long)]
     upstream_sni: Option<String>,
 }
@@ -526,6 +530,9 @@ struct ServerSettings {
     listen: SocketAddr,
     metrics_listen: SocketAddr,
     upstream: UpstreamArgs,
+    /// The `host:port` to forward to, as named by the user.
+    upstream_label: String,
+    upstream_addr: SocketAddr,
     burst_gap_ms: u64,
     micro_buffer_ttl: Duration,
     safety: Option<Arc<SafetyLog>>,
@@ -563,16 +570,11 @@ fn extract_host_from_endpoint(endpoint: &str) -> String {
 }
 
 async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServer, BoxError> {
-    let upstream_addr = lookup_host(&s.upstream.upstream)
-        .await?
-        .next()
-        .ok_or_else(|| format!("could not resolve upstream address '{}'", s.upstream.upstream))?;
-
     let sni_host = s
         .upstream
         .upstream_sni
         .clone()
-        .unwrap_or_else(|| extract_host_from_endpoint(&s.upstream.upstream));
+        .unwrap_or_else(|| extract_host_from_endpoint(&s.upstream_label));
     let upstream_tls = UpstreamTlsConfig::build(
         s.upstream.upstream_tls.into(),
         sni_host,
@@ -598,7 +600,7 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
 
     let isolation: IsolationPolicy = s.upstream.isolation.into();
     let config = EngineConfig {
-        upstream_addr,
+        upstream_addr: s.upstream_addr,
         mode,
         isolation,
         burst_gap: Duration::from_millis(s.burst_gap_ms),
@@ -617,8 +619,8 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
         mode,
         listen_addr,
         frontend_tls.is_some(),
-        s.upstream.upstream,
-        upstream_addr,
+        s.upstream_label,
+        s.upstream_addr,
         s.upstream.upstream_tls,
         isolation,
         s.burst_gap_ms,
@@ -718,7 +720,11 @@ async fn run_long_lived(
     report: Option<(ReportArgs, LicenseStatus)>,
 ) -> Result<(), BoxError> {
     let drain_timeout = Duration::from_millis(args.drain_timeout_ms);
-    let upstream_label = args.upstream.upstream.clone();
+    let upstream_label = args.upstream.upstream.clone().unwrap_or_else(|| DEFAULT_UPSTREAM.to_owned());
+    let upstream_addr = lookup_host(&upstream_label)
+        .await?
+        .next()
+        .ok_or_else(|| format!("could not resolve upstream address '{upstream_label}'"))?;
     let server = start_server(
         mode,
         ServerSettings {
@@ -732,6 +738,8 @@ async fn run_long_lived(
             redact_literals: report.as_ref().is_some_and(|(r, _)| !r.show_sql_literals),
             read_only_http: false,
             upstream: args.upstream,
+            upstream_label: upstream_label.clone(),
+            upstream_addr,
             tls_cert: args.tls_cert,
             tls_key: args.tls_key,
             pgbouncer_compat,
@@ -1086,7 +1094,8 @@ fn first_token(token: Option<String>, old: Option<String>) -> Option<String> {
 // -------------------------------------------------------------------------------------------
 
 /// Rewrites the host/port of a PostgreSQL connection string (URL or `key=value` form) to point
-/// at the Rowtrap audit tap, preserving credentials, database, and parameters.
+/// at the Rowtrap audit tap, preserving credentials, database, and parameters. Only the parameters
+/// that name a server are dropped: clients prefer them to the address, and would bypass the tap.
 fn rewrite_database_url(url: &str, host: &str, port: u16) -> String {
     let trimmed = url.trim();
     if let Some(scheme_end) = trimmed.find("://") {
@@ -1103,7 +1112,14 @@ fn rewrite_database_url(url: &str, host: &str, port: u16) -> String {
         } else {
             host.to_owned()
         };
-        return format!("{scheme}{userinfo}{host_fmt}:{port}{tail}");
+        let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+        let names_server = |pair: &str| matches!(pair.split('=').next(), Some("host" | "hostaddr" | "port"));
+        if !query.split('&').any(names_server) {
+            return format!("{scheme}{userinfo}{host_fmt}:{port}{tail}");
+        }
+        let kept: Vec<&str> = query.split('&').filter(|pair| !names_server(pair)).collect();
+        let mark = if kept.is_empty() { "" } else { "?" };
+        return format!("{scheme}{userinfo}{host_fmt}:{port}{path}{mark}{}", kept.join("&"));
     }
     // libpq keyword/value form
     let mut out: Vec<String> = Vec::new();
@@ -1189,19 +1205,18 @@ fn tls_requirement(database_url: &str, pgsslmode: &str) -> Option<String> {
     let from_url = database_url
         .split(|c: char| matches!(c, '?' | '&') || c.is_whitespace())
         .filter_map(|kv| kv.split_once('='))
-        .find(|(k, v)| {
+        .any(|(k, v)| {
             let v = v.trim_matches('\'').to_ascii_lowercase();
             match k.to_ascii_lowercase().as_str() {
                 "sslmode" => STRICT.contains(&v.as_str()),
                 "ssl" => v == "true" || STRICT.contains(&v.as_str()),
                 _ => false,
             }
-        })
-        .map(|(k, v)| format!("DATABASE_URL ({k}={v})"));
-    from_url.or_else(|| {
-        (!database_url.contains("sslmode=") && STRICT.contains(&pgsslmode))
-            .then(|| format!("PGSSLMODE={pgsslmode}"))
-    })
+        });
+    if from_url {
+        return Some("DATABASE_URL".to_owned());
+    }
+    (!database_url.contains("sslmode=") && STRICT.contains(&pgsslmode)).then(|| format!("PGSSLMODE={pgsslmode}"))
 }
 
 async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
@@ -1238,7 +1253,33 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         }
     };
 
-    let upstream_label = args.upstream.upstream.clone();
+    // Before the tests start: they must never run against another server than the one they name.
+    let explicit = args.upstream.upstream.as_deref();
+    let settings = match upstream::Settings::from_env() {
+        Err(e) if explicit.is_none() => Err(e),
+        settings => Ok(settings.unwrap_or_default()),
+    };
+    let database_url = settings.as_ref().ok().and_then(|s| s.database_url.clone());
+    let resolved = match settings.and_then(|s| upstream::resolve(explicit, &s)) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            eprintln!("rowtrap ci-gate: upstream error: {e}");
+            return ExitCode::from(EXIT_INTERNAL_ERROR);
+        }
+    };
+    let upstream_label = resolved.address;
+    eprintln!("rowtrap ci-gate: upstream {upstream_label} ({})", resolved.source);
+    if let Some(note) = &resolved.note {
+        eprintln!("rowtrap ci-gate: note: {note}");
+    }
+    let upstream_addr = match upstream::reachable(&upstream_label).await {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("rowtrap ci-gate: failed to start audit tap: {e}");
+            return ExitCode::from(EXIT_INTERNAL_ERROR);
+        }
+    };
+    let shown_command = upstream::redact_command(&args.command, database_url.as_deref());
     let burst_gap = burst_gap_ms(&args.upstream, CI_GATE_BURST_GAP_MS);
     let safety = SafetyLog::new(SafetyPolicy {
         max_unbounded_rows: args.max_unbounded_rows,
@@ -1252,6 +1293,8 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             listen: args.listen,
             metrics_listen: args.metrics_listen,
             upstream: args.upstream.clone(),
+            upstream_label: upstream_label.clone(),
+            upstream_addr,
             burst_gap_ms: burst_gap,
             micro_buffer_ttl: CI_GATE_MICRO_BUFFER_TTL,
             safety: Some(safety.clone()),
@@ -1318,8 +1361,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
-                "rowtrap ci-gate: failed to run test command {:?}: {e}",
-                args.command
+                "rowtrap ci-gate: failed to run test command {shown_command:?}: {e}"
             );
             return ExitCode::from(EXIT_INTERNAL_ERROR);
         }
@@ -1367,7 +1409,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             block_unsafe_ddl: args.block_unsafe_ddl,
             max_possible_loops: args.max_possible_loops,
         },
-        args.command.clone(),
+        shown_command,
         test_exit_code,
         addr.to_string(),
         findings,
@@ -1582,7 +1624,8 @@ mod tests {
             "postgresql+asyncpg://u@h/db?ssl=require",
             "postgres://u@h/db?ssl=true",
         ] {
-            assert!(tls_requirement(url, "").is_some(), "{url}");
+            // The value is not shown: it could be a part of a badly encoded password.
+            assert_eq!(tls_requirement(url, "").as_deref(), Some("DATABASE_URL"), "{url}");
         }
         for url in [
             "",
@@ -1611,6 +1654,12 @@ mod tests {
             rewrite_database_url("postgresql+psycopg://u@h1:1,h2:2/db", "127.0.0.1", 9),
             "postgresql+psycopg://u@127.0.0.1:9/db"
         );
+        // These would win over the address, and bypass the tap.
+        assert_eq!(
+            rewrite_database_url("postgresql://u@/db?host=db&sslmode=disable&port=5433", "127.0.0.1", 9),
+            "postgresql://u@127.0.0.1:9/db?sslmode=disable"
+        );
+        assert_eq!(rewrite_database_url("postgresql:///db?host=db", "::1", 9), "postgresql://[::1]:9/db");
     }
 
     #[test]

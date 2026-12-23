@@ -141,7 +141,7 @@ The test command runs from the repository root. In a monorepo, change folder fir
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ROWTRAP_UPSTREAM` | `127.0.0.1:5432`, Rowtrap's own default | PostgreSQL `host:port` your tests use |
+| `ROWTRAP_UPSTREAM` | the server in `DATABASE_URL`, [as on the command line](../README.md#run-it-locally-or-in-other-ci) | PostgreSQL `host:port` your tests use |
 | `ROWTRAP_BLOCK_UNSAFE_DDL` | off | `1` also checks for dangerous migration locks. Use it only when the command runs migrations on a database that already has the old schema |
 | `ROWTRAP_BASELINE` | `.rowtrap-baseline.json` in the repository root, if it exists | File of known problems to ignore: an absolute path, or one from the repository root |
 
