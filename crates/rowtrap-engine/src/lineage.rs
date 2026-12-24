@@ -10,11 +10,17 @@ use rowtrap_wire::{
 };
 
 use crate::buffer::{BufferKey, MicroBuffer};
-use crate::telemetry::chain_parent_key;
+use crate::pool::OwnMatch;
+use crate::writes::{Overwrite, WriteView};
 
 pub const MAX_LINEAGE_SOURCES: usize = 64;
 pub const MAX_LINEAGE_ROWS_PER_SOURCE: usize = 4096;
 pub const SLOW_START_WINDOWS: [usize; 4] = [8, 32, 128, 512];
+/// An N+1 needs this many different parent keys. Reading one or two rows again and again is a
+/// repeated query, which `WHERE id = ANY(...)` would not save.
+pub(crate) const MIN_DISTINCT_KEYS: usize = 3;
+/// Audit mode: a loop is over after a pause this long, even if `--burst-gap-ms` is shorter.
+const LOOP_PAUSE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct LineageColumn {
@@ -34,6 +40,7 @@ pub struct LineageSource {
     pub table_name: Arc<str>,
     pub columns: Vec<LineageColumn>,
     selected_specs: Vec<SelectedColSpec>,
+    read_at: Instant,
     pub row_count: usize,
     pub is_child_waterfall_stream: bool,
 }
@@ -67,18 +74,12 @@ struct SsthreshProfile {
 struct EdgeState {
     seen_count: usize,
     next_window: usize,
-    audit_open_batch_credit: usize,
     structural_key: StructuralLineageKey,
     total_consumed_in_loop: usize,
     active_batch_prefetched: usize,
     active_batch_consumed: usize,
     active_batch_closed: bool,
     batch_opened_at: Instant,
-    /// Last parent key this edge matched, and whether two different ones have been seen.
-    last_key: Option<CompactKey>,
-    has_distinct_keys: bool,
-    /// Time the last lookup before the first batch took, until that batch counts it.
-    first_lookup_ns: Option<u64>,
 }
 
 impl EdgeState {
@@ -86,27 +87,13 @@ impl EdgeState {
         Self {
             seen_count: 0,
             next_window,
-            audit_open_batch_credit: 0,
             structural_key,
             total_consumed_in_loop: 0,
             active_batch_prefetched: 0,
             active_batch_consumed: 0,
             active_batch_closed: true,
             batch_opened_at: Instant::now(),
-            last_key: None,
-            has_distinct_keys: false,
-            first_lookup_ns: None,
         }
-    }
-
-    /// Records a matched parent key; returns `true` when it differs from the previous one.
-    fn note_key(&mut self, key: &CompactKey) -> bool {
-        let changed = self.last_key.as_ref() != Some(key);
-        if changed {
-            self.has_distinct_keys |= self.last_key.is_some();
-            self.last_key = Some(key.clone());
-        }
-        changed
     }
 }
 
@@ -120,16 +107,6 @@ pub struct BatchPlan {
     pub family: KeyFamily,
     /// Compact keys to dispatch in `unnest($1::<type>[])`, guaranteed `batch_keys[0] == current_key`.
     pub batch_keys: Vec<CompactKey>,
-    /// Audit mode: set for the first batch of a loop. The lookup before it, which nothing has counted
-    /// yet, waited this many nanoseconds.
-    pub first_lookup_ns: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct MatchedParentRef {
-    pub parent_source_id: u64,
-    pub parent_sql: Arc<str>,
-    pub parent_col_name: Arc<str>,
 }
 
 /// Names one parent query column in the reports.
@@ -140,7 +117,7 @@ pub struct ParentLabel {
     pub column: Arc<str>,
 }
 
-/// What one burst has added to a chain's record.
+/// What one loop has added to a chain's record. A key only counts once in each loop.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Contribution {
     pub observed: u64,
@@ -215,6 +192,54 @@ struct AuditBurst {
     amounts: Contribution,
 }
 
+/// One child query of a loop: its template, slot and other parameters.
+type LoopKey = (u64, usize, u64);
+
+/// Audit mode: consecutive lookups of one child query with the keys of one parent column.
+#[derive(Debug)]
+struct AuditLoop {
+    source_id: u64,
+    col_pos: usize,
+    tier: u8,
+    label: ParentLabel,
+    /// Every key that was looked up.
+    keys: HashSet<CompactKey>,
+    last_at: Instant,
+    /// Keys that the simulated batches have fetched and nobody has asked for yet.
+    fetched: HashSet<CompactKey>,
+    fetched_at: Instant,
+    /// Places left in the last batch for rows that the parent has not returned yet.
+    room: usize,
+    batches: usize,
+    /// What the lookups add to the chain, until there are enough different keys to call it one.
+    pending: Contribution,
+    reported: bool,
+}
+
+/// Audit mode: one lookup of a child query.
+pub(crate) struct AuditLookup<'a> {
+    pub template_hash: u64,
+    pub slot_id: usize,
+    pub non_target_params_hash: u64,
+    pub child_table: &'a str,
+    pub child_column: &'a str,
+    /// The key it asks for, in every type it could have.
+    pub keys: &'a [CompactKey],
+}
+
+/// The loop that a lookup belongs to.
+#[derive(Debug)]
+pub(crate) struct AuditMatch {
+    loop_key: LoopKey,
+    parent: (u64, usize),
+    amounts: Contribution,
+    pub own: OwnMatch,
+    /// This lookup makes the loop a chain.
+    pub is_first_report: bool,
+    /// The result that holds the key.
+    pub source_id: Option<u64>,
+}
+
 /// Bursts tracked per connection. They are dropped at every burst gap and write anyway. At the limit
 /// all of them are dropped at once: chains already reported stay, and later keys start a new burst.
 const MAX_AUDIT_BURSTS: usize = 512;
@@ -237,7 +262,6 @@ pub struct MissedSlotQuery<'a> {
     pub result_format_tag: u64,
     pub candidate_keys: &'a [CompactKey],
     pub has_template_meta: bool,
-    pub is_audit_mode: bool,
 }
 
 pub struct WaterfallDetector {
@@ -252,17 +276,17 @@ pub struct WaterfallDetector {
     pending_demotions: u64,
     child_source_links: HashMap<(u64, u64), u64>,
     blacklisted_templates: HashSet<u64>,
-    /// Audit mode only: (child template, slot, other parameters) -> its current burst.
-    audit_bursts: HashMap<(u64, usize, u64), AuditBurst>,
+    /// Audit mode only: the child query's current burst, and its loops, one for each parent column.
+    audit_bursts: HashMap<LoopKey, AuditBurst>,
+    audit_loops: HashMap<LoopKey, Vec<AuditLoop>>,
     reattributions: Vec<Reattribution>,
-    /// Audit mode: where the time of the query that is running now belongs.
-    running: Option<RunningLookup>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum RunningLookup {
-    BeforeFirstBatch(EdgeKey),
-    InBurst((u64, usize, u64)),
+    /// Audit mode: the loop and parent column that the query running now belongs to.
+    running: Option<(LoopKey, (u64, usize))>,
+    /// Audit mode: what the run has written, on all connections.
+    writes: WriteView,
+    schema_seen: Option<Instant>,
+    /// Audit mode: something was written since the last new list of rows.
+    written: bool,
 }
 
 impl Default for WaterfallDetector {
@@ -273,6 +297,10 @@ impl Default for WaterfallDetector {
 
 impl WaterfallDetector {
     pub fn new() -> Self {
+        Self::watching(WriteView::default())
+    }
+
+    pub(crate) fn watching(writes: WriteView) -> Self {
         Self {
             next_source_id: 1,
             sources: VecDeque::with_capacity(MAX_LINEAGE_SOURCES),
@@ -283,35 +311,237 @@ impl WaterfallDetector {
             child_source_links: HashMap::new(),
             blacklisted_templates: HashSet::new(),
             audit_bursts: HashMap::new(),
+            audit_loops: HashMap::new(),
             reattributions: Vec::new(),
             running: None,
+            writes,
+            schema_seen: None,
+            written: false,
         }
     }
 
-    /// Audit mode: the lookup matched last has finished after `ns`.
-    pub fn finish_lookup(&mut self, ns: u64) {
-        match self.running.take() {
-            Some(RunningLookup::BeforeFirstBatch(edge)) => {
-                if let Some(state) = self.edges.get_mut(&edge) {
-                    state.first_lookup_ns = Some(ns);
-                }
+    /// Audit mode: finds the loop a lookup belongs to, or `None` if no earlier result explains it.
+    /// Every match has to be passed to [`report_lookup`](Self::report_lookup).
+    ///
+    /// Counts what batching would save: the first lookup is needed, and then one query for each
+    /// batch of 8, 32, 128 and 512 keys. `fetched_for` says how long a fetched key stays valid.
+    pub(crate) fn count_lookup(&mut self, q: &AuditLookup<'_>, fetched_for: Duration) -> Option<AuditMatch> {
+        let now = Instant::now();
+        let loop_key = (q.template_hash, q.slot_id, q.non_target_params_hash);
+        let overwrites = self.overwrites(q.child_table, q.child_column, q.keys);
+        let found = self.find_parent(q.child_table, q.child_column, q.keys, Some(&overwrites));
+        if let Some((src_idx, _, key, _)) = &found {
+            // `SELECT id ... WHERE id = 7` returns the 7 it was asked for. That is no new list of rows,
+            // so asking for it again goes on with the same loop.
+            let source_id = self.sources[*src_idx].source_id;
+            let is_echo = self.child_source_links.iter().any(|((template, _), id)| *template == q.template_hash && *id == source_id);
+            let loops = self.audit_loops.get_mut(&loop_key).into_iter().flatten();
+            if let Some(l) = loops.into_iter().find(|l| is_echo && l.keys.contains(key)) {
+                l.last_at = now;
+                return Some(AuditMatch {
+                    loop_key,
+                    parent: (l.source_id, l.col_pos),
+                    amounts: Contribution::default(),
+                    own: OwnMatch::Repeat,
+                    is_first_report: false,
+                    source_id: Some(source_id),
+                });
             }
-            Some(RunningLookup::InBurst(key)) => {
-                if let Some(burst) = self.audit_bursts.get_mut(&key).filter(|b| b.amounts.batches > 0) {
-                    burst.amounts.db_ns += ns;
-                }
-            }
-            None => {}
         }
+        let burst_label = found.as_ref().and_then(|(src_idx, col_pos, key, tier)| {
+            self.attribute_burst(loop_key, (q.child_table, q.child_column), key, (*src_idx, *col_pos, *tier), &overwrites)
+        });
+
+        let sources = &self.sources;
+        let is_hidden = |l: &AuditLoop, key: &CompactKey| {
+            source_by_id(sources, l.source_id).is_some_and(|s| s.is_hidden(l.col_pos, key, l.tier, &overwrites))
+        };
+        // A key that a batch has fetched belongs to that loop, whatever else holds it by now.
+        let fetched = self.audit_loops.get(&loop_key).and_then(|loops| {
+            loops
+                .iter()
+                .filter(|l| now.saturating_duration_since(l.fetched_at) <= fetched_for)
+                .filter_map(|l| {
+                    let key = q.keys.iter().find(|k| l.fetched.contains(*k) && !is_hidden(l, k))?;
+                    Some((l.fetched_at, (l.source_id, l.col_pos), key.clone()))
+                })
+                .max_by_key(|(at, ..)| *at)
+        });
+        let source_id = found.as_ref().map(|(src_idx, ..)| self.sources[*src_idx].source_id);
+        let (parent, key) = match (fetched, &found) {
+            (Some((_, parent, key)), _) => (parent, key),
+            (None, Some((_, col_pos, key, _))) => ((source_id?, *col_pos), key.clone()),
+            (None, None) => return None,
+        };
+
+        if !self.audit_loops.contains_key(&loop_key) && self.audit_loops.len() >= MAX_AUDIT_BURSTS {
+            let last_at = |loops: &[AuditLoop]| loops.iter().map(|l| l.last_at).max();
+            if let Some(oldest) = self.audit_loops.iter().min_by_key(|(_, loops)| last_at(loops)).map(|(k, _)| *k) {
+                self.audit_loops.remove(&oldest);
+            }
+        }
+        let loops = self.audit_loops.entry(loop_key).or_default();
+        let at = match loops.iter().position(|l| (l.source_id, l.col_pos) == parent) {
+            Some(at) => at,
+            None => {
+                let (src_idx, col_pos, _, tier) = found.as_ref()?;
+                if loops.len() >= MAX_LINEAGE_SOURCES {
+                    loops.remove(0);
+                }
+                let mut next = AuditLoop::new(parent, *tier, self.sources[*src_idx].label(*col_pos), now);
+                // The burst has been reported below another result, and goes on with this one.
+                next.reported = burst_label.is_some() && self.audit_bursts.get(&loop_key).is_some_and(|b| b.amounts.observed > 0);
+                loops.push(next);
+                loops.len() - 1
+            }
+        };
+        let current = &mut loops[at];
+        current.last_at = now;
+        if let Some(label) = burst_label.filter(|_| current.tier <= AFFINITY_ROLE) {
+            current.label = label;
+        }
+        let was_fetched = current.fetched.remove(&key);
+        let mut amounts = Contribution::default();
+        let mut own = OwnMatch::Repeat;
+        if current.keys.insert(key.clone()) {
+            let stream = source_by_id(&self.sources, parent.0).filter(|s| s.is_child_waterfall_stream);
+            if was_fetched || (stream.is_some() && current.room > 0) {
+                current.room -= usize::from(!was_fetched);
+                amounts = Contribution { observed: 1, eliminated: 1, prefetch_hits: 1, ..amounts };
+                own = OwnMatch::Hit;
+            } else if current.keys.len() == 1 {
+                amounts.first_lookups = 1;
+                own = OwnMatch::Seed;
+            } else {
+                let window = SLOW_START_WINDOWS[current.batches.min(SLOW_START_WINDOWS.len() - 1)];
+                let fetched = current.fetch(source_by_id(&self.sources, parent.0), &key, window, now);
+                current.room = if stream.is_some() { window - fetched } else { 0 };
+                let prefetched = fetched as u64;
+                amounts = Contribution { observed: 1, batches: 1, prefetched, ..amounts };
+                own = OwnMatch::Batch;
+            }
+        }
+        if !current.reported {
+            current.pending += amounts;
+        }
+        let is_first_report = !current.reported && own != OwnMatch::Repeat && current.keys.len() >= MIN_DISTINCT_KEYS;
+        if !current.reported && !is_first_report && own != OwnMatch::Repeat {
+            own = OwnMatch::Seed;
+        }
+        Some(AuditMatch { loop_key, parent, amounts, own, is_first_report, source_id })
     }
 
-    /// Audit mode: the lookup before a loop's first batch is counted on this connection.
-    pub fn count_first_lookup(&mut self, template_hash: u64, slot_id: usize, non_target_params_hash: u64, ns: u64) {
-        let key = (template_hash, slot_id, non_target_params_hash);
-        if let Some(burst) = self.audit_bursts.get_mut(&key).filter(|b| b.amounts.batches > 0) {
-            burst.amounts.first_lookups += 1;
+    /// Audit mode: what a lookup adds to a chain, and to which. Nothing until the loop has asked for
+    /// [`MIN_DISTINCT_KEYS`] different keys, and then all of it.
+    ///
+    /// `earlier_are_counted`: the pool has already reported the lookups before this one.
+    pub(crate) fn report_lookup(&mut self, m: &AuditMatch, earlier_are_counted: bool) -> Option<(ParentLabel, Contribution)> {
+        let current = self.audit_loops.get_mut(&m.loop_key)?.iter_mut().find(|l| (l.source_id, l.col_pos) == m.parent)?;
+        if m.own == OwnMatch::Repeat {
+            return None;
+        }
+        self.running = Some((m.loop_key, m.parent));
+        if !current.reported && !m.is_first_report {
+            return None;
+        }
+        let earlier = std::mem::take(&mut current.pending);
+        let amounts = if m.is_first_report && !earlier_are_counted { earlier } else { m.amounts };
+        current.reported = true;
+        if let Some(burst) = self.audit_bursts.get_mut(&m.loop_key).filter(|_| current.tier <= AFFINITY_ROLE) {
+            burst.amounts += amounts;
+        }
+        Some((current.label.clone(), amounts))
+    }
+
+    /// Audit mode: the lookup reported last has finished after `ns`.
+    pub(crate) fn finish_lookup(&mut self, ns: u64) {
+        let Some((loop_key, parent)) = self.running.take() else {
+            return;
+        };
+        let loops = self.audit_loops.get_mut(&loop_key).into_iter().flatten();
+        let Some(current) = loops.into_iter().find(|l| (l.source_id, l.col_pos) == parent) else {
+            return;
+        };
+        if !current.reported {
+            current.pending.db_ns += ns;
+        } else if let Some(burst) = self.audit_bursts.get_mut(&loop_key).filter(|_| current.tier <= AFFINITY_ROLE) {
             burst.amounts.db_ns += ns;
         }
+    }
+
+    /// Audit mode: results of the simulated batches are stale. Their loops go on.
+    pub(crate) fn end_batches(&mut self) {
+        for l in self.audit_loops.values_mut().flatten() {
+            l.fetched.clear();
+            l.room = 0;
+        }
+    }
+
+    /// Audit mode: nothing after this belongs to a loop from before. Returns whether there was one.
+    pub(crate) fn end_loops(&mut self) -> bool {
+        self.written = false;
+        self.audit_bursts.clear();
+        let had_loops = !self.audit_loops.is_empty();
+        self.audit_loops.clear();
+        had_loops
+    }
+
+    /// Audit mode: the connection was silent for longer than the burst gap.
+    pub(crate) fn note_pause(&mut self) {
+        self.audit_bursts.clear();
+        self.end_batches();
+        let now = Instant::now();
+        self.audit_loops.retain(|_, loops| {
+            loops.retain(|l| now.saturating_duration_since(l.last_at) <= LOOP_PAUSE);
+            !loops.is_empty()
+        });
+    }
+
+    /// Audit mode: a loop may write on every pass, so it goes on after this. But a new list of rows
+    /// that is read after a write has nothing to do with keys from before it.
+    pub(crate) fn note_write(&mut self) {
+        self.written = !self.audit_loops.is_empty();
+    }
+
+    /// Audit mode: `rows` rows of a parent query are about to be recorded.
+    pub(crate) fn note_new_rows(&mut self, linked: bool, rows: usize) {
+        if self.written && !linked && rows > 1 {
+            self.end_loops();
+        }
+    }
+
+    /// Audit mode: forgets what was read before the schema was last changed, on any connection.
+    /// Whatever a migration read does not explain the queries after it.
+    pub(crate) fn forget_older_schema(&mut self) {
+        let changed_at = self.writes.log.last_schema_change(&self.writes.database);
+        if changed_at == self.schema_seen {
+            return;
+        }
+        self.schema_seen = changed_at;
+        self.sources.retain(|s| changed_at.is_none_or(|at| s.read_at > at));
+        let sources = &self.sources;
+        self.child_source_links.retain(|&(_, parent), child| {
+            source_by_id(sources, parent).is_some() && source_by_id(sources, *child).is_some()
+        });
+        self.audit_bursts.clear();
+        self.audit_loops.retain(|_, loops| {
+            loops.retain(|l| source_by_id(sources, l.source_id).is_some());
+            !loops.is_empty()
+        });
+    }
+
+    pub(crate) fn writes(&self) -> &WriteView {
+        &self.writes
+    }
+
+    /// The writes that could be where a lookup got its key from, for each of `keys`.
+    fn overwrites(&mut self, child_table: &str, child_column: &str, keys: &[CompactKey]) -> Vec<(CompactKey, Overwrite)> {
+        keys.iter()
+            .flat_map(|key| {
+                let found = self.writes.of_key(key, child_table, child_column);
+                found.into_iter().map(|o| (key.clone(), o))
+            })
+            .collect()
     }
 
     /// Findings to move to another parent since the last call.
@@ -321,35 +551,14 @@ impl WaterfallDetector {
 
     /// How strongly this connection's own results explain a child lookup, or `None` if they don't.
     pub(crate) fn own_parent_tier(
-        &self,
+        &mut self,
         child_table: &str,
         slot_col_name: &str,
         candidate_keys: &[CompactKey],
     ) -> Option<u8> {
-        self.find_parent(child_table, slot_col_name, candidate_keys, true)
+        let overwrites = self.overwrites(child_table, slot_col_name, candidate_keys);
+        self.find_parent(child_table, slot_col_name, candidate_keys, Some(&overwrites))
             .map(|(.., tier)| tier)
-    }
-
-    /// Audit mode: a lookup hit a prefetched key. Returns the chain to credit if the burst was
-    /// moved to another parent after its batch was recorded.
-    pub fn audit_prefetch_hit(
-        &mut self,
-        template_hash: u64,
-        slot_id: usize,
-        non_target_params_hash: u64,
-    ) -> Option<u64> {
-        let key = (template_hash, slot_id, non_target_params_hash);
-        self.running = Some(RunningLookup::InBurst(key));
-        let burst = self
-            .audit_bursts
-            .get_mut(&key)
-            .filter(|b| b.amounts.batches > 0)?;
-        burst.amounts.observed += 1;
-        burst.amounts.eliminated += 1;
-        burst.amounts.prefetch_hits += 1;
-        burst
-            .relabelled
-            .then(|| chain_parent_key(&burst.label.sql, &burst.label.column))
     }
 
     /// Audit mode: names the parent that explains the current burst best, given the parent that
@@ -359,16 +568,16 @@ impl WaterfallDetector {
     /// table's `id`. A key that spells out its table has already been matched by name.
     fn attribute_burst(
         &mut self,
-        burst_key: (u64, usize, u64),
-        child_table: &str,
-        slot_col_name: &str,
+        burst_key: LoopKey,
+        (child_table, slot_col_name): (&str, &str),
         key: &CompactKey,
         (src_idx, col_pos, tier): (usize, usize, u8),
-    ) -> ParentLabel {
-        let chosen = self.label(src_idx, col_pos);
+        overwrites: &[(CompactKey, Overwrite)],
+    ) -> Option<ParentLabel> {
         if tier > AFFINITY_ROLE {
-            return chosen;
+            return None;
         }
+        let chosen = self.label(src_idx, col_pos);
         let sources = &self.sources;
         // Every column of the same tier that holds `key`, in results after `after`.
         let holding = |after: u64| {
@@ -377,8 +586,9 @@ impl WaterfallDetector {
                 .rev()
                 .take_while(move |s| s.source_id > after)
                 .flat_map(|s| s.columns.iter().enumerate().map(move |(pos, col)| (s, pos, col)))
-                .filter(|(s, _, col)| {
+                .filter(|(s, pos, col)| {
                     col.first_pos.contains_key(key)
+                        && !s.is_hidden(*pos, key, tier, overwrites)
                         && fk_affinity_tier(&s.table_name, &col.col_name, child_table, slot_col_name)
                             == tier
                 })
@@ -400,7 +610,7 @@ impl WaterfallDetector {
                 burst.keys.insert(key.clone());
                 for c in &mut burst.candidates {
                     let holds = source_by_id(sources, c.source_id)
-                        .is_some_and(|s| s.columns[c.col_pos].first_pos.contains_key(key));
+                        .is_some_and(|s| s.columns[c.col_pos].first_pos.contains_key(key) && !s.is_hidden(c.col_pos, key, tier, overwrites));
                     c.covered += usize::from(holds);
                 }
             }
@@ -434,9 +644,7 @@ impl WaterfallDetector {
             );
         }
 
-        let Some(burst) = self.audit_bursts.get_mut(&burst_key) else {
-            return chosen;
-        };
+        let burst = self.audit_bursts.get_mut(&burst_key)?;
         // Most recent first, then by column: the order in which candidates win a draw.
         burst
             .candidates
@@ -473,7 +681,7 @@ impl WaterfallDetector {
                 });
             }
         }
-        label
+        Some(label)
     }
 
     fn label(&self, src_idx: usize, col_pos: usize) -> ParentLabel {
@@ -488,7 +696,6 @@ impl WaterfallDetector {
     /// Closes all active open batch windows (e.g., on burst-gap flush or MVCC barrier),
     /// applying TCP Reno multiplicative decrease (`ssthresh = (ssthresh / 2).max(8)`) to any under-utilized window.
     pub fn close_all_open_windows(&mut self) {
-        self.audit_bursts.clear();
         let mut demotions = 0u64;
         for state in self.edges.values_mut() {
             if finalize_edge_window(state, &mut self.proven_ssthresh) {
@@ -519,6 +726,7 @@ impl WaterfallDetector {
     /// Returns the number of active lineage sources cleared.
     pub fn clear_all_lineage(&mut self) -> usize {
         self.close_all_open_windows();
+        self.end_loops();
         let count = self.sources.len();
         self.sources.clear();
         self.edges.clear();
@@ -617,6 +825,7 @@ impl WaterfallDetector {
             table_name: resolved_table,
             columns,
             selected_specs,
+            read_at: Instant::now(),
             row_count: 0,
             is_child_waterfall_stream: linked_to_parent.is_some(),
         };
@@ -669,6 +878,7 @@ impl WaterfallDetector {
         }
     }
 
+    /// Proxy mode: the micro-buffer answered a lookup that no batch had fetched.
     pub fn observe_buffer_hit(
         &mut self,
         template_hash: u64,
@@ -677,24 +887,11 @@ impl WaterfallDetector {
         slot_col_name: &str,
         non_target_params_hash: u64,
         key: &CompactKey,
-        is_audit_mode: bool,
-    ) -> Option<MatchedParentRef> {
-        let (src_idx, col_pos, _, tier) = self.find_parent(
-            child_table,
-            slot_col_name,
-            std::slice::from_ref(key),
-            is_audit_mode,
-        )?;
-        let label = if is_audit_mode {
-            self.attribute_burst(
-                (template_hash, slot_id, non_target_params_hash),
-                child_table,
-                slot_col_name,
-                key,
-                (src_idx, col_pos, tier),
-            )
-        } else {
-            self.label(src_idx, col_pos)
+    ) {
+        let Some((src_idx, col_pos, ..)) =
+            self.find_parent(child_table, slot_col_name, std::slice::from_ref(key), None)
+        else {
+            return;
         };
         let source = &self.sources[src_idx];
         let col = &source.columns[col_pos];
@@ -719,34 +916,29 @@ impl WaterfallDetector {
             .edges
             .entry(edge_key)
             .or_insert_with(|| EdgeState::new(structural_key, init_window));
-        state.note_key(key);
         state.seen_count += 1;
         state.total_consumed_in_loop += 1;
         if state.active_batch_prefetched > 0 {
             state.active_batch_consumed += 1;
             maybe_promote_ssthresh(state, &mut self.proven_ssthresh);
         }
-        Some(MatchedParentRef {
-            parent_source_id: source.source_id,
-            parent_sql: label.sql,
-            parent_col_name: label.column,
-        })
     }
 
     /// Picks the tracked parent column a child key most plausibly came from: strongest FK
     /// affinity first, then the most recent result set.
     ///
-    /// Audit mode ignores [`AFFINITY_WEAK`] matches: with neither an id-shaped column nor matching
-    /// FK naming, equal values are coincidence, not evidence of an N+1. The active proxy may still
-    /// speculate on them, because every batched row set is keyed and answered by its own child key.
+    /// Audit mode passes the `overwrites` of the keys, and results they hide are left out. It also
+    /// ignores [`AFFINITY_WEAK`] matches: with neither an id-shaped column nor matching FK naming,
+    /// equal values are coincidence, not evidence of an N+1. The active proxy may still speculate on
+    /// both, because every batched row set is keyed and answered by its own child key.
     fn find_parent(
         &self,
         child_table: &str,
         slot_col_name: &str,
         candidate_keys: &[CompactKey],
-        is_audit_mode: bool,
+        overwrites: Option<&[(CompactKey, Overwrite)]>,
     ) -> Option<(usize, usize, CompactKey, u8)> {
-        let min_tier = if is_audit_mode {
+        let min_tier = if overwrites.is_some() {
             AFFINITY_LOOSE
         } else {
             AFFINITY_WEAK
@@ -762,7 +954,10 @@ impl WaterfallDetector {
                 };
                 let tier =
                     fk_affinity_tier(&source.table_name, &col.col_name, child_table, slot_col_name);
-                if tier >= min_tier && best.is_none_or(|(b, ..)| tier > b) {
+                if tier >= min_tier
+                    && best.is_none_or(|(b, ..)| tier > b)
+                    && !source.is_hidden(col_pos, key, tier, overwrites.unwrap_or_default())
+                {
                     best = Some((tier, src_idx, col_pos, key));
                     if tier == AFFINITY_EXACT {
                         break 'sources;
@@ -793,35 +988,17 @@ impl WaterfallDetector {
         &mut self,
         q: &MissedSlotQuery<'_>,
         micro_buffer: &mut MicroBuffer,
-    ) -> (
-        Option<BatchPlan>,
-        Option<(u64, CompactKey)>,
-        Option<MatchedParentRef>,
-    ) {
+    ) -> (Option<BatchPlan>, Option<(u64, CompactKey)>) {
         if self.is_blacklisted(q.template_hash) {
-            return (None, None, None);
+            return (None, None);
         }
 
-        let Some((src_idx, col_pos, matched_key, tier)) = self.find_parent(
-            q.child_table,
-            q.slot_col_name,
-            q.candidate_keys,
-            q.is_audit_mode,
-        ) else {
-            return (None, None, None);
+        let Some((src_idx, col_pos, matched_key, _)) =
+            self.find_parent(q.child_table, q.slot_col_name, q.candidate_keys, None)
+        else {
+            return (None, None);
         };
-        let burst_key = (q.template_hash, q.slot_id, q.non_target_params_hash);
-        let label = if q.is_audit_mode {
-            self.attribute_burst(
-                burst_key,
-                q.child_table,
-                q.slot_col_name,
-                &matched_key,
-                (src_idx, col_pos, tier),
-            )
-        } else {
-            self.label(src_idx, col_pos)
-        };
+        let label = self.label(src_idx, col_pos);
         let parent_source_id = self.sources[src_idx].source_id;
 
         let structural_key = StructuralLineageKey {
@@ -844,71 +1021,29 @@ impl WaterfallDetector {
             parent_col_pos: col_pos,
         };
 
-        let is_child_stream = self.sources[src_idx].is_child_waterfall_stream;
-
-        let (seen_count, window, consumed_audit_credit, has_distinct_keys) = {
+        let (seen_count, window) = {
             let state = self.edges.entry(edge_key).or_insert_with(|| {
                 EdgeState::new(
                     structural_key,
                     proven_ssthresh_val.unwrap_or(SLOW_START_WINDOWS[0]),
                 )
             });
-            let new_key = state.note_key(&matched_key);
             state.seen_count += 1;
-            let use_credit = q.is_audit_mode
-                && is_child_stream
-                && new_key
-                && state.audit_open_batch_credit > 0;
-            if use_credit {
-                state.audit_open_batch_credit -= 1;
-            }
-            (
-                state.seen_count,
-                state.next_window,
-                use_credit,
-                state.has_distinct_keys,
-            )
+            (state.seen_count, state.next_window)
         };
-
-        if consumed_audit_credit {
-            let _ = self.audit_prefetch_hit(q.template_hash, q.slot_id, q.non_target_params_hash);
-            return (
-                None,
-                Some((parent_source_id, matched_key)),
-                Some(MatchedParentRef {
-                    parent_source_id,
-                    parent_sql: label.sql,
-                    parent_col_name: label.column,
-                }),
-            );
-        }
 
         // Unproven templates (`ssthresh <= 8`) wait for iteration #2 (`seen_count >= 2`).
-        // Proven high-utilization templates (`ssthresh > 8` + `has_template_meta` + not in Audit mode)
+        // Proven high-utilization templates (`ssthresh > 8` + `has_template_meta`)
         // fast-open on iteration #1 (`seen_count >= 1`) when parent column has > 1 remaining keys!
         let parent_has_multiple = self.sources[src_idx].columns[col_pos].keys.len() > 1;
-        let min_seen_to_trigger = if !q.is_audit_mode
-            && proven_ssthresh_val.is_some()
-            && q.has_template_meta
-            && parent_has_multiple
-        {
-            1
-        } else {
-            2
-        };
+        let min_seen_to_trigger =
+            if proven_ssthresh_val.is_some() && q.has_template_meta && parent_has_multiple { 1 } else { 2 };
 
-        // An audit chain needs at least two different parent keys: re-reading one row
-        // (`refresh_from_db()`, `session.get()`) is a repeated lookup, not a waterfall.
-        let same_row_refetch = q.is_audit_mode && !has_distinct_keys;
-
-        if seen_count < min_seen_to_trigger || !q.has_template_meta || same_row_refetch {
+        if seen_count < min_seen_to_trigger || !q.has_template_meta {
             if let Some(state) = self.edges.get_mut(&edge_key) {
                 state.total_consumed_in_loop += 1;
             }
-            if q.is_audit_mode {
-                self.running = Some(RunningLookup::BeforeFirstBatch(edge_key));
-            }
-            return (None, Some((parent_source_id, matched_key)), None);
+            return (None, Some((parent_source_id, matched_key)));
         }
 
         let window = window.clamp(SLOW_START_WINDOWS[0], SLOW_START_WINDOWS[SLOW_START_WINDOWS.len() - 1]);
@@ -944,9 +1079,7 @@ impl WaterfallDetector {
             batch_keys.push(candidate.clone());
         }
 
-        let mut first_lookup_ns = None;
         if let Some(state) = self.edges.get_mut(&edge_key) {
-            first_lookup_ns = state.first_lookup_ns.take();
             // Advancing to the next window in the SAME loop implies the prior sub-window in this loop completed
             if !state.active_batch_closed && state.active_batch_prefetched > 0 {
                 state.active_batch_closed = true;
@@ -968,20 +1101,8 @@ impl WaterfallDetector {
             state.batch_opened_at = now;
             state.total_consumed_in_loop += 1;
             maybe_promote_ssthresh(state, &mut self.proven_ssthresh);
-            if q.is_audit_mode && is_child_stream && batch_keys.len() < window {
-                state.audit_open_batch_credit = window - batch_keys.len();
-            }
             self.active_edge_by_template
                 .insert((q.template_hash, q.slot_id), edge_key);
-        }
-
-        if let Some(burst) = self.audit_bursts.get_mut(&burst_key).filter(|_| q.is_audit_mode) {
-            burst.amounts.observed += 1;
-            burst.amounts.batches += 1;
-            burst.amounts.prefetched += batch_keys.len() as u64;
-        }
-        if q.is_audit_mode {
-            self.running = Some(RunningLookup::InBurst(burst_key));
         }
 
         let plan = BatchPlan {
@@ -992,13 +1113,54 @@ impl WaterfallDetector {
             slot_id: q.slot_id,
             family: key_family,
             batch_keys,
-            first_lookup_ns,
         };
-        (Some(plan), Some((parent_source_id, matched_key)), None)
+        (Some(plan), Some((parent_source_id, matched_key)))
+    }
+}
+
+impl AuditLoop {
+    fn new((source_id, col_pos): (u64, usize), tier: u8, label: ParentLabel, now: Instant) -> Self {
+        Self {
+            source_id,
+            col_pos,
+            tier,
+            label,
+            keys: HashSet::new(),
+            last_at: now,
+            fetched: HashSet::new(),
+            fetched_at: now,
+            room: 0,
+            batches: 0,
+            pending: Contribution::default(),
+            reported: false,
+        }
+    }
+
+    /// Simulates a batch: this key and those that follow it in the parent, `window` at most.
+    /// Returns how many there are.
+    fn fetch(&mut self, source: Option<&LineageSource>, key: &CompactKey, window: usize, now: Instant) -> usize {
+        self.batches += 1;
+        self.fetched_at = now;
+        let col = source.map(|s| &s.columns[self.col_pos]);
+        let start = col.and_then(|c| c.first_pos.get(key)).map_or(usize::MAX, |at| at + 1);
+        let mut size = 1;
+        for next in col.and_then(|c| c.keys.get(start..)).unwrap_or_default() {
+            if size >= window {
+                break;
+            }
+            size += usize::from(!self.keys.contains(next) && self.fetched.insert(next.clone()));
+        }
+        size
     }
 }
 
 impl LineageSource {
+    /// Whether the run wrote `key` itself after this result was read.
+    fn is_hidden(&self, col_pos: usize, key: &CompactKey, tier: u8, overwrites: &[(CompactKey, Overwrite)]) -> bool {
+        let parent = (&*self.table_name, &*self.columns[col_pos].col_name);
+        overwrites.iter().any(|(k, o)| k == key && o.hides(key, parent, tier, self.read_at))
+    }
+
     fn label(&self, col_pos: usize) -> ParentLabel {
         ParentLabel {
             sql: self.origin_sql.clone(),
@@ -1225,6 +1387,11 @@ fn strip_key_suffix<'a>(fk_col: &'a str, key_col: &str) -> Option<&'a str> {
     fk_col.strip_suffix(key_col)?.strip_suffix('_')
 }
 
+/// Whether an FK column's base name refers to `table`: `order` to `orders` or `shop_orders`.
+pub(crate) fn names_table(base: &str, table: &str) -> bool {
+    table_name_affinity(base, table).is_some()
+}
+
 /// Whether an FK column's base name (`order` in `order_id`) refers to `table`, either in full or
 /// with leading `_`-separated prefixes removed (`zz_orders`, Django's `app_model`).
 fn table_name_affinity(base: &str, table: &str) -> Option<u8> {
@@ -1333,7 +1500,7 @@ mod tests {
         detector.record_result_rows(&origin, "orders", &rd, &rows, None);
 
         let k1 = [CompactKey::Int(1)];
-        let (plan1, matched1, _) = detector.evaluate_miss_for_slot(
+        let (plan1, matched1) = detector.evaluate_miss_for_slot(
             &MissedSlotQuery {
                 template_hash: 777,
                 slot_id: 0,
@@ -1343,7 +1510,6 @@ mod tests {
                 result_format_tag: RESULT_FMT_ALL_TEXT,
                 candidate_keys: &k1,
                 has_template_meta: false,
-                is_audit_mode: false,
             },
             &mut buffer,
         );
@@ -1351,7 +1517,7 @@ mod tests {
         assert!(matched1.is_some());
 
         let k2 = [CompactKey::Int(2)];
-        let (plan2, _, _) = detector.evaluate_miss_for_slot(
+        let (plan2, _) = detector.evaluate_miss_for_slot(
             &MissedSlotQuery {
                 template_hash: 777,
                 slot_id: 0,
@@ -1361,7 +1527,6 @@ mod tests {
                 result_format_tag: RESULT_FMT_ALL_TEXT,
                 candidate_keys: &k2,
                 has_template_meta: true,
-                is_audit_mode: false,
             },
             &mut buffer,
         );
@@ -1373,7 +1538,7 @@ mod tests {
         );
 
         let k10 = [CompactKey::Int(10)];
-        let (plan3, _, _) = detector.evaluate_miss_for_slot(
+        let (plan3, _) = detector.evaluate_miss_for_slot(
             &MissedSlotQuery {
                 template_hash: 777,
                 slot_id: 0,
@@ -1383,7 +1548,6 @@ mod tests {
                 result_format_tag: RESULT_FMT_ALL_TEXT,
                 candidate_keys: &k10,
                 has_template_meta: true,
-                is_audit_mode: false,
             },
             &mut buffer,
         );
@@ -1445,14 +1609,8 @@ mod tests {
         d.record_result_rows(&sql, table, &make_int_rd(col), &rows, None);
     }
 
-    /// Runs one child lookup per key and returns the batches the detector planned.
-    fn child_lookups(
-        d: &mut WaterfallDetector,
-        child_table: &str,
-        child_col: &str,
-        keys: &[i64],
-        is_audit_mode: bool,
-    ) -> Vec<BatchPlan> {
+    /// Runs one child lookup per key and returns the batches the proxy would send.
+    fn planned(d: &mut WaterfallDetector, child_table: &str, child_col: &str, keys: &[i64]) -> Vec<BatchPlan> {
         let mut buffer = MicroBuffer::default();
         keys.iter()
             .filter_map(|&k| {
@@ -1466,13 +1624,37 @@ mod tests {
                         result_format_tag: RESULT_FMT_ALL_TEXT,
                         candidate_keys: &[CompactKey::Int(k)],
                         has_template_meta: true,
-                        is_audit_mode,
                     },
                     &mut buffer,
                 )
                 .0
             })
             .collect()
+    }
+
+    /// Runs one child lookup per key in audit mode and returns what they add to which chain.
+    fn counted(d: &mut WaterfallDetector, child_table: &str, child_col: &str, keys: &[i64]) -> Vec<(ParentLabel, Contribution)> {
+        keys.iter()
+            .filter_map(|&k| {
+                let lookup = AuditLookup {
+                    template_hash: 4242,
+                    slot_id: 0,
+                    non_target_params_hash: 0,
+                    child_table,
+                    child_column: child_col,
+                    keys: &[CompactKey::Int(k)],
+                };
+                let found = d.count_lookup(&lookup, Duration::from_secs(60))?;
+                d.report_lookup(&found, false)
+            })
+            .collect()
+    }
+
+    fn total(counted: &[(ParentLabel, Contribution)]) -> Contribution {
+        counted.iter().fold(Contribution::default(), |mut sum, (_, amounts)| {
+            sum += *amounts;
+            sum
+        })
     }
 
     #[test]
@@ -1486,20 +1668,16 @@ mod tests {
             ("posts", "id", "comments", "parent_id"),
             ("categories", "id", "categories", "parent_id"),
         ] {
-            for audit in [true, false] {
-                let mut d = WaterfallDetector::new();
-                record_ids(&mut d, parent, parent_col, &[11, 12, 13, 14]);
-                let plans = child_lookups(&mut d, child, child_col, &[11, 12], audit);
-                let label = format!("{parent}.{parent_col} -> {child}.{child_col} audit={audit}");
-                assert_eq!(plans.len(), 1, "{label}");
-                assert_eq!(&*plans[0].parent_table, parent, "{label}");
-                assert_eq!(&*plans[0].parent_col_name, parent_col, "{label}");
-                assert_eq!(
-                    plans[0].batch_keys,
-                    [12, 13, 14].map(CompactKey::Int),
-                    "{label}"
-                );
-            }
+            let mut d = WaterfallDetector::new();
+            record_ids(&mut d, parent, parent_col, &[11, 12, 13, 14]);
+            let label = format!("{parent}.{parent_col} -> {child}.{child_col}");
+            let found = counted(&mut d, child, child_col, &[11, 12, 13]);
+            let parents: Vec<_> = found.iter().map(|(p, _)| (&*p.table, &*p.column)).collect();
+            assert_eq!(parents, [(parent, parent_col)], "{label}");
+            let plans = planned(&mut d, child, child_col, &[11, 12]);
+            assert_eq!(plans.len(), 1, "{label}");
+            assert_eq!((&*plans[0].parent_table, &*plans[0].parent_col_name), (parent, parent_col), "{label}");
+            assert_eq!(plans[0].batch_keys, [12, 13, 14].map(CompactKey::Int), "{label}");
         }
     }
 
@@ -1509,12 +1687,12 @@ mod tests {
         for (table, col) in [("accounts_profile", "id"), ("user", "user_id")] {
             let mut d = WaterfallDetector::new();
             record_ids(&mut d, table, col, &[660, 661, 662]);
-            assert!(child_lookups(&mut d, table, "id", &[660, 660, 660, 660], true).is_empty());
+            assert!(counted(&mut d, table, "id", &[660, 660, 660, 660]).is_empty());
         }
         // The same row through a genuine FK is still only one parent key.
         let mut d = WaterfallDetector::new();
         record_ids(&mut d, "item", "owner_id", &[7, 7, 7]);
-        assert!(child_lookups(&mut d, "user", "id", &[7, 7, 7], true).is_empty());
+        assert!(counted(&mut d, "user", "id", &[7, 7, 7]).is_empty());
     }
 
     #[test]
@@ -1523,23 +1701,23 @@ mod tests {
         let mut d = WaterfallDetector::new();
         record_ids(&mut d, "django_migrations", "app", &[1, 2, 3, 4]);
         assert!(
-            child_lookups(&mut d, "django_content_type", "app_label", &[1, 2, 3], true).is_empty()
+            counted(&mut d, "django_content_type", "app_label", &[1, 2, 3]).is_empty()
         );
         // Different entities' primary keys.
         record_ids(&mut d, "products", "id", &[1, 2, 3, 4]);
-        assert!(child_lookups(&mut d, "orders", "id", &[1, 2, 3], true).is_empty());
+        assert!(counted(&mut d, "orders", "id", &[1, 2, 3]).is_empty());
     }
 
     #[test]
     fn test_fk_name_resolving_to_a_tracked_table_beats_other_ids() {
         let mut d = WaterfallDetector::new();
         record_ids(&mut d, "users", "id", &[1, 2, 3, 4]);
-        record_ids(&mut d, "products", "id", &[1, 2, 3, 4, 5, 6]); // more recent
-        let plans = child_lookups(&mut d, "orders", "user_id", &[1, 2], true);
-        assert_eq!(plans.len(), 1);
-        assert_eq!(&*plans[0].parent_table, "users");
+        record_ids(&mut d, "products", "id", &[1, 2, 3, 4, 5, 6, 7]); // more recent
+        let found = counted(&mut d, "orders", "user_id", &[1, 2, 3]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&*found[0].0.table, "users");
         // Keys only `products.id` holds are not attributed to it: the column names `users`.
-        assert!(child_lookups(&mut d, "orders", "user_id", &[5, 6], true).is_empty());
+        assert!(counted(&mut d, "orders", "user_id", &[5, 6, 7]).is_empty());
     }
 
     #[test]
@@ -1549,17 +1727,17 @@ mod tests {
         let mut d = WaterfallDetector::new();
         record_ids(&mut d, "api_check", "id", &[1, 2, 3, 4]);
         record_ids(&mut d, "api_ping", "id", &[1, 2, 3, 4]);
-        let plans = child_lookups(&mut d, "api_ping", "owner_id", &[1, 2], true);
-        assert_eq!(plans.len(), 1);
-        assert_eq!(&*plans[0].parent_table, "api_check");
+        let found = counted(&mut d, "api_ping", "owner_id", &[1, 2, 3]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&*found[0].0.table, "api_check");
     }
 
     /// Runs the lookups in audit mode and returns the parent credited last, plus the moves.
     fn credited(d: &mut WaterfallDetector, child_col: &str, keys: &[i64]) -> (String, Vec<Reattribution>) {
-        let plans = child_lookups(d, "ipam_ipaddress", child_col, keys, true);
+        let found = counted(d, "ipam_ipaddress", child_col, keys);
         let moves = d.take_reattributions();
         let label = moves.last().map(|m| m.to.table.clone());
-        (label.unwrap_or_else(|| plans.last().expect("a chain").parent_table.clone()).to_string(), moves)
+        (label.unwrap_or_else(|| found.last().expect("a chain").0.table.clone()).to_string(), moves)
     }
 
     #[test]
@@ -1613,7 +1791,8 @@ mod tests {
         let (parent, moves) = credited(&mut d, "assigned_object_id", &[1, 2, 3, 4, 5, 6]);
         assert_eq!((parent.as_str(), moves.len()), ("ipam_fhrpgroup", 1));
         assert_eq!(&*moves[0].from.table, "dcim_interface");
-        assert_eq!((moves[0].amounts.batches, moves[0].amounts.observed), (2, 2));
+        let moved = moves[0].amounts;
+        assert_eq!((moved.first_lookups, moved.batches, moved.observed), (1, 1, 2));
     }
 
     #[test]
@@ -1624,8 +1803,8 @@ mod tests {
         let recent: Arc<str> = Arc::from("SELECT id FROM orders WHERE status = $1");
         let rows: Vec<Bytes> = (1..=40).map(|i: i64| make_1col_row(Some(i.to_string().as_bytes()))).collect();
         d.record_result_rows(&recent, "orders", &make_int_rd("id"), &rows, None);
-        let plans = child_lookups(&mut d, "order_items", "order_id", &[1, 2, 3], true);
-        assert!(plans.iter().all(|p| p.parent_sql == recent) && !plans.is_empty());
+        let found = counted(&mut d, "order_items", "order_id", &[1, 2, 3]);
+        assert!(found.iter().all(|(p, _)| p.sql == recent) && !found.is_empty());
         assert!(d.take_reattributions().is_empty() && d.audit_bursts.is_empty());
     }
 
@@ -1634,7 +1813,7 @@ mod tests {
         let mut d = WaterfallDetector::new();
         record_ids(&mut d, "ipam_fhrpgroup", "id", &[1, 2, 3]);
         record_ids(&mut d, "dcim_interface", "id", &(1..=40).collect::<Vec<_>>());
-        let plans = child_lookups(&mut d, "ipam_ipaddress", "assigned_object_id", &[1, 2, 3], false);
+        let plans = planned(&mut d, "ipam_ipaddress", "assigned_object_id", &[1, 2, 3]);
         assert_eq!(&*plans[0].parent_table, "dcim_interface");
         assert!(d.audit_bursts.is_empty() && d.take_reattributions().is_empty());
     }
@@ -1644,9 +1823,41 @@ mod tests {
         let mut d = WaterfallDetector::new();
         record_ids(&mut d, "tags", "id", &[1, 2, 3]);
         for slot in 0..3 * MAX_AUDIT_BURSTS {
-            d.attribute_burst((1, slot, 0), "links", "target_id", &CompactKey::Int(1), (0, 0, AFFINITY_ROLE));
+            d.attribute_burst((1, slot, 0), ("links", "target_id"), &CompactKey::Int(1), (0, 0, AFFINITY_ROLE), &[]);
         }
         assert!(d.audit_bursts.len() <= MAX_AUDIT_BURSTS);
+    }
+
+    #[test]
+    fn every_key_counts_once_in_a_loop() {
+        let ids: Vec<i64> = (1..=50).collect();
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "orders", "id", &ids);
+        // One query, then batches of 8, 32 and 9.
+        let sum = total(&counted(&mut d, "lines", "order_id", &ids));
+        assert_eq!((sum.first_lookups, sum.batches, sum.observed, sum.eliminated), (1, 3, 49, 46));
+        assert!(counted(&mut d, "lines", "order_id", &ids).is_empty(), "nothing new");
+
+        // The next loop over the same rows counts again.
+        assert!(d.end_loops());
+        let sum = total(&counted(&mut d, "lines", "order_id", &[1, 2, 2, 1, 3, 1, 2, 3]));
+        assert_eq!((sum.first_lookups, sum.batches, sum.observed, sum.eliminated), (1, 1, 2, 1));
+
+        // Never three different keys in one loop.
+        for keys in [[7, 7, 7, 7], [7, 8, 7, 8]] {
+            d.end_loops();
+            assert!(counted(&mut d, "lines", "order_id", &keys).is_empty(), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_pause_ends_batches_but_not_the_loop() {
+        let mut d = WaterfallDetector::new();
+        record_ids(&mut d, "orders", "id", &[1, 2, 3, 4, 5, 6]);
+        assert!(counted(&mut d, "lines", "order_id", &[1, 2]).is_empty());
+        d.note_pause();
+        let sum = total(&counted(&mut d, "lines", "order_id", &[3, 4]));
+        assert_eq!((sum.first_lookups, sum.batches, sum.observed), (1, 2, 3));
     }
 
     #[test]
@@ -1672,13 +1883,12 @@ mod tests {
                 result_format_tag: RESULT_FMT_ALL_TEXT,
                 candidate_keys: &k1,
                 has_template_meta: true,
-                is_audit_mode: false,
             },
             &mut buffer,
         );
         for k in [2i64, 10, 42] {
             let key_arr = [CompactKey::Int(k)];
-            let (plan_opt, _, _) = detector.evaluate_miss_for_slot(
+            let (plan_opt, _) = detector.evaluate_miss_for_slot(
                 &MissedSlotQuery {
                     template_hash: 999,
                     slot_id: 0,
@@ -1688,7 +1898,6 @@ mod tests {
                     result_format_tag: RESULT_FMT_ALL_TEXT,
                     candidate_keys: &key_arr,
                     has_template_meta: true,
-                    is_audit_mode: false,
                 },
                 &mut buffer,
             );
@@ -1705,7 +1914,7 @@ mod tests {
             .collect();
         detector.record_result_rows(&origin, "orders", &rd, &rows_500_a, None);
         let ka = [CompactKey::Int(1001)];
-        let (plan_eb1, _, _) = detector.evaluate_miss_for_slot(
+        let (plan_eb1, _) = detector.evaluate_miss_for_slot(
             &MissedSlotQuery {
                 template_hash: 999,
                 slot_id: 0,
@@ -1715,7 +1924,6 @@ mod tests {
                 result_format_tag: RESULT_FMT_ALL_TEXT,
                 candidate_keys: &ka,
                 has_template_meta: true,
-                is_audit_mode: false,
             },
             &mut buffer,
         );
@@ -1733,7 +1941,7 @@ mod tests {
         assert_eq!(detector.take_demotions(), 1);
 
         let kb = [CompactKey::Int(2001)];
-        let (plan_eb2, _, _) = detector.evaluate_miss_for_slot(
+        let (plan_eb2, _) = detector.evaluate_miss_for_slot(
             &MissedSlotQuery {
                 template_hash: 999,
                 slot_id: 0,
@@ -1743,7 +1951,6 @@ mod tests {
                 result_format_tag: RESULT_FMT_ALL_TEXT,
                 candidate_keys: &kb,
                 has_template_meta: true,
-                is_audit_mode: false,
             },
             &mut buffer,
         );

@@ -2276,29 +2276,32 @@ pub(crate) mod tests {
         assert_eq!(mixed.violating_chain_ranks, vec![1]);
     }
 
-    /// Drives real audit telemetry: `batches` recorded, then `hits` prefetched keys requested.
+    /// Drives real audit telemetry: a loop that needs `batches`, and `hits` lookups they save.
     fn audit_from_telemetry(batches: u64, hits: u64) -> AuditReport {
         let t = rowtrap_engine::Telemetry::new(ProxyMode::Audit);
-        let mut key = 0;
-        for i in 0..batches {
-            key = t.record_chain_batch(&rowtrap_engine::ChainBatchEvent {
-                parent_sql: "SELECT id FROM api_check",
-                parent_table: "api_check",
-                parent_column: "id",
-                child_hash: 9,
-                child_template_sql: "SELECT id FROM api_ping WHERE owner_id = __ROWTRAP_KEY__",
-                child_sql: "SELECT id FROM api_ping WHERE owner_id = 5",
-                child_table: "api_ping",
-                child_column: "owner_id",
-                batch_keys_len: 8,
-                first_lookup_ns: (i == 0).then_some(1_000_000),
-            });
-        }
-        for _ in 0..hits {
-            t.record_prefetch_hit(key, 9);
-        }
-        // A hit for a chain that was never recorded must not inflate the headline.
-        t.record_prefetch_hit(key ^ 1, 9);
+        t.add_chain(
+            &rowtrap_engine::ParentLabel {
+                sql: "SELECT id FROM api_check".into(),
+                table: "api_check".into(),
+                column: "id".into(),
+            },
+            &rowtrap_engine::ChainChild {
+                hash: 9,
+                template_sql: "SELECT id FROM api_ping WHERE owner_id = __ROWTRAP_KEY__",
+                sql: "SELECT id FROM api_ping WHERE owner_id = 5",
+                table: "api_ping",
+                column: "owner_id",
+            },
+            &rowtrap_engine::Contribution {
+                observed: batches + hits,
+                batches,
+                prefetched: 8 * batches,
+                eliminated: hits,
+                prefetch_hits: hits,
+                first_lookups: 1,
+                db_ns: 1_000_000,
+            },
+        );
         let total = 1 + 1 + batches + hits;
         for counter in [&t.frontend_queries_total, &t.backend_queries_total] {
             counter.store(total, std::sync::atomic::Ordering::Relaxed);

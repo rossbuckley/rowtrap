@@ -150,16 +150,6 @@ impl MicroBuffer {
         count
     }
 
-    /// Audit mode: drops every result except the placeholders of keys that a loop is still expected to
-    /// look up. Returns how many of those are left.
-    pub fn keep_awaited(&mut self) -> usize {
-        self.entries.retain(|_, entry| entry.batch_parent_chain_key.is_some());
-        let Self { entries, fifo, .. } = self;
-        fifo.retain(|(key, generation)| entries.get(key).is_some_and(|e| e.generation == *generation));
-        self.current_bytes = entries.values().map(|e| e.approx_bytes).sum();
-        entries.len()
-    }
-
     #[inline]
     pub fn get(&mut self, key: &BufferKey) -> Option<CachedResult> {
         self.get_ref(key).cloned()
@@ -345,29 +335,5 @@ mod tests {
         std::thread::sleep(Duration::from_millis(25));
         assert!(buf.get(&k).is_none());
         assert_eq!(buf.current_bytes(), 0);
-    }
-
-    #[test]
-    fn a_write_keeps_only_the_keys_a_loop_still_awaits() {
-        let mut buf = MicroBuffer::new(Duration::from_secs(5), 4096);
-        let key = |i| BufferKey {
-            template_hash: 1,
-            non_target_params_hash: 0,
-            result_format_tag: RESULT_FMT_ALL_TEXT,
-            key: CompactKey::Int(i),
-        };
-        for i in 0..4 {
-            buf.insert_tagged(key(i), dummy_rd(), Vec::new(), Some(7));
-        }
-        // Two of them have been looked up.
-        for i in 0..2 {
-            buf.insert(key(i), dummy_rd(), vec![Bytes::from_static(b"row")]);
-        }
-        assert_eq!(buf.keep_awaited(), 2);
-        assert!(buf.get(&key(0)).is_none() && buf.get(&key(3)).is_some());
-        for i in 2..4 {
-            buf.insert(key(i), dummy_rd(), Vec::new());
-        }
-        assert_eq!((buf.keep_awaited(), buf.current_bytes()), (0, 0));
     }
 }
