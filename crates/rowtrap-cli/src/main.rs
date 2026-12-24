@@ -2,6 +2,8 @@ mod baseline;
 mod baseline_git;
 mod report;
 mod upstream;
+#[cfg(test)]
+mod wire_tests;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};

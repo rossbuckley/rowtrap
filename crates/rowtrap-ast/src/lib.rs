@@ -1432,6 +1432,35 @@ fn classify_sql_control_effects(sql: &str) -> (bool, PlanHygieneAction) {
     (mutates_session, hygiene)
 }
 
+/// What a statement does to the tables that exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SchemaEffect {
+    None,
+    /// It only creates something temporary, for its own connection.
+    Temporary,
+    /// `CREATE`, `ALTER`, `DROP` or `TRUNCATE`.
+    Permanent,
+}
+
+pub fn schema_effect(sql: &str) -> SchemaEffect {
+    let effect = |statement: &str| {
+        let mut words = strip_leading_sql_comments(statement).split_whitespace();
+        let first = words.next().unwrap_or("");
+        let is = |word: &str, any_of: &[&str]| any_of.iter().any(|w| word.eq_ignore_ascii_case(w));
+        if is(first, &["alter", "drop", "truncate"]) {
+            return SchemaEffect::Permanent;
+        }
+        if !is(first, &["create"]) {
+            return SchemaEffect::None;
+        }
+        match words.find(|w| !is(w, &["or", "replace", "global", "local"])) {
+            Some(kind) if is(kind, &["temp", "temporary"]) => SchemaEffect::Temporary,
+            _ => SchemaEffect::Permanent,
+        }
+    };
+    sql.split(';').map(effect).max().unwrap_or(SchemaEffect::None)
+}
+
 fn strip_leading_sql_comments(mut s: &str) -> &str {
     loop {
         let trimmed = s.trim_start();
@@ -1496,6 +1525,28 @@ pub fn fast_hash64(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_tables_do_not_change_the_schema() {
+        use SchemaEffect::{None, Permanent, Temporary};
+        for (sql, effect) in [
+            ("CREATE TABLE t (id int)", Permanent),
+            ("create unique index concurrently i on t (a)", Permanent),
+            ("-- a comment\nALTER TABLE t ADD c int", Permanent),
+            ("DROP TABLE t", Permanent),
+            ("TRUNCATE t, u CASCADE", Permanent),
+            ("BEGIN; CREATE TEMP TABLE a (b int); CREATE TABLE t (id int)", Permanent),
+            ("CREATE TEMP TABLE t (id int)", Temporary),
+            ("CREATE LOCAL TEMPORARY TABLE t AS SELECT 1", Temporary),
+            ("CREATE OR REPLACE TEMP VIEW v AS SELECT 1", Temporary),
+            ("SELECT 'DROP TABLE t'", None),
+            ("INSERT INTO t VALUES (1)", None),
+            ("DISCARD ALL", None),
+            ("", None),
+        ] {
+            assert_eq!(schema_effect(sql), effect, "{sql}");
+        }
+    }
 
     #[test]
     fn test_global_memoized_ast_cache_identity() {

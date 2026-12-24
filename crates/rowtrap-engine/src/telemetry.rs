@@ -6,7 +6,7 @@ use serde::Serialize;
 use rowtrap_ast::fast_hash64;
 
 use crate::control::ControlPlane;
-use crate::lineage::{Contribution, MatchedParentRef, ParentLabel, Reattribution};
+use crate::lineage::{Contribution, ParentLabel, Reattribution};
 use crate::origin::{Origin, OriginTally};
 use crate::redact::redact_sql;
 use crate::shape::sql_shape;
@@ -194,8 +194,8 @@ struct ChainLog {
     /// Number and time of the lookups for each child template. A lookup that fits two parents is in
     /// two chains, but only once in here.
     lookups: HashMap<u64, (u64, u64)>,
-    /// Hash of the whole parent SQL -> its key in `records`, and its shape (audit mode only).
-    parents: HashMap<u64, (u64, String)>,
+    /// Hash of the whole parent SQL -> its shape (audit mode only).
+    parents: HashMap<u64, String>,
 }
 
 impl ChainRecord {
@@ -235,11 +235,9 @@ impl ChainRecord {
 impl ChainLog {
     /// The shape of a parent query, which is only computed once.
     fn parent_shape(&mut self, parent: &ParentLabel) -> String {
-        let record_key = chain_record_key(&parent.sql, &parent.column);
         self.parents
             .entry(chain_parent_key(&parent.sql, &parent.column))
-            .or_insert_with(|| (record_key, sql_shape(&parent.sql)))
-            .1
+            .or_insert_with(|| sql_shape(&parent.sql))
             .clone()
     }
 }
@@ -265,9 +263,6 @@ pub struct ChainBatchEvent<'a> {
     pub child_table: &'a str,
     pub child_column: &'a str,
     pub batch_keys_len: u64,
-    /// Set if this is the first batch of a loop and the lookup before it is still to be counted: the
-    /// time that one took.
-    pub first_lookup_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -467,15 +462,18 @@ impl Telemetry {
         }
     }
 
+    /// Audit mode: adds lookups that one connection has counted by itself.
+    pub fn add_chain(&self, parent: &ParentLabel, child: &ChainChild<'_>, amounts: &Contribution) {
+        self.add_to_chain(parent, child, amounts, None);
+    }
+
     /// Adds lookups of a burst that is spread over several connections. `first` is true for the
     /// call that makes the burst a finding.
-    pub(crate) fn add_pooled(
-        &self,
-        parent: &ParentLabel,
-        child: &ChainChild<'_>,
-        amounts: &Contribution,
-        first: bool,
-    ) {
+    pub(crate) fn add_pooled(&self, parent: &ParentLabel, child: &ChainChild<'_>, amounts: &Contribution, first: bool) {
+        self.add_to_chain(parent, child, amounts, Some(first));
+    }
+
+    fn add_to_chain(&self, parent: &ParentLabel, child: &ChainChild<'_>, amounts: &Contribution, pooled: Option<bool>) {
         let Ok(mut guard) = self.chains.lock() else {
             return;
         };
@@ -494,9 +492,12 @@ impl Telemetry {
                 child_column: child.column.to_owned(),
                 ..ChainRecord::default()
             });
+        let new_bursts = u64::from(pooled == Some(true));
         rec.add(amounts);
-        rec.pooled_eliminated += amounts.eliminated;
-        rec.pooled_bursts += u64::from(first);
+        if pooled.is_some() {
+            rec.pooled_eliminated += amounts.eliminated;
+        }
+        rec.pooled_bursts += new_bursts;
         let entry = rec.parents.entry(shape).or_insert_with(|| ParentRecord {
             sql: self.shown(&parent.sql),
             table: parent.table.to_string(),
@@ -504,7 +505,8 @@ impl Telemetry {
             pooled_bursts: 0,
         });
         entry.prefetch_hits += amounts.prefetch_hits;
-        entry.pooled_bursts += u64::from(first);
+        entry.pooled_bursts += new_bursts;
+        // The smallest, not the first: which spelling of one query comes first can depend on timing.
         let child_shape = sql_shape(child.sql);
         if rec.child_shape.is_empty() || child_shape < rec.child_shape {
             rec.child_shape = child_shape;
@@ -568,15 +570,12 @@ impl Telemetry {
         entry.prefetch_hits += m.amounts.prefetch_hits;
     }
 
-    /// Returns the key that later hits for this parent query are recorded under.
+    /// Proxy mode: one batch was sent. Returns the key of its parent query.
     pub fn record_chain_batch(&self, ev: &ChainBatchEvent<'_>) -> u64 {
-        let parent_key = chain_parent_key(ev.parent_sql, ev.parent_column);
-        let record_key = chain_record_key(ev.parent_sql, ev.parent_column);
-        if let Ok(mut guard) = self.chains.lock() {
-            let log = &mut *guard;
+        if let Ok(mut log) = self.chains.lock() {
             let entry = log
                 .records
-                .entry(ChainId { parent: record_key, child: ev.child_hash })
+                .entry(ChainId::new(ev.parent_sql, ev.parent_column, ev.child_hash))
                 .or_insert_with(|| ChainRecord {
                     parent_sql: self.shown(ev.parent_sql),
                     parent_table: ev.parent_table.to_owned(),
@@ -586,76 +585,14 @@ impl Telemetry {
                     child_table: ev.child_table.to_owned(),
                     child_column: ev.child_column.to_owned(),
                     // The proxy opens later loops with a batch right away.
-                    first_lookups: u64::from(self.mode == ProxyMode::Proxy),
+                    first_lookups: 1,
                     ..ChainRecord::default()
                 });
-            if let (ProxyMode::Audit, Some(ns)) = (self.mode, ev.first_lookup_ns) {
-                entry.first_lookups += 1;
-                entry.db_ns += ns;
-            }
             entry.observed_child_queries += 1;
             entry.collapsed_batches += 1;
             entry.prefetched_keys += ev.batch_keys_len;
-            if self.mode == ProxyMode::Audit {
-                let (_, shape) = log
-                    .parents
-                    .entry(parent_key)
-                    .or_insert_with(|| (record_key, sql_shape(ev.parent_sql)));
-                if !entry.parents.contains_key(shape) {
-                    entry.parents.insert(
-                        shape.clone(),
-                        ParentRecord {
-                            sql: self.shown(ev.parent_sql),
-                            table: ev.parent_table.to_owned(),
-                            prefetch_hits: 0,
-                            pooled_bursts: 0,
-                        },
-                    );
-                }
-                // The smallest, not the first: which spelling of one query comes first can depend
-                // on timing.
-                let child_shape = sql_shape(ev.child_sql);
-                if entry.child_shape.is_empty() || child_shape < entry.child_shape {
-                    entry.child_shape = child_shape;
-                }
-            }
         }
-        parent_key
-    }
-
-    /// Audit mode: a child query asked for a key that an earlier batch of this chain covered.
-    /// Returns the chain, if there is one.
-    pub fn record_prefetch_hit(&self, parent_key: u64, child_hash: u64) -> Option<ChainId> {
-        if self.mode != ProxyMode::Audit {
-            return None;
-        }
-        let mut guard = self.chains.lock().ok()?;
-        let log = &mut *guard;
-        let (record_key, shape) = log.parents.get(&parent_key)?;
-        let id = ChainId { parent: *record_key, child: child_hash };
-        let rec = log.records.get_mut(&id)?;
-        rec.observed_child_queries += 1;
-        rec.queries_eliminated += 1;
-        rec.prefetch_hits += 1;
-        if let Some(parent) = rec.parents.get_mut(shape) {
-            parent.prefetch_hits += 1;
-        }
-        Some(id)
-    }
-
-    /// Audit mode: a child query repeated a key whose rows are still buffered. It adds to an
-    /// existing chain's savings but is not, on its own, evidence of an N+1. Returns the chain, if
-    /// there is one.
-    pub fn record_repeat_hit(&self, parent: &MatchedParentRef, child_hash: u64) -> Option<ChainId> {
-        if self.mode != ProxyMode::Audit {
-            return None;
-        }
-        let id = ChainId::new(&parent.parent_sql, &parent.parent_col_name, child_hash);
-        let mut guard = self.chains.lock().ok()?;
-        let rec = guard.records.get_mut(&id)?;
-        rec.observed_child_queries += 1;
-        rec.queries_eliminated += 1;
-        Some(id)
+        chain_parent_key(ev.parent_sql, ev.parent_column)
     }
 
     /// Audit mode: a query that asked for the key of a known parent has finished after `ns`. It has

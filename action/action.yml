@@ -49,7 +49,7 @@ inputs:
     required: false
     default: "false"
   version:
-    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.4.1). Empty = the ref this action was used at, else v1.4.1."
+    description: "Release tag to download the prebuilt Linux binary from (e.g. v1.4.3). Empty = the ref this action was used at, else v1.4.3."
     required: false
     default: ""
   rowtrap-bin:
@@ -115,7 +115,7 @@ runs:
         if [ -z "${VERSION}" ]; then
           case "${ACTION_REF}" in
             v*) VERSION="${ACTION_REF}" ;;
-            *)  VERSION="v1.4.1" ;;
+            *)  VERSION="v1.4.3" ;;
           esac
         fi
 
