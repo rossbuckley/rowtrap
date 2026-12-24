@@ -6,6 +6,13 @@
 
 > **See it live in CI:** [rossbuckley/rowtrap-proof-card-demo#1](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/1) — a real GitHub Actions PR showing Rowtrap blocking an N+1 (FAIL Proof Card, exit 2) and passing the batched fix (PASS Proof Card, exit 0) on the same thread.
 
+## Pair with GitHub Copilot
+
+Copilot reads source code; Rowtrap watches the Postgres wire.
+When an AI-authored PR introduces an N+1 loop or unsafe migration lock, the configured gate can block merge and give Copilot SQL evidence to fix it.
+Rowtrap then checks the fix against the observed test traffic; Copilot may still need a human.
+Copy the [Copilot agent](.github/agents/rowtrap-fixer.agent.md) and follow the [setup guide](docs/COPILOT_AUTOFIX.md).
+
 What a query counter inside your app doesn't tell you:
 
 - **Which locks a migration piles up.** After an `ALTER TABLE`, a `CREATE INDEX` in the same transaction blocks reads too, not only writes: PostgreSQL keeps the `ACCESS EXCLUSIVE` lock until `COMMIT`. Rowtrap [follows the whole transaction](#check-your-migrations).
