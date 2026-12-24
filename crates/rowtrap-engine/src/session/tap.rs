@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use rowtrap_ast::{SchemaEffect, fast_hash64, schema_effect};
 
 use super::*;
-use crate::lineage::AuditLookup;
+use crate::lineage::{AuditLookup, ReadFor};
 use crate::origin::{Origin, split_comments};
 use crate::pool::{Observed, OwnMatch, PendingLookup, PoolCandidate, PoolLookup};
 use crate::telemetry::ChainChild;
@@ -108,8 +108,8 @@ struct Execution {
     sent_at: Instant,
     /// Whether its rows are kept.
     learns: bool,
-    /// Its place in a loop: the child template and the parent's result.
-    link: Option<(u64, u64)>,
+    /// The key of an earlier result that it asks for.
+    read_for: Option<ReadFor>,
     row_desc: Option<Arc<RowDescription>>,
     rows: Vec<Bytes>,
 }
@@ -182,7 +182,7 @@ impl ConnectionSession {
         let query = Arc::new(Query::new(label, origin, analysis));
         let mut execution = self.start(&query);
         if let (StatementAnalysis::Eligible(analyzed), true) = (query.analysis.as_ref(), execution.learns) {
-            execution.link = match (int, analyzed.slots.as_slice()) {
+            execution.read_for = match (int, analyzed.slots.as_slice()) {
                 (Some(int), [slot])
                     if analyzed.max_param_index == 1
                         && matches!(slot.binding, SlotBinding::Placeholder { param_index: 1 }) =>
@@ -438,7 +438,7 @@ impl ConnectionSession {
                     &portal.param_formats,
                     &portal.params,
                 );
-                execution.link = self.count_lookup(analyzed, &candidates);
+                execution.read_for = self.count_lookup(analyzed, &candidates);
             }
             Some(execution)
         });
@@ -479,7 +479,7 @@ impl ConnectionSession {
             query: query.clone(),
             sent_at: Instant::now(),
             learns: query.learns != Learns::Nothing && self.speculation_permitted(),
-            link: None,
+            read_for: None,
             row_desc: None,
             rows: Vec::new(),
         }
@@ -509,9 +509,8 @@ impl ConnectionSession {
         }
     }
 
-    /// Counts a lookup in the loop it belongs to. Returns its child template and the result that
-    /// holds its key.
-    fn count_lookup(&mut self, analyzed: &AnalyzedSelect, candidates: &[ExtractedSlotCandidate<'_>]) -> Option<(u64, u64)> {
+    /// Counts a lookup in the loop it belongs to.
+    fn count_lookup(&mut self, analyzed: &AnalyzedSelect, candidates: &[ExtractedSlotCandidate<'_>]) -> Option<ReadFor> {
         for cand in candidates {
             let (pooled, overruled) = self.pool_candidates(analyzed, cand);
             let lookup = AuditLookup {
@@ -535,7 +534,7 @@ impl ConnectionSession {
                 self.telemetry.add_chain(&parent, &pool_lookup(analyzed, cand).child, &amounts);
                 self.running.chain = Some(ChainId::of(&parent, cand.slot.template_hash));
             }
-            return found.source_id.map(|id| (cand.slot.template_hash, id));
+            return found.read_for;
         }
         None
     }
@@ -625,9 +624,8 @@ impl ConnectionSession {
             let Some(row_desc) = e.row_desc.filter(|_| e.query.learns == Learns::Keys && !e.rows.is_empty()) else {
                 continue;
             };
-            self.detector.note_new_rows(e.link.is_some(), e.rows.len());
             let table = e.query.analysis.primary_table();
-            self.detector.record_result_rows(&e.query.sql, table, &row_desc, &e.rows, e.link);
+            self.detector.learn_rows(&e.query.sql, table, &row_desc, &e.rows, e.read_for);
         }
     }
 

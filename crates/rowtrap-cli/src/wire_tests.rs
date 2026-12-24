@@ -43,18 +43,26 @@ struct Traffic {
 }
 
 /// Knows the lists it is given. Any other `SELECT id` returns the id it asks for, another SELECT one
-/// text, and `INSERT` ids count from 1.
+/// text, and `INSERT` ids count from 1. With `LIMIT 1`, a list gives its next row each time.
 struct Postgres {
     key_oid: u32,
     /// SQL -> the `id` column it returns.
     lists: HashMap<&'static str, Vec<i64>>,
     inserted: AtomicI64,
+    /// Single rows that were read.
+    taken: AtomicI64,
 }
 
 impl Postgres {
     fn run(&self, sql: &str, format: i16) -> Option<(RowDescription, Vec<Bytes>)> {
         let last_number = || sql.split(|c: char| !c.is_ascii_digit()).rfind(|n| !n.is_empty()).and_then(|n| n.parse().ok());
         let (name, oid, values) = if let Some(ids) = self.lists.get(sql) {
+            let ids = if sql.ends_with("LIMIT 1") {
+                let turn = self.taken.fetch_add(1, Ordering::Relaxed) as usize % ids.len();
+                &ids[turn..=turn]
+            } else {
+                ids
+            };
             ("id", self.key_oid, ids.iter().map(|&id| encoded(id, self.key_oid, format)).collect())
         } else if sql.starts_with("SELECT id") {
             ("id", self.key_oid, vec![encoded(last_number()?, self.key_oid, format)])
@@ -215,6 +223,7 @@ impl Gate {
             key_oid,
             lists: lists.iter().map(|(sql, ids)| (*sql, ids.to_vec())).collect(),
             inserted: AtomicI64::new(0),
+            taken: AtomicI64::new(0),
         });
         let traffic = Arc::new(Mutex::new(Traffic::default()));
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -710,4 +719,75 @@ async fn three_rows_are_enough_for_an_n_plus_one() {
             gate.assert_fails("entries.id -> enclosures.entry_id", 3 * loops, &what);
         }
     }
+}
+
+/// Runs each parent query and a child query for the row it returns: 101, 102 and 103.
+async fn one_row_parents(lists: &[(&'static str, &[i64])], first: &str, parents: [&str; 3], interleaved: bool) -> Gate {
+    let gate = Gate::start(OID_INT4, lists).await;
+    let mut db = gate.connect().await;
+    db.simple(first).await;
+    let child = |id| format!("SELECT name FROM enclosures WHERE entry_id = {id}");
+    for (sql, id) in parents.iter().zip(101..) {
+        db.simple(sql).await;
+        if interleaved {
+            db.simple(&child(id)).await;
+        }
+    }
+    for id in (101..=103).filter(|_| !interleaved) {
+        db.simple(&child(id)).await;
+    }
+    gate
+}
+
+#[tokio::test]
+async fn separate_one_row_results_are_no_list() {
+    const NEWEST: &str = "SELECT id FROM entries WHERE state = 'new' LIMIT 1";
+    const QUEUE: &str = "SELECT id FROM entries WHERE queue_id = 7 LIMIT 1";
+    let rows: &[i64] = &[101, 102, 103];
+    for (first, sql) in [
+        ("SELECT 1", NEWEST),
+        // Here the engine knows where the 7 comes from, and keeps the rows of the three queries together.
+        ("SELECT id FROM queues WHERE id IN (7)", QUEUE),
+        ("SELECT id FROM queues", QUEUE),
+    ] {
+        for interleaved in [true, false] {
+            let lists = [("SELECT id FROM queues WHERE id IN (7)", [7].as_slice()), ("SELECT id FROM queues", &[6, 7, 8]), (sql, rows)];
+            let gate = one_row_parents(&lists, first, [sql; 3], interleaved).await;
+            gate.assert_passes(&format!("{first}; {sql}, interleaved={interleaved}"));
+        }
+    }
+
+    let list = "SELECT id FROM entries";
+    let gate = one_row_parents(&[(list, rows)], list, ["SELECT 1"; 3], false).await;
+    gate.assert_fails("entries.id -> enclosures.entry_id", 3, "one result with the same three rows");
+}
+
+#[tokio::test]
+async fn one_row_for_each_row_of_a_list_is_a_list() {
+    let users: &[i64] = &[1, 2, 3];
+    let lists = [
+        ("SELECT id FROM users", users),
+        ("SELECT id FROM entries WHERE user_id = 1 LIMIT 1", &[101]),
+        ("SELECT id FROM entries WHERE user_id = 2 LIMIT 1", &[102]),
+        ("SELECT id FROM entries WHERE user_id = 3 LIMIT 1", &[103]),
+    ];
+    for interleaved in [true, false] {
+        let gate = one_row_parents(&lists, lists[0].0, [lists[1].0, lists[2].0, lists[3].0], interleaved).await;
+        let (code, mut chains) = gate.finish();
+        chains.sort();
+        let expected = [("entries.id -> enclosures.entry_id".to_owned(), 3), ("users.id -> entries.user_id".to_owned(), 3)];
+        assert_eq!((code, chains), (EXIT_POLICY_VIOLATION, expected.to_vec()), "interleaved={interleaved}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_below_a_single_row_is_a_parent() {
+    let gate = Gate::start(OID_INT4, &[("SELECT id FROM users WHERE id IN (7)", &[7]), ("SELECT id FROM entries WHERE user_id = 7", &[101, 102, 103])]).await;
+    let mut db = gate.connect().await;
+    db.simple("SELECT id FROM users WHERE id IN (7)").await;
+    db.simple("SELECT id FROM entries WHERE user_id = 7").await;
+    for id in 101..=103 {
+        db.simple(&format!("SELECT name FROM enclosures WHERE entry_id = {id}")).await;
+    }
+    gate.assert_fails("entries.id -> enclosures.entry_id", 3, "the entries of one user");
 }

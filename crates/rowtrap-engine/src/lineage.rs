@@ -43,6 +43,10 @@ pub struct LineageSource {
     read_at: Instant,
     pub row_count: usize,
     pub is_child_waterfall_stream: bool,
+    /// Rows of the largest of the results in here.
+    largest_result: usize,
+    /// Audit mode: the keys that a child query's results were read for, [`MIN_DISTINCT_KEYS`] at most.
+    read_for: HashSet<CompactKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -236,8 +240,15 @@ pub(crate) struct AuditMatch {
     pub own: OwnMatch,
     /// This lookup makes the loop a chain.
     pub is_first_report: bool,
-    /// The result that holds the key.
-    pub source_id: Option<u64>,
+    pub read_for: Option<ReadFor>,
+}
+
+/// Why a child query ran: for a key of an earlier result.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadFor {
+    template_hash: u64,
+    source_id: u64,
+    key: CompactKey,
 }
 
 /// Bursts tracked per connection. They are dropped at every burst gap and write anyway. At the limit
@@ -344,7 +355,7 @@ impl WaterfallDetector {
                     amounts: Contribution::default(),
                     own: OwnMatch::Repeat,
                     is_first_report: false,
-                    source_id: Some(source_id),
+                    read_for: Some(ReadFor { template_hash: q.template_hash, source_id, key: key.clone() }),
                 });
             }
         }
@@ -424,11 +435,15 @@ impl WaterfallDetector {
         if !current.reported {
             current.pending += amounts;
         }
-        let is_first_report = !current.reported && own != OwnMatch::Repeat && current.keys.len() >= MIN_DISTINCT_KEYS;
+        let is_first_report = !current.reported
+            && own != OwnMatch::Repeat
+            && current.keys.len() >= MIN_DISTINCT_KEYS
+            && source_by_id(&self.sources, parent.0).is_none_or(LineageSource::is_list);
         if !current.reported && !is_first_report && own != OwnMatch::Repeat {
             own = OwnMatch::Seed;
         }
-        Some(AuditMatch { loop_key, parent, amounts, own, is_first_report, source_id })
+        let read_for = source_id.map(|source_id| ReadFor { template_hash: q.template_hash, source_id, key });
+        Some(AuditMatch { loop_key, parent, amounts, own, is_first_report, read_for })
     }
 
     /// Audit mode: what a lookup adds to a chain, and to which. Nothing until the loop has asked for
@@ -503,10 +518,16 @@ impl WaterfallDetector {
         self.written = !self.audit_loops.is_empty();
     }
 
-    /// Audit mode: `rows` rows of a parent query are about to be recorded.
-    pub(crate) fn note_new_rows(&mut self, linked: bool, rows: usize) {
-        if self.written && !linked && rows > 1 {
+    /// Audit mode: remembers the keys that a query returned, and why it ran.
+    pub(crate) fn learn_rows(&mut self, sql: &Arc<str>, table: &str, row_desc: &RowDescription, rows: &[Bytes], read_for: Option<ReadFor>) {
+        if self.written && read_for.is_none() && rows.len() > 1 {
             self.end_loops();
+        }
+        let link = read_for.as_ref().map(|r| (r.template_hash, r.source_id));
+        let source_id = self.record_result_rows(sql, table, row_desc, rows, link);
+        let source = self.sources.iter_mut().rev().find(|s| Some(s.source_id) == source_id);
+        if let (Some(source), Some(read_for)) = (source.filter(|s| s.read_for.len() < MIN_DISTINCT_KEYS), read_for) {
+            source.read_for.insert(read_for.key);
         }
     }
 
@@ -828,6 +849,8 @@ impl WaterfallDetector {
             read_at: Instant::now(),
             row_count: 0,
             is_child_waterfall_stream: linked_to_parent.is_some(),
+            largest_result: 0,
+            read_for: HashSet::new(),
         };
         append_rows_to_source(&mut source, data_rows);
 
@@ -1155,6 +1178,12 @@ impl AuditLoop {
 }
 
 impl LineageSource {
+    /// Whether a loop can go over these rows. Single rows that a child query returned for the same key,
+    /// one at a time, are no list. One row for each row of a list is.
+    fn is_list(&self) -> bool {
+        self.largest_result > 1 || self.read_for.len() >= MIN_DISTINCT_KEYS
+    }
+
     /// Whether the run wrote `key` itself after this result was read.
     fn is_hidden(&self, col_pos: usize, key: &CompactKey, tier: u8, overwrites: &[(CompactKey, Overwrite)]) -> bool {
         let parent = (&*self.table_name, &*self.columns[col_pos].col_name);
@@ -1246,6 +1275,7 @@ fn finalize_edge_window(
 }
 
 fn append_rows_to_source(source: &mut LineageSource, data_rows: &[Bytes]) {
+    source.largest_result = source.largest_result.max(data_rows.len());
     let specs = &source.selected_specs;
     let cols = &mut source.columns;
     for row_payload in data_rows {
