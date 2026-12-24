@@ -195,9 +195,10 @@ def test_without_git(work: Path) -> None:
 
 
 def test_nothing_secret(work: Path) -> None:
+    # Only on the command line: where the server checks passwords, as in CI, nobody can log in with it.
     url = f"postgresql://{USER}:s3cret-pw@{SERVER}"
     repo = repository(work / "repo")
-    run = Run(repo, f"DATABASE_URL_COPY={url} {N1}", DATABASE_URL=url)
+    run = Run(repo, f"DATABASE_URL_COPY={url} {N1}")
     check("no password in the card or below it", run.code == 2 and "s3cret-pw" not in run.markdown and "DATABASE_URL_COPY" in run.markdown, run.markdown)
 
 
