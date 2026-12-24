@@ -36,7 +36,7 @@ What a query counter inside your app doesn't tell you:
 **In GitHub Actions,** replace your test step with this:
 
 ```yaml
-- uses: rossbuckley/rowtrap@v1.4.2
+- uses: rossbuckley/rowtrap@v1.4.3
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -106,7 +106,7 @@ jobs:
           python-version: "3.13"
       - run: pip install -r requirements.txt
 
-      - uses: rossbuckley/rowtrap@v1.4.2
+      - uses: rossbuckley/rowtrap@v1.4.3
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
         with:
@@ -122,7 +122,7 @@ jobs:
 If your settings don't use `DATABASE_URL`, pass the tap's port instead:
 
 ```yaml
-- uses: rossbuckley/rowtrap@v1.4.2
+- uses: rossbuckley/rowtrap@v1.4.3
   env:
     DB_HOST: "127.0.0.1"
   with:
@@ -138,7 +138,7 @@ If the port is written into your settings, use [this recipe](#the-test-database-
 Turn on `block-unsafe-ddl` in the step that runs your migrations:
 
 ```yaml
-- uses: rossbuckley/rowtrap@v1.4.2
+- uses: rossbuckley/rowtrap@v1.4.3
   env:
     DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
   with:
@@ -441,13 +441,13 @@ Your test command also receives `ROWTRAP_HOST`, `ROWTRAP_PORT` and `ROWTRAP_ADDR
 Local runs are free and need no key. On a Mac with Apple Silicon:
 
 ```bash
-sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/rowtrap/releases/download/v1.4.2/rowtrap-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
+sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/rowtrap/releases/download/v1.4.3/rowtrap-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
 
 On x86-64 Linux, download the static binary from [Releases](https://github.com/rossbuckley/rowtrap/releases/latest). Anywhere else, including Intel Macs, build it (needs Rust, a C toolchain and cmake):
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/rowtrap --tag v1.4.2 rowtrap-cli
+cargo install --locked --git https://github.com/rossbuckley/rowtrap --tag v1.4.3 rowtrap-cli
 ```
 
 Then run your tests behind it:
@@ -466,7 +466,7 @@ Same tool, new name. These keep working: licence keys (they still start with `st
 
 These you have to change:
 
-- **The action:** `uses: rossbuckley/rowtrap@v1.4.2`. GitHub does not redirect actions of a renamed repository, so `rossbuckley/stride@…` stops working.
+- **The action:** `uses: rossbuckley/rowtrap@v1.4.3`. GitHub does not redirect actions of a renamed repository, so `rossbuckley/stride@…` stops working.
 - **The command:** `rowtrap` instead of `stride`.
 - **The agent hook and skill:** [install them again](docs/AGENTS.md). The old ones call `stride`.
 - **Steps that upload reports:** the default folder is now `$RUNNER_TEMP/rowtrap-n1`. The step outputs (`markdown`, `junit`, `json`, `html`) always have the right path.
