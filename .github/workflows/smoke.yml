@@ -41,7 +41,7 @@ jobs:
       - name: N+1 test (the gate is expected to fail this step)
         id: lazy
         continue-on-error: true
-        uses: rossbuckley/rowtrap@v1.4.0
+        uses: rossbuckley/rowtrap@v1.4.1
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         with:
@@ -77,7 +77,7 @@ jobs:
       - name: Unbounded SELECT (the gate is expected to fail this step)
         id: unbounded
         continue-on-error: true
-        uses: rossbuckley/rowtrap@v1.4.0
+        uses: rossbuckley/rowtrap@v1.4.1
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         with:
@@ -93,7 +93,7 @@ jobs:
       - name: Unsafe migration (the gate is expected to fail this step)
         id: migration
         continue-on-error: true
-        uses: rossbuckley/rowtrap@v1.4.0
+        uses: rossbuckley/rowtrap@v1.4.1
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         with:
@@ -115,7 +115,7 @@ jobs:
 
       - name: Eager-loaded test (must pass)
         id: eager
-        uses: rossbuckley/rowtrap@v1.4.0
+        uses: rossbuckley/rowtrap@v1.4.1
         env:
           DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
         with:
@@ -129,4 +129,4 @@ jobs:
         run: |
           test "${EXIT_CODE}" = "0"
           jq -e '.exit_code == 0 and .audit.chains == []' "${RUNNER_TEMP}/eager/n1-report.json"
-          "${RUNNER_TEMP}/rowtrap-bin/rowtrap" --version | grep -Fx "rowtrap 1.4.0"
+          "${RUNNER_TEMP}/rowtrap-bin/rowtrap" --version | grep -Fx "rowtrap 1.4.1"
