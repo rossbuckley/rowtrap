@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "rowtrap-ast"
-version = "1.4.3"
+version = "1.5.0"
 dependencies = [
  "bytes",
  "rowtrap-wire",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "rowtrap-cli"
-version = "1.4.3"
+version = "1.5.0"
 dependencies = [
  "bytes",
  "clap",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "rowtrap-engine"
-version = "1.4.3"
+version = "1.5.0"
 dependencies = [
  "bytes",
  "rowtrap-ast",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "rowtrap-license"
-version = "1.4.3"
+version = "1.5.0"
 dependencies = [
  "base64",
  "clap",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "rowtrap-wire"
-version = "1.4.3"
+version = "1.5.0"
 dependencies = [
  "bytes",
  "rcgen",
