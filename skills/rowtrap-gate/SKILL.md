@@ -73,7 +73,7 @@ Values in the SQL are hidden (`'?'` and `?`). Search the code for the table and 
 - A new column with `REFERENCES`: add the column alone, then the foreign key as above
 - `SET NOT NULL`: add `CHECK (col IS NOT NULL) NOT VALID`, `VALIDATE CONSTRAINT`, then `SET NOT NULL`, each in its own transaction
 - `UNIQUE` and `PRIMARY KEY`: `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT … USING INDEX`
-- A new column with a volatile default such as `gen_random_uuid()`, `random()`, `serial` or identity: add the column alone, then `SET DEFAULT`, then backfill in batches
+- A new column with a volatile default such as `gen_random_uuid()`, `random()`, a serial type or identity: add the column alone, then `SET DEFAULT`, then backfill in batches
 - Column type changes: add a new column, backfill it, then switch over
 - `DETACH PARTITION`: add `CONCURRENTLY`, outside a transaction (PostgreSQL 14+)
 - `VACUUM FULL`: leave it out of migrations

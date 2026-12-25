@@ -1759,12 +1759,14 @@ def test_20_ci_gate_detects_and_blocks_n1_regression() -> str:
     locked = gate([sys.executable, "-c", attack])
     assert locked.returncode == 2 and locked.stdout.count("[403, 403, 403, 200]") == 2, (locked.returncode, locked.stdout, locked.stderr[-800:])
 
-    # A URL that insists on TLS gets a one-line explanation.
+    # Tests that insist on TLS get it: from the URL, or from their own settings. (More in ci_gate_tls_test.py.)
     tls_env = {**env, "DATABASE_URL": env["DATABASE_URL"] + "?sslmode=require"}
-    tls = subprocess.run([ROWTRAP_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, lazy_path], env=tls_env, capture_output=True, text=True, timeout=60)
-    assert tls.returncode == 1 and "hint: DATABASE_URL asks for TLS" in tls.stderr, tls.stderr[-800:]
-    hidden = subprocess.run([ROWTRAP_BIN, "ci-gate", "--upstream", f"{PG_HOST}:{VANILLA_PORT}", "--", sys.executable, "-c", "import os,psycopg; psycopg.connect(os.environ['DATABASE_URL'], sslmode='require')"], env=env, capture_output=True, text=True, timeout=60)
-    assert "insisted on TLS and gave up" in hidden.stderr, hidden.stderr[-800:]
+    upstream = ["--upstream", f"{PG_HOST}:{VANILLA_PORT}"]
+    tls = subprocess.run([ROWTRAP_BIN, "ci-gate", *upstream, "--", sys.executable, lazy_path], env=tls_env, capture_output=True, text=True, timeout=60)
+    assert tls.returncode == 2 and "orders.id -> order_items.order_id" in tls.stderr, tls.stderr[-800:]
+    own = "import os,psycopg; c=psycopg.connect(os.environ['DATABASE_URL'], sslmode='require'); assert c.pgconn.ssl_in_use and c.execute('SELECT 1').fetchone() == (1,)"
+    hidden = subprocess.run([ROWTRAP_BIN, "ci-gate", *upstream, "--", sys.executable, "-c", own], env=env, capture_output=True, text=True, timeout=60)
+    assert hidden.returncode == 0 and "hint" not in hidden.stderr, hidden.stderr[-800:]
 
     # The action refuses a binary it cannot verify. `curl` and `uname` are stubbed: no network.
     download_step = action_text()
@@ -1837,6 +1839,9 @@ esac
                     "ROWTRAP_MAX_LOOPS": "",
                     "ROWTRAP_BASELINE": "",
                     "ROWTRAP_BLOCK_DDL": block_ddl,
+                    "ROWTRAP_REQUIRE_LOCK_TIMEOUT_INPUT": "false",
+                    "ROWTRAP_FAIL_ON_ALL_EXEMPT_INPUT": "false",
+                    "ROWTRAP_BASE_MIGRATE_COMMAND": "",
                     "ROWTRAP_BURST_GAP_MS_INPUT": "",
                     "ROWTRAP_ALLOW_ZERO": "false",
                     "ROWTRAP_LICENSE_KEY": "",
