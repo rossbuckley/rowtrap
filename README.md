@@ -4,9 +4,12 @@
 
 **Rowtrap runs your existing tests and migrations behind a PostgreSQL wire-protocol tap, and fails the build when what they really do would hurt production.** It is a single binary, written in Rust, for CI and for local use by you or your coding agent.
 
-> **See it live in CI:** [rossbuckley/rowtrap-proof-card-demo#1](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/1) — a real GitHub Actions PR showing Rowtrap blocking an N+1 (FAIL Proof Card, exit 2) and passing the batched fix (PASS Proof Card, exit 0) on the same thread.
+> **See it live in CI, on two public pull requests:**
 >
-> **Two more, on v1.4.3:** in [#3](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/3), GitHub Copilot's tests passed but its N+1 failed the check, and it then pushed the batched fix ([the full story](#pair-with-github-copilot)). [#5](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/5) is a manual showcase of `--block-unsafe-ddl`: a plain `CREATE INDEX` and an N+1 fail on one card, and the check passes once both are fixed.
+> - **[Copilot fixes its own N+1](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/3).** GitHub Copilot's tests passed, but Rowtrap failed the check: 10 child queries, exit `2`. Copilot was asked to fix it, pushed one batched query, and the check passed. [The full story](#pair-with-github-copilot)
+> - **[An unsafe lock and an N+1 on one card](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/5).** In this manual showcase, a plain `CREATE INDEX` and an N+1 fail together, and the check passes once both are fixed.
+>
+> Both ran on v1.4.3. The [first demo](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/1), on v1.4.1, shows an N+1 only.
 
 ## Pair with GitHub Copilot
 
@@ -29,7 +32,7 @@ What a query counter inside your app doesn't tell you:
 
 - **Which locks a migration piles up.** After an `ALTER TABLE`, a `CREATE INDEX` in the same transaction blocks reads too, not only writes: PostgreSQL keeps the `ACCESS EXCLUSIVE` lock until `COMMIT`. Rowtrap [follows the whole transaction](#check-your-migrations).
 - **Which queries are one loop** when a connection pool spreads them out, whatever your language or ORM.
-- **What an AI-written change does to the database,** before anyone reviews it. Fixed rules decide, not another model, and [your agent gets the findings](#claude-code-and-cursor-grok-build) to fix first.
+- **What an AI-written change does to the database,** before anyone reviews it. Fixed rules decide, not another model, and [your agent gets the findings](#claude-code-and-cursor) to fix first.
 
 | Check | What it catches | Default |
 |---|---|---|
@@ -40,13 +43,13 @@ What a query counter inside your app doesn't tell you:
 
 **The gate runs in CI and local dev only, never in front of production.** It makes **no outbound requests** and has no telemetry. It forwards your tests' queries unchanged and sends none of its own.
 
-**It reads the wire, not your code,** so there is no plugin and nothing to change in your app. If your queries already carry SQL comments that say where they come from, the report [names the call site](#what-the-waste-summary-shows) too. Tested with Go (`pgxpool`), Node (`pg`, Prisma) and Python (Django, SQLAlchemy / FastAPI).
+**It reads the wire, not your code,** so there is no plugin and nothing to change in your app. If your queries already carry SQL comments that say where they come from, the report [names the call site](#what-the-waste-summary-shows) too. Tested with Go (`pgx`, `lib/pq`), Node (`pg`, Prisma) and Python (psycopg 2 and 3, `asyncpg`; Django, SQLAlchemy / FastAPI).
 
 **Free** locally and on public repositories. Private repositories: **$499 per organisation per year**, flat.
 
 > **Rowtrap was called STRIDE until v1.4.0.** Licence keys, baselines and the old `STRIDE_*` settings keep working. [What to change](#coming-from-stride)
 
-[Quick start](#quick-start) · [Existing problems](#already-have-problems) · [Migrations](#check-your-migrations) · [Recipes](#real-world-recipes) · [Coding agents](#claude-code-and-cursor-grok-build) · [Test results](#tested-on-real-suites) · [Limits](#limits) · [FAQ](docs/FAQ.md) · [Pricing](#pricing) · [Security](SECURITY.md)
+[Quick start](#quick-start) · [Existing problems](#already-have-problems) · [Migrations](#check-your-migrations) · [Recipes](#real-world-recipes) · [Coding agents](#claude-code-and-cursor) · [Compared](#how-rowtrap-differs) · [Test results](#tested-on-real-suites) · [Limits](#limits) · [FAQ](docs/FAQ.md) · [Pricing](#pricing) · [Security](SECURITY.md)
 
 ![Rowtrap terminal demo](rowtrap-terminal.gif)
 
@@ -222,7 +225,7 @@ rowtrap ci-gate --block-unsafe-ddl -- alembic upgrade head
 
 Now `alembic` runs only the migrations that `main` doesn't have, against tables your app already uses. Locks on them are found, including an `ALTER TABLE` and a `CREATE INDEX` in one transaction. For Django, use `python manage.py migrate` in both steps.
 
-## Claude Code and Cursor (Grok Build)
+## Claude Code and Cursor
 
 An optional hook runs your tests behind Rowtrap when the agent finishes a turn that changed database code. If a check fails:
 
@@ -402,17 +405,41 @@ Every N+1 and unbounded `SELECT` that isn't in the file fails the build, even if
 
 If an existing export legitimately returns many rows, you can raise `max-unbounded-rows`, or set it to `"0"` to turn that check off.
 
+## How Rowtrap differs
+
+Good free tools cover parts of this. They overlap with Rowtrap, and you can run them next to it.
+
+| | Rowtrap | Static SQL linter: [Squawk](https://github.com/sbdchd/squawk) | N+1 wire proxy: [n1scan](https://github.com/alex00010/n1scan) |
+|---|---|---|---|
+| **Reads** | what your tests and migrations really send to PostgreSQL | SQL files, without a database or a test run | the queries your app sends, or PostgreSQL's logs |
+| **Migration locks** | [12 kinds of statement](#check-your-migrations), from raw SQL or any migration tool (tested with Django, Alembic and Prisma) | its main job, with many more rules, for example for renames and drops | not checked |
+| **Locks that add up in a transaction** | yes: says when a `CREATE INDEX` also blocks reads because of an earlier statement | no rule for it | not checked |
+| **What counts as an N+1** | at least 3 lookups whose keys came out of an earlier query's rows, also across a connection pool. Loops without a known parent are [only listed](#possible-loops) | not checked | one query repeated at least 5 times in a burst with different values. It then looks for the parent in earlier rows, also across a pool |
+| **Unbounded `SELECT`s** | yes, by the rows returned | not checked | not checked; it lists slow queries |
+| **Baseline for old findings** | yes, for N+1s and `SELECT`s | not needed: you choose the files | yes |
+| **Queries of its own** | none | none | a read-only `EXPLAIN` to suggest an index; can be turned off |
+| **Only in that tool** | locks, N+1s and unbounded `SELECT`s in one run | checks in your editor, SQL formatting | index suggestions, reading server logs, CockroachDB and YugabyteDB |
+
+This is what their documentation said on 25 December 2026 (Squawk 2.77.0, n1scan 0.9.0). If something is out of date, please open an issue.
+
 ## Tested on real suites
 
-Unmodified open-source projects, with the default settings:
+Seven unmodified open-source projects at their newest commit on 25 December 2026, run on **a build of Rowtrap 1.5.0** for macOS, with real PostgreSQL 17 and the default checks:
 
-| Project | Stack | Tests | Queries | N+1 chains reported |
+| Project | Stack | Tests that pass behind Rowtrap | Queries per run | N+1 chains reported |
 |---|---|---:|---:|---|
-| [healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 pass | 56,181 | 0 in each of 3 runs |
-| [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLAlchemy, psycopg 3 | 58 of 58 pass | about 580 | 0 |
-| [Umami](https://github.com/umami-software/umami) API suite | Next.js, Prisma | 278 of 279 pass; the other also fails without Rowtrap | about 4,980 | 0 in 11 of 12 runs; [one false positive](docs/FAQ.md#will-it-spam-our-ci-with-false-positives) in the other |
+| [Healthchecks](https://github.com/healthchecks/healthchecks) | Django, psycopg 3 | 1,806 of 1,806 | 56,181 | **0** in 8 of 8 runs |
+| [listmonk](https://github.com/knadh/listmonk) browser tests | Go, `lib/pq` | 243 of 243 in 4 of 6 runs | about 33,500 | **0** in 6 of 6 runs |
+| [Umami](https://github.com/umami-software/umami) API tests | Next.js, Prisma 7 | 278 of 279; the other also fails without Rowtrap | about 4,980 | **0** in 17 of 17 runs |
+| [FastAPI template](https://github.com/fastapi/full-stack-fastapi-template) | FastAPI, SQLAlchemy, psycopg 3 | 58 of 58 | 576 | **0** in 4 of 4 runs |
+| [Miniflux](https://github.com/miniflux/v2) integration tests | Go, `lib/pq` | 211 of 211 | about 12,450 | **1 or 2, all false:** its tests run in parallel on one database, [which looks like a loop](#limits). 0 with `-parallel 1` |
+| [Wagtail](https://github.com/wagtail/wagtail) | Django, psycopg 3 | 8,037 of 8,037 | about 745,000 | **67 to 70** (69 on v1.4.3). The largest: one tag query for each image, and one for each document |
+| [NetBox](https://github.com/netbox-community/netbox) | Django, psycopg 3 | 15,341 of 15,341 | about 821,000 | **871 to 884** (886 on v1.4.3). The largest: one query for the port at the end of each cable |
 
-Healthchecks and FastAPI ran on the published v1.4.0 macOS binary, and Umami on a build of the v1.2.0 code. No unbounded `SELECT`s were reported. These projects are not affiliated with Rowtrap.
+- **About 1.67 million queries for one run of each, and no wire errors.** With detailed logging on, no connection ended in a protocol error. Healthchecks, listmonk, Umami, FastAPI and Miniflux were also run over TLS, with the same findings.
+- **We did not check every chain in Wagtail and NetBox by hand,** so we can't say how many are worth fixing. For projects like these, [start with a baseline](#already-have-problems).
+- **Unbounded `SELECT`s:** 2 in NetBox, none in the others. One of the two asks for 1,000 rows by their ids, so it can't grow.
+- "Tests that pass" includes the ones that a project skips or expects to fail. In the other two listmonk runs, one browser test timed out. Without Rowtrap, two did. These projects are not affiliated with Rowtrap.
 
 A clean result means little if the gate can't fail, so [this repository's smoke test](.github/workflows/smoke.yml) checks that the published action still blocks an N+1, an unbounded `SELECT` and five unsafe migration statements.
 
@@ -437,7 +464,7 @@ A clean result means little if the gate can't fail, so [this repository's smoke 
 - **N+1: some query forms are not matched:** `IN (…)` or `= ANY(…)` with a single id, `SELECT EXISTS (…)`, SQL-level `PREPARE`/`EXECUTE`, and one `INSERT` per row.
 - **N+1: loops that lock rows, write or commit on every pass are found from v1.4.0 on.** One form is still missed: if each pass writes something and then also reads a new list of 2 or more rows that doesn't belong to the loop, the loop ends there.
 - **Unbounded `SELECT`: your test data has to reach the threshold.** Rowtrap counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
-- **Migration locks: only [the statements in the table above](#check-your-migrations) are checked,** and only when they are sent as SQL. These also go through a whole table under a strong lock, and are not checked: `ADD COLUMN … CHECK (…)`, `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`, `ATTACH PARTITION`, `EXCLUDE` constraints and `CLUSTER`. A default that calls your own function is not recognised as volatile. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. Rowtrap can't know how big your production table is, so it also flags changes that would be quick on a small one.
+- **Migration locks: only [the statements in the table above](#check-your-migrations) are checked,** and only when they are sent as SQL. These also go through a whole table under a strong lock, and are not checked: `ADD COLUMN … CHECK (…)`, `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`, `ATTACH PARTITION`, `EXCLUDE` constraints and `CLUSTER`. A default that calls your own function is not recognised as volatile. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name. If the run itself creates a database, as Django's test runner does, only the connection that created a table knows that it is new, so changes from another connection or in a copied database are flagged too. A `search_path` set in the connection options is not seen. Rowtrap can't know how big your production table is, so it also flags changes that would be quick on a small one.
 - **Migration locks: `SET NOT NULL` is only accepted if this run validated a constraint on the table first.** If you validated the `CHECK` in an earlier pull request, PostgreSQL skips the scan, but Rowtrap can't see that and still flags it. Run the migration with `PGOPTIONS="-c client_min_messages=debug1"`: PostgreSQL then says that the `CHECK` was enough, and Rowtrap listens.
 - **Migration locks: a `lock_timeout` set for the role or database, or with `set_config()`, is not seen.** `TRUNCATE` and `LOCK TABLE` don't need one, because applications and tests use them too.
 - **Migration locks: locks held by earlier statements are only added to `CREATE INDEX` findings.** Rowtrap reads them from `ALTER TABLE`, `DROP TABLE`, `DROP INDEX`, `TRUNCATE` and `LOCK TABLE`, and follows `COMMIT`, `ROLLBACK` and savepoints. It does not name tables that PostgreSQL locks along with the one in the statement, such as partitions or the other side of a dropped foreign key. If the client hides notices, `… IF EXISTS` on a missing table looks like a lock on it.
@@ -522,7 +549,7 @@ These you have to change:
 
 ## Pricing
 
-**Free:** local runs, Claude Code and Cursor (Grok Build) agent runs, and public repositories. You get the full gate and full reports, with no licence key.
+**Free:** local runs, Claude Code and Cursor agent runs, and public repositories. You get the full gate and full reports, with no licence key.
 
 **Private repositories in CI: $499/org/year** (+ applicable tax; one-time annual payment, no auto-renewal; Stripe checkout billed by Crucible Governance). One flat price covers unlimited private repositories and people. [Buy with Stripe](https://buy.stripe.com/aFaeVfdho1sI8Z7bQo3ks00). You get an offline Ed25519 licence key by email, an automatic PDF invoice from Stripe, and support by email at ross.buckley@icloud.com: best effort, no SLA.
 

@@ -4,7 +4,7 @@ Coding agents write N+1 queries that pass every test. This page connects Rowtrap
 
 There are two parts. Use either one, or both:
 
-- **The skill** teaches the agent when to run Rowtrap, how to read the result and how to fix it. It works in Claude Code, Cursor (Grok Build), Codex CLI and Gemini CLI.
+- **The skill** teaches the agent when to run Rowtrap, how to read the result and how to fix it. It works in Claude Code, Cursor, Codex CLI and Gemini CLI.
 - **The hook** runs Rowtrap by itself when the agent finishes, whether or not the agent remembered to. It works in Claude Code and Cursor.
 
 **Local agent runs are free.** They need no licence key.
