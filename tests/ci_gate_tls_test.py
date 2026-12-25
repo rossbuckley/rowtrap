@@ -264,6 +264,32 @@ def the_wire(folder: Path, plain: Server, tls: Server) -> None:
         gate = Gate(folder, server, [sys.executable, str(script)], query="sslmode=require")
         check(f"sslmode=require, {name}: big answers, COPY both ways, cancel and 50 logins", gate.code == 0 and "ALL GOOD" in gate.out, gate)
 
+    # An app that is killed says no goodbye. Between two messages, that is an ordinary end, with or without TLS.
+    leave = folder / "leave.py"
+    leave.write_text(
+        "import os, socket, ssl, struct, sys, psycopg\n"
+        "if sys.argv[1] == 'between':\n"
+        "    c = psycopg.connect(os.environ['DATABASE_URL'], autocommit=True)\n"
+        "    for i in c.execute('SELECT id FROM parents ORDER BY id').fetchall():\n"
+        "        c.execute('SELECT * FROM children WHERE parent_id = %s', i).fetchall()\n"
+        "    os._exit(0)\n"
+        "s = socket.create_connection(('127.0.0.1', int(os.environ['ROWTRAP_PORT'])))\n"
+        "s.sendall(struct.pack('!ii', 8, 80877103)); assert s.recv(1) == b'S'\n"
+        "s = ssl._create_unverified_context().wrap_socket(s, suppress_ragged_eofs=False)\n"
+        "start = struct.pack('!i', 196608) + b'user\\0easy\\0database\\0postgres\\0\\0'\n"
+        "s.sendall(struct.pack('!i', len(start) + 4) + start)\n"
+        "got = b''\n"
+        "while not got.endswith(b'Z\\0\\0\\0\\5I'): got += s.recv(4096)\n"
+        "s.sendall(b'Q\\0\\0\\0\\x40SELECT')\n"
+        "os._exit(0)\n"
+    )
+    ends = {}
+    for name, query, how in (("plain", "sslmode=disable", "between"), ("TLS", "sslmode=require", "between"), ("cut", "sslmode=require", "within")):
+        gate = Gate(folder, plain, [sys.executable, str(leave), how], query=query, flags=("--allow-zero-queries",), RUST_LOG="debug")
+        ends[name] = (gate.found and gate.found[:3], len(re.findall(r"session \S+ ended: ", gate.err + gate.out)))
+    check("an app that exits without a goodbye: the same result with and without TLS", ends["plain"] == ends["TLS"] and len(ends["TLS"][0][2]) == 1 and ends["TLS"][1] == 0, ends)
+    check("  but a message that was cut off is still an error", ends["cut"][1] == 1, ends)
+
     seen = []
     for _ in range(2):
         code = f"import sys; sys.path.insert(0, {str(ROOT / 'tests')!r}); import os, hashlib, ci_gate_tls_test as t\nfor _ in range(2):\n    der, version = t.raw_certificate(int(os.environ['ROWTRAP_PORT'])); print('CERT', hashlib.sha256(der).hexdigest(), version)"

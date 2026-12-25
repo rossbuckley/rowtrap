@@ -567,7 +567,16 @@ impl ConnectionSession {
                     }
                 }
                 fe_res = read_raw_frame(&mut self.client, &mut self.client_buf) => {
-                    let fe_opt = fe_res?;
+                    let fe_opt = match fe_res {
+                        // An app that exits without closing its TLS connection first. Without TLS,
+                        // the same thing is an ordinary end.
+                        Err(WireError::Io(e))
+                            if e.kind() == std::io::ErrorKind::UnexpectedEof && self.client_buf.is_empty() =>
+                        {
+                            None
+                        }
+                        other => other?,
+                    };
                     while !self.upstream_buf.is_empty() {
                         let Some(bframe) = read_raw_frame(&mut self.upstream, &mut self.upstream_buf).await?
                         else {
