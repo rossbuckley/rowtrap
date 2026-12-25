@@ -5,6 +5,8 @@
 **Rowtrap runs your existing tests and migrations behind a PostgreSQL wire-protocol tap, and fails the build when what they really do would hurt production.** It is a single binary, written in Rust, for CI and for local use by you or your coding agent.
 
 > **See it live in CI:** [rossbuckley/rowtrap-proof-card-demo#1](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/1) — a real GitHub Actions PR showing Rowtrap blocking an N+1 (FAIL Proof Card, exit 2) and passing the batched fix (PASS Proof Card, exit 0) on the same thread.
+>
+> **Two more, on v1.4.3:** in [#3](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/3), GitHub Copilot's tests passed but its N+1 failed the check, and it then pushed the batched fix ([the full story](#pair-with-github-copilot)). [#5](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/5) is a manual showcase of `--block-unsafe-ddl`: a plain `CREATE INDEX` and an N+1 fail on one card, and the check passes once both are fixed.
 
 ## Pair with GitHub Copilot
 
@@ -12,6 +14,16 @@ Copilot reads source code; Rowtrap watches the Postgres wire.
 When an AI-authored PR introduces an N+1 loop or unsafe migration lock, the configured gate can block merge and give Copilot SQL evidence to fix it.
 Rowtrap then checks the fix against the observed test traffic; Copilot may still need a human.
 Copy the [Copilot agent](.github/agents/rowtrap-fixer.agent.md) and follow the [setup guide](docs/COPILOT_AUTOFIX.md).
+
+**A real example, on v1.4.3.** [Issue #2](https://github.com/rossbuckley/rowtrap-proof-card-demo/issues/2) asked Copilot for an endpoint that lists 10 customers with their orders, and for an index. It also told Copilot to reuse an existing helper that loads one customer's orders at a time.
+
+1. [Copilot's pull request](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/3) created the index with `CREATE INDEX CONCURRENTLY`, and its 4 tests passed. But the endpoint had an N+1, so Rowtrap [failed the check](https://github.com/rossbuckley/rowtrap-proof-card-demo/actions/runs/51676390177) (exit 2): 10 child queries, 3.3x amplification, 0 dangerous locks.
+2. A comment asked Copilot to fix it. Copilot fetched the Proof Card and pushed one batched query.
+3. Rowtrap [passed the fix](https://github.com/rossbuckley/rowtrap-proof-card-demo/actions/runs/51677845498) (exit 0): 6 tests, 20 queries instead of 29, 0 chains.
+
+The comment and the go-ahead for both CI runs were manual steps.
+
+**Both checks on one card.** In a [manual showcase](https://github.com/rossbuckley/rowtrap-proof-card-demo/pull/5), a plain `CREATE INDEX` and an N+1 [fail together](https://github.com/rossbuckley/rowtrap-proof-card-demo/actions/runs/51677384875) (exit 2): 1 dangerous lock, 10 child queries, 3.3x amplification, with all 3 tests passing. With `CREATE INDEX CONCURRENTLY` and one batched query, the same tests [pass the check](https://github.com/rossbuckley/rowtrap-proof-card-demo/actions/runs/51677504050) (exit 0): 14 queries instead of 23.
 
 What a query counter inside your app doesn't tell you:
 

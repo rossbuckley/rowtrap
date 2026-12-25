@@ -27,9 +27,13 @@ Rowtrap observes test traffic; it does not prove behavior outside that run.
 - Use the repository's idioms: Django `select_related` or `prefetch_related`,
   SQLAlchemy `selectinload` or `joinedload`, or a parameterized
   `WHERE col = ANY($1)` / `IN (...)` batch, as appropriate.
-- For DDL, consider `CREATE INDEX CONCURRENTLY` outside a transaction or an
-  explicit `lock_timeout` where appropriate; verify against the reported rule.
-  A timeout alone does not necessarily satisfy Rowtrap's DDL check.
+- For DDL, fix the statement in the migration that the PR adds, following the
+  finding's `rule` and `fix`:
+  - `CREATE INDEX` or `DROP INDEX`: add `CONCURRENTLY`, outside a transaction.
+  - `FOREIGN KEY` or `CHECK` constraint: add it with `NOT VALID`, then run
+    `VALIDATE CONSTRAINT` in a separate transaction.
+  - `ALTER COLUMN ... TYPE`: if it rewrites the table, add a new column, backfill
+    it in batches, then switch over.
 - Do not guess if the SQL cannot be mapped confidently; report what is missing.
 
 ## Safety
