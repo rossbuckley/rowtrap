@@ -37,7 +37,11 @@ inputs:
     required: false
     default: ""
   block-unsafe-ddl:
-    description: "Set to true in your migration job: fail on statements that take dangerous locks (CREATE/DROP INDEX without CONCURRENTLY, FOREIGN KEY/CHECK without NOT VALID, ALTER COLUMN TYPE)."
+    description: "Set to true in your migration job: fail on statements that take dangerous locks, such as CREATE INDEX without CONCURRENTLY, SET NOT NULL or a new UNIQUE constraint. The README lists all of them."
+    required: false
+    default: "false"
+  require-lock-timeout:
+    description: "Set to true, together with block-unsafe-ddl, to also fail on DDL that waits for a SHARE or stronger lock on an existing table while no lock_timeout is set."
     required: false
     default: "false"
   burst-gap-ms:
@@ -173,6 +177,7 @@ runs:
         ROWTRAP_MAX_LOOPS: ${{ inputs.max-possible-loops }}
         ROWTRAP_BASELINE: ${{ inputs.baseline }}
         ROWTRAP_BLOCK_DDL: ${{ inputs.block-unsafe-ddl }}
+        ROWTRAP_REQUIRE_LOCK_TIMEOUT_INPUT: ${{ inputs.require-lock-timeout }}
         ROWTRAP_BURST_GAP_MS_INPUT: ${{ inputs.burst-gap-ms }}
         ROWTRAP_ALLOW_ZERO: ${{ inputs.allow-zero-queries }}
         ROWTRAP_LICENSE_KEY: ${{ inputs.license-key }}
@@ -197,6 +202,7 @@ runs:
         if [ -n "${ROWTRAP_MAX_LOOPS}" ]; then args+=(--max-possible-loops "${ROWTRAP_MAX_LOOPS}"); fi
         if [ -n "${ROWTRAP_BASELINE}" ]; then args+=(--baseline "${ROWTRAP_BASELINE}"); fi
         if [ "${ROWTRAP_BLOCK_DDL}" = "true" ]; then args+=(--block-unsafe-ddl); fi
+        if [ "${ROWTRAP_REQUIRE_LOCK_TIMEOUT_INPUT}" = "true" ]; then args+=(--require-lock-timeout); fi
         if [ -n "${ROWTRAP_BURST_GAP_MS_INPUT}" ]; then args+=(--burst-gap-ms "${ROWTRAP_BURST_GAP_MS_INPUT}"); fi
         if [ "${ROWTRAP_ALLOW_ZERO}" = "true" ]; then args+=(--allow-zero-queries); fi
         if [ "${ROWTRAP_REPO_PRIVATE}" = "true" ]; then args+=(--require-license); fi

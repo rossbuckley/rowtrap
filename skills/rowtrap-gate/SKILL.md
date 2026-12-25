@@ -68,9 +68,16 @@ Values in the SQL are hidden (`'?'` and `?`). Search the code for the table and 
 **`.safety.unbounded_selects[]`: no `LIMIT`.** `sql` returned `max_rows` rows. Add a `LIMIT` with pagination, or stream with a cursor.
 
 **`.safety.unsafe_ddl[]`: dangerous lock.** `sql` is the statement, `lock_risk` says what it blocks, and `fix` says what to do:
-- Indexes: `CREATE INDEX CONCURRENTLY` or `DROP INDEX CONCURRENTLY`, outside a transaction
+- Indexes: `CREATE INDEX`, `DROP INDEX` or `REINDEX` with `CONCURRENTLY`, outside a transaction
 - `FOREIGN KEY` and `CHECK`: add with `NOT VALID`, then `VALIDATE CONSTRAINT` in a later transaction
+- A new column with `REFERENCES`: add the column alone, then the foreign key as above
+- `SET NOT NULL`: add `CHECK (col IS NOT NULL) NOT VALID`, `VALIDATE CONSTRAINT`, then `SET NOT NULL`, each in its own transaction
+- `UNIQUE` and `PRIMARY KEY`: `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT … USING INDEX`
+- A new column with a volatile default such as `gen_random_uuid()`, `random()`, `serial` or identity: add the column alone, then `SET DEFAULT`, then backfill in batches
 - Column type changes: add a new column, backfill it, then switch over
+- `DETACH PARTITION`: add `CONCURRENTLY`, outside a transaction (PostgreSQL 14+)
+- `VACUUM FULL`: leave it out of migrations
+- `DDL without lock_timeout`, only reported with `--require-lock-timeout`: run `SET lock_timeout = '5s'` first
 
 ## 4. Repeat until clean
 

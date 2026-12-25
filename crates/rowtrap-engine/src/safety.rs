@@ -72,6 +72,8 @@ pub struct SafetyPolicy {
     /// Flag a `SELECT` without a row limit once it returns this many rows (`0` disables).
     pub max_unbounded_rows: u64,
     pub block_unsafe_ddl: bool,
+    /// With `block_unsafe_ddl`: also flag DDL that can wait for its lock without a limit.
+    pub require_lock_timeout: bool,
     /// List queries that repeat with different values.
     pub find_loops: bool,
     /// Record SQL without its literal values.
@@ -101,9 +103,34 @@ pub enum DdlRule {
     ForeignKeyWithoutNotValid,
     CheckWithoutNotValid,
     AlterColumnType,
+    SetNotNull,
+    UniqueOrPrimaryKeyWithoutUsingIndex,
+    AddColumnWithForeignKey,
+    AddColumnWithVolatileDefault,
+    ReindexWithoutConcurrently,
+    VacuumFull,
+    DetachPartitionWithoutConcurrently,
+    /// Only with [`SafetyPolicy::require_lock_timeout`].
+    DdlWithoutLockTimeout,
 }
 
 impl DdlRule {
+    pub const ALL: [Self; 13] = [
+        Self::CreateIndexWithoutConcurrently,
+        Self::DropIndexWithoutConcurrently,
+        Self::ForeignKeyWithoutNotValid,
+        Self::CheckWithoutNotValid,
+        Self::AlterColumnType,
+        Self::SetNotNull,
+        Self::UniqueOrPrimaryKeyWithoutUsingIndex,
+        Self::AddColumnWithForeignKey,
+        Self::AddColumnWithVolatileDefault,
+        Self::ReindexWithoutConcurrently,
+        Self::VacuumFull,
+        Self::DetachPartitionWithoutConcurrently,
+        Self::DdlWithoutLockTimeout,
+    ];
+
     pub fn title(self) -> &'static str {
         match self {
             Self::CreateIndexWithoutConcurrently => "CREATE INDEX without CONCURRENTLY",
@@ -111,6 +138,14 @@ impl DdlRule {
             Self::ForeignKeyWithoutNotValid => "FOREIGN KEY added without NOT VALID",
             Self::CheckWithoutNotValid => "CHECK constraint added without NOT VALID",
             Self::AlterColumnType => "ALTER COLUMN ... TYPE",
+            Self::SetNotNull => "SET NOT NULL without a validated CHECK",
+            Self::UniqueOrPrimaryKeyWithoutUsingIndex => "UNIQUE or PRIMARY KEY added without USING INDEX",
+            Self::AddColumnWithForeignKey => "ADD COLUMN ... REFERENCES",
+            Self::AddColumnWithVolatileDefault => "ADD COLUMN with a volatile DEFAULT",
+            Self::ReindexWithoutConcurrently => "REINDEX without CONCURRENTLY",
+            Self::VacuumFull => "VACUUM FULL",
+            Self::DetachPartitionWithoutConcurrently => "DETACH PARTITION without CONCURRENTLY",
+            Self::DdlWithoutLockTimeout => "DDL without lock_timeout",
         }
     }
 
@@ -131,6 +166,30 @@ impl DdlRule {
             Self::AlterColumnType => {
                 "Takes an ACCESS EXCLUSIVE lock: reads and writes wait. It may also rewrite the whole table, depending on the types: widening a varchar does not, int to bigint does."
             }
+            Self::SetNotNull => {
+                "Takes an ACCESS EXCLUSIVE lock: reads and writes wait while every existing row is checked. PostgreSQL skips that check if a validated CHECK (column IS NOT NULL) already proves it, but Rowtrap only knows about one that was validated in this run."
+            }
+            Self::UniqueOrPrimaryKeyWithoutUsingIndex => {
+                "Takes an ACCESS EXCLUSIVE lock: reads and writes wait until the unique index is built."
+            }
+            Self::AddColumnWithForeignKey => {
+                "Takes an ACCESS EXCLUSIVE lock on the table, so reads and writes on it wait, and a SHARE ROW EXCLUSIVE lock on the referenced table, so writes to that one wait too. If the column has a DEFAULT, every existing row is checked under both locks."
+            }
+            Self::AddColumnWithVolatileDefault => {
+                "Takes an ACCESS EXCLUSIVE lock: reads and writes wait while the whole table is rewritten, because each row gets its own value."
+            }
+            Self::ReindexWithoutConcurrently => {
+                "Takes a SHARE lock on the table and an ACCESS EXCLUSIVE lock on each index: writes wait until the rebuild is done, and so do most reads and writes that have to plan a query, because planning opens every index."
+            }
+            Self::VacuumFull => {
+                "Takes an ACCESS EXCLUSIVE lock: reads and writes wait while the whole table is rewritten."
+            }
+            Self::DetachPartitionWithoutConcurrently => {
+                "Takes an ACCESS EXCLUSIVE lock on the partitioned table and on the partition: reads and writes on both wait, and queue behind any long-running query."
+            }
+            Self::DdlWithoutLockTimeout => {
+                "No lock_timeout is set, so the statement can wait for its lock without a limit. Every query that conflicts with that lock queues up behind it, even if the statement itself is quick."
+            }
         }
     }
 
@@ -138,7 +197,18 @@ impl DdlRule {
     pub fn blocks_reads(self) -> bool {
         match self {
             Self::CreateIndexWithoutConcurrently | Self::ForeignKeyWithoutNotValid => false,
-            Self::DropIndexWithoutConcurrently | Self::CheckWithoutNotValid | Self::AlterColumnType => true,
+            // Which lock it waits for depends on the statement.
+            Self::DdlWithoutLockTimeout => false,
+            Self::DropIndexWithoutConcurrently
+            | Self::CheckWithoutNotValid
+            | Self::AlterColumnType
+            | Self::SetNotNull
+            | Self::UniqueOrPrimaryKeyWithoutUsingIndex
+            | Self::AddColumnWithForeignKey
+            | Self::AddColumnWithVolatileDefault
+            | Self::ReindexWithoutConcurrently
+            | Self::VacuumFull
+            | Self::DetachPartitionWithoutConcurrently => true,
         }
     }
 
@@ -155,6 +225,30 @@ impl DdlRule {
             }
             Self::AlterColumnType => {
                 "If it rewrites the table, add a new column, backfill it in batches, then switch over."
+            }
+            Self::SetNotNull => {
+                "In three separate transactions: ADD CONSTRAINT ... CHECK (column IS NOT NULL) NOT VALID, then VALIDATE CONSTRAINT, then SET NOT NULL. After that, the CHECK can be dropped."
+            }
+            Self::UniqueOrPrimaryKeyWithoutUsingIndex => {
+                "Run CREATE UNIQUE INDEX CONCURRENTLY outside a transaction, then ADD CONSTRAINT ... UNIQUE (or PRIMARY KEY) USING INDEX. For a primary key, make the columns NOT NULL first, or this step checks every row too."
+            }
+            Self::AddColumnWithForeignKey => {
+                "Add the column without REFERENCES, then ADD CONSTRAINT ... FOREIGN KEY ... NOT VALID, then run VALIDATE CONSTRAINT in a later transaction."
+            }
+            Self::AddColumnWithVolatileDefault => {
+                "Add the column without the default, set the default with ALTER COLUMN ... SET DEFAULT, which only applies to new rows, then backfill the existing rows in batches."
+            }
+            Self::ReindexWithoutConcurrently => {
+                "Use REINDEX ... CONCURRENTLY (PostgreSQL 12 or later), outside a transaction."
+            }
+            Self::VacuumFull => {
+                "Use plain VACUUM, which makes the space reusable without blocking. To give the space back to the disk, use a tool that rebuilds the table online, or run this in a maintenance window."
+            }
+            Self::DetachPartitionWithoutConcurrently => {
+                "Use DETACH PARTITION ... CONCURRENTLY (PostgreSQL 14 or later), outside a transaction. It is not available while the table has a default partition."
+            }
+            Self::DdlWithoutLockTimeout => {
+                "Run SET lock_timeout = '5s' first, or SET LOCAL lock_timeout inside the transaction, and retry the migration if it times out."
             }
         }
     }
@@ -189,16 +283,26 @@ pub struct SafetyFindings {
     /// Statements that match a rule but only lock a table created earlier in this run, which the
     /// deployed application cannot be using yet. Reported so that a clean result is never misread.
     pub ddl_on_new_tables: u64,
+    /// Schema changes to tables and indexes from before the run, safe ones included.
+    pub ddl_on_existing_tables: u64,
     /// Loops without a parent query, including those that turned out to be part of an N+1 chain:
     /// the report removes them.
     pub possible_loops: Vec<PossibleLoop>,
     /// Distinct findings seen, including any beyond [`MAX_FINDINGS`] that are not listed.
     pub unbounded_selects_total: u64,
     pub unsafe_ddl_total: u64,
+    /// Those of `unsafe_ddl_total` that are about the wait for a lock, not about the lock itself.
+    pub ddl_without_lock_timeout: u64,
     pub possible_loops_total: u64,
 }
 
 impl SafetyFindings {
+    /// The migration check let every risky statement through because all tables were new, and saw no
+    /// change to an older one. Typical of a fresh CI database that is migrated from scratch.
+    pub fn all_ddl_exempt(&self) -> bool {
+        self.ddl_on_new_tables > 0 && self.ddl_on_existing_tables == 0 && self.unsafe_ddl_total == 0
+    }
+
     /// One sentence per category whose list was cut short.
     pub fn truncation_notices(&self) -> Vec<String> {
         [
@@ -247,6 +351,16 @@ struct RunRelations {
     /// Names that belonged to a relation from before the run. The application may be using them, so
     /// a new table that takes one over is treated like the old one.
     replaced: HashSet<TableName>,
+    /// By table and name: which columns a constraint proves to be `NOT NULL`.
+    constraints: HashMap<(TableName, String), Constraint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Constraint {
+    /// `None` if it is from before the run, so what it says is not known.
+    not_null: Option<Vec<String>>,
+    /// PostgreSQL can rely on it.
+    validated: bool,
 }
 
 impl RunRelations {
@@ -266,8 +380,23 @@ impl RunRelations {
                 if !self.created.remove(name) {
                     self.replaced.insert(name.clone());
                 }
+                self.constraints.retain(|(table, _), _| table != name);
             }
+            Change::AddConstraint { table, name, constraint } => {
+                self.constraints.insert((table.clone(), name.clone()), constraint.clone());
+            }
+            Change::ValidateConstraint { table, name } => {
+                self.constraints
+                    .entry((table.clone(), name.clone()))
+                    .or_insert(Constraint { not_null: None, validated: true })
+                    .validated = true;
+            }
+            Change::DropConstraint { table, name } => {
+                self.constraints.remove(&(table.clone(), name.clone()));
+            }
+            Change::ForgetConstraints(table) => self.constraints.retain(|(t, _), _| t != table),
             Change::Rename { from, to } => {
+                self.constraints.retain(|(table, _), _| table != from && table != to);
                 if !self.created.remove(from) {
                     self.replaced.insert(from.clone());
                     self.created.remove(to);
@@ -286,6 +415,11 @@ enum Change {
     CreateIndex { index: TableName, table: TableName },
     Drop(TableName),
     Rename { from: TableName, to: TableName },
+    AddConstraint { table: TableName, name: String, constraint: Constraint },
+    ValidateConstraint { table: TableName, name: String },
+    DropConstraint { table: TableName, name: String },
+    /// A column or constraint got another name.
+    ForgetConstraints(TableName),
 }
 
 impl SafetyLog {
@@ -296,10 +430,11 @@ impl SafetyLog {
         })
     }
 
-    /// `None` when all checks are off, so nothing is attached at all.
-    pub fn observer(self: &Arc<Self>) -> Option<Box<dyn WireObserver>> {
+    /// `None` when all checks are off, so nothing is attached at all. `startup` are the parameters the
+    /// client logged in with.
+    pub fn observer(self: &Arc<Self>, startup: &[(String, String)]) -> Option<Box<dyn WireObserver>> {
         (self.policy.max_unbounded_rows > 0 || self.policy.block_unsafe_ddl || self.policy.find_loops)
-            .then(|| Box::new(SafetyInspector::new(self.clone())) as Box<dyn WireObserver>)
+            .then(|| Box::new(SafetyInspector::new(self.clone(), startup)) as Box<dyn WireObserver>)
     }
 
     /// Findings so far: largest result sets first, DDL in execution order.
@@ -311,6 +446,11 @@ impl SafetyLog {
                 let mut findings = SafetyFindings {
                     unbounded_selects_total: s.select_index.len() as u64,
                     unsafe_ddl_total: s.ddl_seen.len() as u64,
+                    ddl_without_lock_timeout: s
+                        .ddl_seen
+                        .iter()
+                        .filter(|(rule, _)| *rule == DdlRule::DdlWithoutLockTimeout)
+                        .count() as u64,
                     possible_loops_total: s.loop_index.len() as u64,
                     ..s.findings.clone()
                 };
@@ -426,6 +566,12 @@ impl SafetyLog {
     fn record_ddl_on_new_table(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.findings.ddl_on_new_tables += 1;
+        }
+    }
+
+    fn record_ddl_on_existing_table(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.findings.ddl_on_existing_tables += 1;
         }
     }
 
@@ -835,6 +981,29 @@ enum Effect {
     RollbackTo(String),
     /// First schema on the new `search_path`, or `None` if it cannot be read from the statement.
     SearchPath(Option<String>),
+    /// `RESET ALL` or `DISCARD ALL`: every setting is back to what it was at login.
+    ResetAll,
+    LockTimeout { local: bool, to: LockTimeout },
+    /// `ALTER TABLE` actions on constraints, which can prove a column to be `NOT NULL`.
+    Constraints(Vec<ConstraintChange>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockTimeout {
+    /// Whether it limits the wait: `0` means no limit.
+    Set(bool),
+    /// What it was at login.
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConstraintChange {
+    /// The name is `None` if PostgreSQL chooses it.
+    Add { name: Option<String>, not_null: Vec<String>, validated: bool },
+    Validate(String),
+    Drop(String),
+    /// `RENAME COLUMN` or `RENAME CONSTRAINT`.
+    Rename,
 }
 
 impl From<Effect> for Ddl {
@@ -850,9 +1019,36 @@ impl From<Effect> for Ddl {
 struct Ddl {
     rules: Vec<DdlRule>,
     table: Option<TableName>,
+    /// `VACUUM FULL a, b` names more than one.
+    more_tables: Vec<TableName>,
+    /// Indexes the statement drops or rebuilds. It does not name their table.
+    indexes: Vec<TableName>,
     effect: Option<Effect>,
     /// `IF [NOT] EXISTS` can turn the whole statement into a no-op, announced by a notice.
     skippable: bool,
+    /// Columns that get `SET NOT NULL`.
+    not_null: Vec<String>,
+    /// Number of `ADD COLUMN IF NOT EXISTS` actions, and the rules that only they match.
+    optional_columns: usize,
+    optional_rules: Vec<DdlRule>,
+    /// `REINDEX` and `VACUUM` rebuild what is there. The schema stays as it is.
+    maintenance: bool,
+}
+
+impl Ddl {
+    /// Changes what is there, unlike a savepoint or a setting.
+    fn is_schema_change(&self) -> bool {
+        self.table.is_some() || !self.indexes.is_empty() || matches!(self.effect, Some(Effect::Drop(_)))
+    }
+
+    /// Tests are often separated by a rollback or by DDL, and a loop does not span two of them.
+    fn ends_loops(&self) -> bool {
+        !self.maintenance
+            && !matches!(
+                self.effect,
+                Some(Effect::Savepoint(_) | Effect::Release(_) | Effect::LockTimeout { .. })
+            )
+    }
 }
 
 fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
@@ -875,6 +1071,7 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
                 table: c.table(),
                 effect: index.map(Effect::CreateIndex),
                 skippable,
+                ..Ddl::default()
             });
         }
         if c.eat("database") {
@@ -900,15 +1097,18 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
     }
     if c.eat_all(&["drop", "index"]) {
         let concurrently = c.eat("concurrently");
+        let skippable = c.eat_all(&["if", "exists"]);
+        let indexes = c.tables();
         return Some(Ddl {
             rules: if concurrently {
                 vec![]
             } else {
                 vec![DdlRule::DropIndexWithoutConcurrently]
             },
-            skippable: c.eat_all(&["if", "exists"]),
-            effect: Some(Effect::Drop(c.tables())),
-            table: None,
+            skippable,
+            effect: Some(Effect::Drop(indexes.clone())),
+            indexes,
+            ..Ddl::default()
         });
     }
     if c.eat_all(&["drop", "table"]) || c.eat_all(&["drop", "materialized", "view"]) {
@@ -930,23 +1130,86 @@ fn classify_ddl(tokens: &[Token]) -> Option<Ddl> {
         c.eat_all(&["if", "exists"]);
         c.eat("only");
         let table = c.table();
-        let effect = c.renames_to().map(Effect::RenameTo);
-        let mut rules: Vec<DdlRule> = Vec::new();
-        for action in split_actions(c.rest) {
-            if let Some(rule) = alter_action_rule(&action) {
-                if !rules.contains(&rule) {
-                    rules.push(rule);
-                }
-            }
-        }
-        return Some(Ddl {
-            rules,
+        let mut ddl = Ddl {
+            effect: c.renames_to().map(Effect::RenameTo),
             table,
-            effect,
-            skippable: false,
-        });
+            ..Ddl::default()
+        };
+        let mut constraints = Vec::new();
+        for action in split_actions(c.rest) {
+            let found = alter_action_rules(action);
+            let optional = adds_column_if_not_exists(action);
+            ddl.optional_columns += usize::from(optional);
+            let list = if optional { &mut ddl.optional_rules } else { &mut ddl.rules };
+            list.extend(found.into_iter().filter(|rule| !list.contains(rule)).collect::<Vec<_>>());
+            ddl.not_null.extend(set_not_null_column(action));
+            constraints.extend(constraint_change(action));
+        }
+        ddl.optional_rules.retain(|rule| !ddl.rules.contains(rule));
+        if ddl.effect.is_none() && !constraints.is_empty() {
+            ddl.effect = Some(Effect::Constraints(constraints));
+        }
+        return Some(ddl);
+    }
+    if c.eat("reindex") {
+        return classify_reindex(c);
+    }
+    if c.eat("vacuum") {
+        return classify_vacuum(c);
     }
     classify_session_control(c).map(Ddl::from)
+}
+
+/// Reads `(option [value], ...)` and returns whether `name` is among them and not turned off.
+fn has_option(c: &mut Cursor, name: &str) -> bool {
+    if c.rest.first() != Some(&Token::Punct('(')) {
+        return false;
+    }
+    let end = c.rest.iter().position(|t| *t == Token::Punct(')')).unwrap_or(c.rest.len());
+    let on = c.rest[1..end.max(1)].split(|t| *t == Token::Punct(',')).any(|option| {
+        option.first().is_some_and(|t| t.is(name)) && !option.get(1).is_some_and(|v| v.is("false") || v.is("off"))
+    });
+    c.rest = &c.rest[(end + 1).min(c.rest.len())..];
+    on
+}
+
+fn classify_reindex(mut c: Cursor) -> Option<Ddl> {
+    let mut concurrently = has_option(&mut c, "concurrently");
+    let mut ddl = Ddl { maintenance: true, ..Ddl::default() };
+    // `REINDEX SYSTEM` is about the catalogs.
+    let kind = ["index", "table", "schema", "database"].into_iter().find(|kind| c.eat(kind))?;
+    concurrently |= c.eat("concurrently");
+    match kind {
+        "index" => ddl.indexes.extend(c.table()),
+        "table" => ddl.table = c.table(),
+        _ => {}
+    }
+    if !concurrently {
+        ddl.rules.push(DdlRule::ReindexWithoutConcurrently);
+    }
+    Some(ddl)
+}
+
+/// `None` for a plain `VACUUM`, which blocks nobody.
+fn classify_vacuum(mut c: Cursor) -> Option<Ddl> {
+    if !has_option(&mut c, "full") && !c.eat("full") {
+        return None;
+    }
+    while ["freeze", "verbose", "analyze", "analyse"].into_iter().any(|option| c.eat(option)) {}
+    let mut tables = Vec::new();
+    for part in split_actions(c.rest) {
+        let mut part = Cursor { rest: part };
+        part.eat("only");
+        tables.extend(part.table());
+    }
+    let mut tables = tables.into_iter();
+    Some(Ddl {
+        rules: vec![DdlRule::VacuumFull],
+        table: tables.next(),
+        more_tables: tables.collect(),
+        maintenance: true,
+        ..Ddl::default()
+    })
 }
 
 /// What a statement locks in `ACCESS EXCLUSIVE` mode until its transaction ends.
@@ -968,7 +1231,7 @@ fn classify_locks(tokens: &[Token]) -> ExclusiveLocks {
             return locks;
         };
         // The strongest lock that one of the actions needs is taken for all of them.
-        if !split_actions(c.rest).iter().all(|a| takes_weaker_lock(a)) {
+        if !split_actions(c.rest).iter().all(|a| takes_weaker_lock(&top_level(a))) {
             locks.tables.push(table);
         }
         if c.eat_all(&["attach", "partition"]) || c.eat_all(&["detach", "partition"]) {
@@ -1021,7 +1284,111 @@ fn takes_weaker_lock(action: &[&Token]) -> bool {
         || (word(0, "attach") && word(1, "partition"))
 }
 
+/// What a statement has to wait for before it can start: a `SHARE` lock or a stronger one, which
+/// makes at least every write to the table wait behind it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WaitsFor {
+    tables: Vec<TableName>,
+    indexes: Vec<TableName>,
+    /// All tables of a schema or database.
+    everything: bool,
+}
+
+/// Only DDL: `TRUNCATE` and `LOCK TABLE` are up to the application. The locks are the ones that
+/// `tests/ci_gate_lock_test.py` sees on a real server.
+fn classify_waits(tokens: &[Token]) -> Option<WaitsFor> {
+    let mut c = Cursor { rest: tokens };
+    let mut waits = WaitsFor::default();
+    if c.eat_all(&["alter", "table"]) {
+        c.eat_all(&["if", "exists"]);
+        c.eat("only");
+        let table = c.table()?;
+        let mut blocks = false;
+        for action in split_actions(c.rest) {
+            let flat = top_level(action);
+            let word = |i: usize, k: &str| flat.get(i).is_some_and(|t| t.is(k));
+            let partition = word(1, "partition") && (word(0, "attach") || word(0, "detach"));
+            let online = partition && flat.last().is_some_and(|t| t.is("concurrently") || t.is("finalize"));
+            if partition && !online {
+                let mut rest = Cursor { rest: &action[2..] };
+                waits.tables.extend(rest.table());
+            }
+            // Adding a foreign key and switching triggers let reads continue, but not writes.
+            let stops_writes = word(0, "add") || word(0, "enable") || word(0, "disable");
+            blocks |= !online && (stops_writes || !takes_weaker_lock(&flat));
+        }
+        waits.tables.extend(referenced_tables(c.rest));
+        if blocks {
+            waits.tables.push(table);
+        }
+    } else if c.eat("create") {
+        c.eat_all(&["or", "replace"]);
+        c.eat("constraint");
+        if c.eat("trigger") || c.eat("policy") {
+            waits.tables.extend(table_after(c.rest, "on"));
+        } else if c.eat("rule") {
+            waits.tables.extend(table_after(c.rest, "to"));
+        } else {
+            let _ = c.eat("unlogged") || c.eat("unique");
+            if c.eat("table") {
+                c.eat_all(&["if", "not", "exists"]);
+                let own = c.table()?;
+                if c.eat_all(&["partition", "of"]) {
+                    waits.tables.extend(c.table());
+                }
+                waits.tables.extend(referenced_tables(c.rest));
+                waits.tables.retain(|t| !t.same_as(&own));
+            } else if c.eat("index") && !c.eat("concurrently") {
+                waits.tables.extend(table_after(c.rest, "on"));
+            }
+        }
+    } else if c.eat("drop") {
+        if c.eat("index") {
+            if !c.eat("concurrently") {
+                c.eat_all(&["if", "exists"]);
+                waits.indexes = c.tables();
+            }
+        } else if c.eat("table") || c.eat_all(&["materialized", "view"]) {
+            c.eat_all(&["if", "exists"]);
+            waits.tables = c.tables();
+        } else if c.eat("trigger") || c.eat("policy") || c.eat("rule") {
+            waits.tables.extend(table_after(c.rest, "on"));
+        }
+    } else if c.eat("alter") {
+        if c.eat("trigger") || c.eat("policy") || c.eat("rule") {
+            waits.tables.extend(table_after(c.rest, "on"));
+        }
+    } else if c.eat("reindex") {
+        let ddl = classify_reindex(c)?;
+        if !ddl.rules.is_empty() {
+            waits.everything = ddl.table.is_none() && ddl.indexes.is_empty();
+            waits.tables.extend(ddl.table);
+            waits.indexes = ddl.indexes;
+        }
+    } else if c.eat("vacuum") {
+        let ddl = classify_vacuum(c)?;
+        waits.everything = ddl.table.is_none();
+        waits.tables = ddl.table.into_iter().chain(ddl.more_tables).collect();
+    }
+    (waits != WaitsFor::default()).then_some(waits)
+}
+
+/// The table named after the first `keyword` outside parentheses.
+fn table_after(tokens: &[Token], keyword: &str) -> Option<TableName> {
+    let at = tokens.iter().position(|t| t.is(keyword))?;
+    let mut c = Cursor { rest: &tokens[at + 1..] };
+    c.eat("only");
+    c.table()
+}
+
+fn referenced_tables(tokens: &[Token]) -> impl Iterator<Item = TableName> {
+    tokens.iter().enumerate().filter(|(_, t)| t.is("references")).filter_map(|(at, _)| {
+        Cursor { rest: &tokens[at + 1..] }.table()
+    })
+}
+
 /// Statements that decide whether earlier changes last, and which schema a bare name means.
+/// `lock_timeout` is handled in [`classify_lock_timeout`], which needs the value.
 fn classify_session_control(mut c: Cursor) -> Option<Effect> {
     if c.eat("savepoint") {
         return c.name().map(Effect::Savepoint);
@@ -1039,8 +1406,10 @@ fn classify_session_control(mut c: Cursor) -> Option<Effect> {
         return c.name().map(Effect::RollbackTo);
     }
     if c.eat("reset") || c.eat("discard") {
-        return (c.eat("all") || c.eat("search_path"))
-            .then(|| Effect::SearchPath(Some(DEFAULT_SCHEMA.to_owned())));
+        if c.eat("all") {
+            return Some(Effect::ResetAll);
+        }
+        return c.eat("search_path").then(|| Effect::SearchPath(Some(DEFAULT_SCHEMA.to_owned())));
     }
     if c.eat("set") {
         // `SET LOCAL` ends with the transaction, so names are not resolved after it.
@@ -1067,38 +1436,278 @@ fn sets_path_by_function(sql: &str, tokens: &[Token]) -> bool {
     tokens.iter().any(|t| t.is("set_config")) && sql.contains("search_path")
 }
 
-/// `ALTER TABLE` actions: the comma-separated parts outside parentheses, without the nested tokens.
-fn split_actions(tokens: &[Token]) -> Vec<Vec<&Token>> {
-    top_level(tokens)
-        .split(|t| **t == Token::Punct(','))
-        .map(<[&Token]>::to_vec)
+/// `SET [SESSION | LOCAL] lock_timeout = ...` and `RESET lock_timeout`.
+fn classify_lock_timeout(sql: &str, tokens: &[Token]) -> Option<Effect> {
+    let mut c = Cursor { rest: tokens };
+    if c.eat_all(&["reset", "lock_timeout"]) {
+        return Some(Effect::LockTimeout { local: false, to: LockTimeout::Default });
+    }
+    if !c.eat("set") {
+        return None;
+    }
+    let local = c.eat("local");
+    c.eat("session");
+    if !c.eat("lock_timeout") {
+        return None;
+    }
+    let to = if c.rest.get(1).is_some_and(|t| t.is("default")) {
+        LockTimeout::Default
+    } else {
+        // The tokens do not have the value.
+        let at = sql.to_ascii_lowercase().find("lock_timeout")? + "lock_timeout".len();
+        let value = sql[at..].trim_start();
+        let value = value.strip_prefix('=').or_else(|| value.get(2..)).unwrap_or_default();
+        LockTimeout::Set(is_limit(value))
+    };
+    Some(Effect::LockTimeout { local, to })
+}
+
+/// Whether a `lock_timeout` such as `5000`, `'5s'` or `'0'` limits the wait.
+fn is_limit(value: &str) -> bool {
+    let value = value.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '+'));
+    let digits = value.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(value.len());
+    value[..digits].parse::<f64>().is_ok_and(|n| n > 0.0)
+}
+
+/// `lock_timeout` from the login: as a parameter of its own, or in `options` (`-c lock_timeout=5s`,
+/// which is also how `PGOPTIONS` arrives).
+fn startup_lock_timeout(params: &[(String, String)]) -> bool {
+    let mut limited = false;
+    for (key, value) in params {
+        if key.eq_ignore_ascii_case("lock_timeout") {
+            limited = is_limit(value);
+        } else if key == "options" {
+            for word in value.split_whitespace() {
+                let word = word.strip_prefix("-c").or_else(|| word.strip_prefix("--")).unwrap_or(word);
+                if let Some((name, value)) = word.split_once('=')
+                    && name.replace('-', "_").eq_ignore_ascii_case("lock_timeout")
+                {
+                    limited = is_limit(value);
+                }
+            }
+        }
+    }
+    limited
+}
+
+/// `ALTER TABLE` actions: the comma-separated parts outside parentheses.
+fn split_actions(tokens: &[Token]) -> Vec<&[Token]> {
+    let mut depth = 0usize;
+    tokens
+        .split(|t| {
+            match t {
+                Token::Punct('(') => depth += 1,
+                Token::Punct(')') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && *t == Token::Punct(',')
+        })
         .collect()
 }
 
-fn alter_action_rule(action: &[&Token]) -> Option<DdlRule> {
-    let word = |i: usize, k: &str| action.get(i).is_some_and(|t| t.is(k));
-    if word(0, "add") {
+/// Functions that give every row a value of its own. PostgreSQL evaluates any other default once and
+/// adds the column without touching the rows. A function that the application defined itself is not
+/// known to be volatile, so it is not in this list.
+const VOLATILE_FUNCTIONS: [&str; 16] = [
+    "random",
+    "random_normal",
+    "clock_timestamp",
+    "timeofday",
+    "gen_random_uuid",
+    "uuidv4",
+    "uuidv7",
+    "uuid_generate_v1",
+    "uuid_generate_v1mc",
+    "uuid_generate_v4",
+    "gen_random_bytes",
+    "gen_salt",
+    "nextval",
+    "currval",
+    "lastval",
+    "setval",
+];
+
+/// The default is `nextval(...)`, whether it is written or not.
+const SERIAL_TYPES: [&str; 6] = ["serial", "bigserial", "smallserial", "serial2", "serial4", "serial8"];
+
+/// The definition in `ADD [COLUMN] [IF NOT EXISTS] name type ...`, from the type on.
+fn added_column(action: &[Token]) -> Option<&[Token]> {
+    let mut c = Cursor { rest: action };
+    if !c.eat("add") {
+        return None;
+    }
+    // Without `COLUMN`, these start a table constraint. They are reserved, so no column has such a name.
+    if !c.eat("column")
+        && ["constraint", "foreign", "check", "unique", "primary", "not"].into_iter().any(|k| c.eat(k))
+    {
+        return None;
+    }
+    c.eat_all(&["if", "not", "exists"]);
+    c.name()?;
+    Some(c.rest)
+}
+
+fn adds_column_if_not_exists(action: &[Token]) -> bool {
+    let mut c = Cursor { rest: action };
+    let adds = c.eat("add");
+    c.eat("column");
+    adds && c.eat_all(&["if", "not", "exists"])
+}
+
+/// Whether the `DEFAULT` of an added column calls a volatile function.
+fn has_volatile_default(definition: &[Token]) -> bool {
+    if definition.first().is_some_and(|t| SERIAL_TYPES.iter().any(|serial| t.is(serial))) {
+        return true;
+    }
+    let mut depth = 0usize;
+    let mut in_default = false;
+    for (i, token) in definition.iter().enumerate() {
+        match token {
+            Token::Punct('(') => depth += 1,
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            // `GENERATED BY DEFAULT AS IDENTITY` or `GENERATED ALWAYS AS IDENTITY`.
+            Token::Word(w) if depth == 0 && w == "identity" => return true,
+            Token::Word(w) if depth == 0 && w == "default" => in_default = true,
+            // The next constraint of the column.
+            Token::Word(w)
+                if depth == 0
+                    && ["constraint", "not", "null", "check", "unique", "primary", "references", "generated", "collate"]
+                        .contains(&w.as_str()) =>
+            {
+                in_default = false;
+            }
+            _ => {}
+        }
+        if in_default
+            && definition.get(i + 1) == Some(&Token::Punct('('))
+            && token.name().is_some_and(|name| VOLATILE_FUNCTIONS.contains(&name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The column in `ALTER [COLUMN] name SET NOT NULL`.
+fn set_not_null_column(action: &[Token]) -> Option<String> {
+    let mut c = Cursor { rest: action };
+    if !c.eat("alter") {
+        return None;
+    }
+    c.eat("column");
+    let column = c.name()?;
+    c.eat_all(&["set", "not", "null"]).then_some(column)
+}
+
+fn alter_action_rules(action: &[Token]) -> Vec<DdlRule> {
+    let mut rules = Vec::new();
+    let flat = top_level(action);
+    let word = |i: usize, k: &str| flat.get(i).is_some_and(|t| t.is(k));
+    if let Some(definition) = added_column(action) {
+        let flat = top_level(definition);
+        if flat.iter().any(|t| t.is("references")) {
+            rules.push(DdlRule::AddColumnWithForeignKey);
+        }
+        if flat.iter().any(|t| t.is("unique")) || flat.windows(2).any(|w| w[0].is("primary") && w[1].is("key")) {
+            rules.push(DdlRule::UniqueOrPrimaryKeyWithoutUsingIndex);
+        }
+        if has_volatile_default(definition) {
+            rules.push(DdlRule::AddColumnWithVolatileDefault);
+        }
+    } else if word(0, "add") {
         // `ADD CONSTRAINT name FOREIGN KEY ...` or the unnamed `ADD FOREIGN KEY ...`.
         let at = if word(1, "constraint") { 3 } else { 1 };
-        let not_valid = action
-            .windows(2)
-            .any(|w| w[0].is("not") && w[1].is("valid"));
-        if not_valid {
-            return None;
+        let not_valid = flat.windows(2).any(|w| w[0].is("not") && w[1].is("valid"));
+        if word(at, "foreign") && word(at + 1, "key") && !not_valid {
+            rules.push(DdlRule::ForeignKeyWithoutNotValid);
+        } else if word(at, "check") && !not_valid {
+            rules.push(DdlRule::CheckWithoutNotValid);
+        } else if word(at, "not") && word(at + 1, "null") && !not_valid {
+            // PostgreSQL 18: the same check of every row as `SET NOT NULL`.
+            rules.push(DdlRule::SetNotNull);
+        } else if word(at, "unique") || (word(at, "primary") && word(at + 1, "key")) {
+            // With a list of columns, `USING INDEX TABLESPACE` only says where the new index goes.
+            let after = at + if word(at, "unique") { 1 } else { 2 };
+            let attaches = action.get(after).is_some_and(|t| t.is("using"));
+            if !attaches {
+                rules.push(DdlRule::UniqueOrPrimaryKeyWithoutUsingIndex);
+            }
         }
-        if word(at, "foreign") && word(at + 1, "key") {
-            return Some(DdlRule::ForeignKeyWithoutNotValid);
-        }
-        return word(at, "check").then_some(DdlRule::CheckWithoutNotValid);
-    }
-    if word(0, "alter") {
+    } else if set_not_null_column(action).is_some() {
+        rules.push(DdlRule::SetNotNull);
+    } else if word(0, "alter") {
         // `ALTER [COLUMN] name [SET DATA] TYPE ...`
         let at = if word(1, "column") { 3 } else { 2 };
-        let is_type = word(at, "type")
-            || (word(at, "set") && word(at + 1, "data") && word(at + 2, "type"));
-        return is_type.then_some(DdlRule::AlterColumnType);
+        if word(at, "type") || (word(at, "set") && word(at + 1, "data") && word(at + 2, "type")) {
+            rules.push(DdlRule::AlterColumnType);
+        }
+    } else if word(0, "detach") && word(1, "partition") {
+        let online = flat.len() > 3 && flat.last().is_some_and(|t| t.is("concurrently") || t.is("finalize"));
+        if !online {
+            rules.push(DdlRule::DetachPartitionWithoutConcurrently);
+        }
     }
-    None
+    rules
+}
+
+/// What an `ALTER TABLE` action does to the constraints of the table.
+fn constraint_change(action: &[Token]) -> Option<ConstraintChange> {
+    let mut c = Cursor { rest: action };
+    if c.eat_all(&["validate", "constraint"]) {
+        return c.name().map(ConstraintChange::Validate);
+    }
+    if c.eat_all(&["drop", "constraint"]) {
+        c.eat_all(&["if", "exists"]);
+        return c.name().map(ConstraintChange::Drop);
+    }
+    if c.eat("rename") {
+        return (!c.eat("to")).then_some(ConstraintChange::Rename);
+    }
+    if !c.eat("add") {
+        return None;
+    }
+    let name = if c.eat("constraint") { Some(c.name()?) } else { None };
+    let not_null = if c.eat("check") {
+        columns_checked_not_null(c.rest)
+    } else if c.eat_all(&["not", "null"]) {
+        // PostgreSQL 18 has `NOT NULL` constraints with a name.
+        c.name().into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    // Without a name, a foreign key or an added column is not worth following.
+    let validated = !action.windows(2).any(|w| w[0].is("not") && w[1].is("valid"));
+    (name.is_some() || !not_null.is_empty()).then_some(ConstraintChange::Add { name, not_null, validated })
+}
+
+/// The columns that `(a IS NOT NULL AND ...)` proves to be set. `tokens` starts at the parenthesis.
+fn columns_checked_not_null(tokens: &[Token]) -> Vec<String> {
+    let mut depth = 0usize;
+    let end = tokens.iter().position(|t| {
+        match t {
+            Token::Punct('(') => depth += 1,
+            Token::Punct(')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0
+    });
+    let condition = &tokens[..end.map_or(0, |end| end + 1)];
+    // `a IS NOT NULL OR ...` proves nothing, and `BETWEEN x AND y` has an `AND` that joins no conditions.
+    if ["or", "between", "case"].into_iter().any(|k| condition.iter().any(|t| t.is(k))) {
+        return Vec::new();
+    }
+    condition
+        .split(|t| t.is("and"))
+        .filter_map(|part| {
+            let part: Vec<&Token> = part.iter().filter(|t| !matches!(t, Token::Punct('(' | ')'))).collect();
+            match part.as_slice() {
+                [column, is, not, null] if is.is("is") && not.is("not") && null.is("null") => column.name(),
+                [column, notnull] if notnull.is("notnull") => column.name(),
+                _ => None,
+            }
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 #[derive(Debug)]
@@ -1113,6 +1722,7 @@ struct Statement {
     origin: Option<Arc<Origin>>,
     ddl: Option<Ddl>,
     locks: ExclusiveLocks,
+    waits: Option<WaitsFor>,
 }
 
 fn classify(sql: &str, find_loops: bool) -> Vec<Arc<Statement>> {
@@ -1135,10 +1745,11 @@ fn classify(sql: &str, find_loops: bool) -> Vec<Arc<Statement>> {
                 unbounded_select,
                 origin: (unbounded_select || loop_shape.is_some()).then(|| split_comments(commented)?.1).flatten(),
                 loop_shape,
-                ddl: classify_ddl(&tokens).or_else(|| {
-                    sets_path_by_function(text, &tokens).then(|| Effect::SearchPath(None).into())
-                }),
+                ddl: classify_ddl(&tokens)
+                    .or_else(|| classify_lock_timeout(text, &tokens).map(Ddl::from))
+                    .or_else(|| sets_path_by_function(text, &tokens).then(|| Effect::SearchPath(None).into())),
                 locks: classify_locks(&tokens),
+                waits: classify_waits(&tokens),
             })
         })
         .collect()
@@ -1239,6 +1850,22 @@ struct Savepoint {
     name: String,
     changes: usize,
     locks: Vec<Lock>,
+    lock_timeout: LockTimeoutState,
+}
+
+/// Whether `lock_timeout` limits how long a statement waits.
+#[derive(Debug, Clone, Copy)]
+struct LockTimeoutState {
+    /// For the next statement: `SET LOCAL` counts until the transaction ends.
+    now: bool,
+    /// For the session, if the transaction commits.
+    session: bool,
+}
+
+impl From<bool> for LockTimeoutState {
+    fn from(limited: bool) -> Self {
+        Self { now: limited, session: limited }
+    }
 }
 
 struct SafetyInspector {
@@ -1252,9 +1879,14 @@ struct SafetyInspector {
     rows: u64,
     /// The server announced that the current `IF [NOT] EXISTS` statement did nothing.
     skipped: bool,
-    /// The server announced that a table or index of the current `... IF EXISTS` statement does not
-    /// exist. With several names, it is not known which, so no lock is claimed.
-    absent: bool,
+    /// How many tables or indexes of the current `... IF EXISTS` statement do not exist, as the server
+    /// announced. With several names, it is not known which, so no lock is claimed.
+    absent: usize,
+    /// Columns that the current `ADD COLUMN IF NOT EXISTS` statement did not add.
+    columns_skipped: usize,
+    /// Columns for which the server announced that a constraint already proves `NOT NULL`. It only
+    /// does so with `client_min_messages = debug1`.
+    columns_proven: usize,
     /// `ACCESS EXCLUSIVE` locks of the open transaction on tables from before the run.
     locks: Vec<Lock>,
     /// Tables created in the open transaction: no other session can see or wait on them.
@@ -1268,12 +1900,18 @@ struct SafetyInspector {
     /// Schema that unqualified names refer to, or `None` when that is not known.
     search_path: Option<String>,
     path_changed: bool,
+    lock_timeout: LockTimeoutState,
+    /// What a rollback goes back to.
+    committed_lock_timeout: bool,
+    /// What `RESET` goes back to.
+    startup_lock_timeout: bool,
     /// A statement failed since the last synchronization point.
     failed: bool,
 }
 
 impl SafetyInspector {
-    fn new(log: Arc<SafetyLog>) -> Self {
+    fn new(log: Arc<SafetyLog>, startup: &[(String, String)]) -> Self {
+        let lock_timeout = startup_lock_timeout(startup);
         Self {
             log,
             from_client: FrameReader::default(),
@@ -1284,7 +1922,9 @@ impl SafetyInspector {
             pending: VecDeque::new(),
             rows: 0,
             skipped: false,
-            absent: false,
+            absent: 0,
+            columns_skipped: 0,
+            columns_proven: 0,
             locks: Vec::new(),
             new_tables: Vec::new(),
             temp_tables: Vec::new(),
@@ -1293,6 +1933,9 @@ impl SafetyInspector {
             relations: RunRelations::default(),
             search_path: Some(DEFAULT_SCHEMA.to_owned()),
             path_changed: false,
+            lock_timeout: lock_timeout.into(),
+            committed_lock_timeout: lock_timeout,
+            startup_lock_timeout: lock_timeout,
             failed: false,
         }
     }
@@ -1308,6 +1951,8 @@ impl SafetyInspector {
         self.savepoints.clear();
         self.locks.clear();
         self.path_changed = false;
+        self.committed_lock_timeout = self.lock_timeout.session;
+        self.lock_timeout = self.committed_lock_timeout.into();
     }
 
     fn end_loops(&mut self) {
@@ -1323,6 +1968,15 @@ impl SafetyInspector {
         if std::mem::take(&mut self.path_changed) {
             self.search_path = None;
         }
+        self.lock_timeout = self.committed_lock_timeout.into();
+    }
+
+    /// The statement is over, and with it what the server announced about it.
+    fn forget_notices(&mut self) {
+        self.skipped = false;
+        self.absent = 0;
+        self.columns_skipped = 0;
+        self.columns_proven = 0;
     }
 
     fn resolve(&self, name: &TableName) -> Option<TableName> {
@@ -1333,8 +1987,8 @@ impl SafetyInspector {
         })
     }
 
-    /// Whether every one of `names` was created during this run.
-    fn created_in_run(&self, names: &[TableName]) -> bool {
+    /// What the run has done so far, as this connection sees it.
+    fn run_relations(&self) -> RunRelations {
         let mut relations = self
             .log
             .shared_relations()
@@ -1342,6 +1996,12 @@ impl SafetyInspector {
         for change in &self.changes {
             relations.apply(change);
         }
+        relations
+    }
+
+    /// Whether every one of `names` was created during this run.
+    fn created_in_run(&self, names: &[TableName]) -> bool {
+        let relations = self.run_relations();
         !names.is_empty()
             && names
                 .iter()
@@ -1357,9 +2017,62 @@ impl SafetyInspector {
             || self.created_in_run(std::slice::from_ref(table))
     }
 
+    /// Whether only tables created during this run are affected.
+    fn only_new(&self, ddl: &Ddl) -> bool {
+        if !ddl.indexes.is_empty() {
+            return self.created_in_run(&ddl.indexes);
+        }
+        match (&ddl.table, &ddl.effect) {
+            (Some(table), _) => self.is_new(table) && ddl.more_tables.iter().all(|t| self.is_new(t)),
+            (None, Some(Effect::Drop(names))) => !names.is_empty() && names.iter().all(|t| self.is_new(t)),
+            _ => false,
+        }
+    }
+
+    /// Whether constraints that this run validated cover every column, so that `SET NOT NULL` does not
+    /// read the table. One from before the run gets the benefit of the doubt: adding the `CHECK` in one
+    /// deployment and validating it in the next is the usual way to do this.
+    fn proven_not_null(&self, ddl: &Ddl) -> bool {
+        if ddl.not_null.is_empty() {
+            return false;
+        }
+        if self.columns_proven >= ddl.not_null.len() {
+            return true;
+        }
+        let Some(table) = ddl.table.as_ref().and_then(|t| self.resolve(t)) else {
+            return false;
+        };
+        let constraints = self.run_relations().constraints;
+        ddl.not_null.iter().all(|column| {
+            constraints.iter().any(|((t, _), c)| {
+                *t == table && c.validated && c.not_null.as_ref().is_none_or(|columns| columns.contains(column))
+            })
+        })
+    }
+
+    /// The rules that the statement broke, now that the server has said what it did.
+    fn broken_rules(&self, ddl: &Ddl) -> Vec<DdlRule> {
+        let mut rules = ddl.rules.clone();
+        // Some of several columns may be new, and it is not known which.
+        if self.columns_skipped < ddl.optional_columns {
+            rules.extend(&ddl.optional_rules);
+        }
+        if rules.contains(&DdlRule::SetNotNull) && self.proven_not_null(ddl) {
+            rules.retain(|rule| *rule != DdlRule::SetNotNull);
+        }
+        rules
+    }
+
+    /// Whether the statement had to wait for a lock on something from before the run.
+    fn waited(&self, waits: &WaitsFor) -> bool {
+        waits.everything
+            || waits.tables.iter().any(|t| !self.is_new(t))
+            || waits.indexes.iter().any(|i| !self.created_in_run(std::slice::from_ref(i)))
+    }
+
     /// Remembers what a finished statement keeps locked for the rest of the transaction.
     fn hold(&mut self, locks: &ExclusiveLocks) {
-        if self.absent {
+        if self.absent > 0 {
             return;
         }
         for table in &locks.tables {
@@ -1448,6 +2161,7 @@ impl SafetyInspector {
                 name: name.clone(),
                 changes: self.changes.len(),
                 locks: self.locks.clone(),
+                lock_timeout: self.lock_timeout,
             }),
             Effect::Release(name) => {
                 if let Some(at) = self.savepoints.iter().rposition(|s| s.name == *name) {
@@ -1459,12 +2173,54 @@ impl SafetyInspector {
                     self.changes.truncate(self.savepoints[at].changes);
                     // PostgreSQL releases the locks that were taken after the savepoint.
                     self.locks.clone_from(&self.savepoints[at].locks);
+                    self.lock_timeout = self.savepoints[at].lock_timeout;
                     self.savepoints.truncate(at + 1);
                 }
             }
             Effect::SearchPath(schema) => {
                 self.search_path = schema.clone();
                 self.path_changed = true;
+            }
+            Effect::ResetAll => {
+                self.search_path = Some(DEFAULT_SCHEMA.to_owned());
+                self.path_changed = true;
+                self.lock_timeout = self.startup_lock_timeout.into();
+            }
+            Effect::LockTimeout { local, to } => {
+                let limited = match to {
+                    LockTimeout::Set(limited) => *limited,
+                    LockTimeout::Default => self.startup_lock_timeout,
+                };
+                self.lock_timeout.now = limited;
+                if !local {
+                    self.lock_timeout.session = limited;
+                }
+            }
+            Effect::Constraints(constraints) => {
+                let Some(table) = table else {
+                    return;
+                };
+                // Reading every row is only harmless while the table is not locked. That is over if
+                // the transaction has locked it already, as it has after `ADD CONSTRAINT`.
+                let locked = self.locks.iter().any(|l| l.table.as_ref() == Some(&table));
+                for constraint in constraints {
+                    let table = table.clone();
+                    self.changes.extend(match constraint {
+                        ConstraintChange::Add { name, not_null, validated } => Some(Change::AddConstraint {
+                            // PostgreSQL leaves the column out if there are several.
+                            name: name.clone().unwrap_or_else(|| match not_null.as_slice() {
+                                [column] => format!("{}_{column}_check", table.name),
+                                _ => format!("{}_check", table.name),
+                            }),
+                            table,
+                            constraint: Constraint { not_null: Some(not_null.clone()), validated: *validated },
+                        }),
+                        ConstraintChange::Validate(_) if locked => None,
+                        ConstraintChange::Validate(name) => Some(Change::ValidateConstraint { table, name: name.clone() }),
+                        ConstraintChange::Drop(name) => Some(Change::DropConstraint { table, name: name.clone() }),
+                        ConstraintChange::Rename => Some(Change::ForgetConstraints(table)),
+                    });
+                }
             }
         }
     }
@@ -1559,8 +2315,7 @@ impl SafetyInspector {
                     _ => {}
                 }
                 self.rows = 0;
-                self.skipped = false;
-                self.absent = false;
+                self.forget_notices();
             }
             b'N' => {
                 // duplicate_table (also used for indexes), undefined_object, undefined_table
@@ -1568,10 +2323,15 @@ impl SafetyInspector {
                     .is_some_and(|s| matches!(&s, b"42P07" | b"42704" | b"42P01"));
                 // These have the code of any notice. Unlike the text, the name of the C function
                 // is not translated.
-                self.absent |= matches!(
-                    parse_error_field(payload, b'R'),
-                    Some(b"DropErrorMsgNonExistent" | b"ProcessUtilitySlow")
-                );
+                match parse_error_field(payload, b'R') {
+                    Some(b"DropErrorMsgNonExistent" | b"ProcessUtilitySlow") => self.absent += 1,
+                    Some(b"NotNullImpliedByRelConstraints") => self.columns_proven += 1,
+                    _ => {}
+                }
+                // duplicate_column
+                if parse_error_sqlstate(payload).as_ref() == Some(b"42701") {
+                    self.columns_skipped += 1;
+                }
             }
             b'E' => {
                 // Nothing after a failed statement runs until the next synchronization point.
@@ -1583,8 +2343,7 @@ impl SafetyInspector {
                 }
                 self.failed = true;
                 self.rows = 0;
-                self.skipped = false;
-                self.absent = false;
+                self.forget_notices();
             }
             b'Z' => {
                 while let Some(p) = self.pending.pop_front() {
@@ -1614,7 +2373,7 @@ impl SafetyInspector {
             self.loops.add(shape, stmt.clone(), values, Instant::now(), |stmt, executions| {
                 log.record_loop(&stmt, executions);
             });
-        } else if matches!(&stmt.ddl, Some(ddl) if !matches!(ddl.effect, Some(Effect::Savepoint(_) | Effect::Release(_)))) {
+        } else if stmt.ddl.as_ref().is_some_and(Ddl::ends_loops) {
             self.end_loops();
         }
     }
@@ -1630,30 +2389,46 @@ impl SafetyInspector {
         if !policy.block_unsafe_ddl {
             return;
         }
-        let Some(ddl) = &stmt.ddl else {
-            self.hold(&stmt.locks);
-            return;
-        };
-        if ddl.skippable && self.skipped {
+        if let Some(ddl) = &stmt.ddl
+            && ddl.skippable
+            && self.skipped
+        {
             // `DROP ... IF EXISTS a, b` may still have dropped one of them.
             if matches!(&ddl.effect, Some(Effect::Drop(names)) if names.len() > 1) {
                 self.apply_effect(ddl);
             }
             return;
         }
-        if !ddl.rules.is_empty() {
-            let new = match (&ddl.table, &ddl.effect) {
-                (Some(table), _) => self.is_new(table),
-                (None, Some(Effect::Drop(indexes))) => self.created_in_run(indexes),
-                _ => false,
-            };
-            for &rule in &ddl.rules {
-                if new {
-                    self.log.record_ddl_on_new_table();
-                } else {
-                    let held = self.held_during(rule, ddl.table.as_ref());
-                    self.log.record_ddl(rule, ddl.table.as_ref(), &stmt.sql, &held);
-                }
+        if policy.require_lock_timeout
+            && !self.lock_timeout.now
+            && self.absent == 0
+            && let Some(waits) = &stmt.waits
+            && self.waited(waits)
+        {
+            let table = waits.tables.iter().find(|t| !self.is_new(t));
+            self.log.record_ddl(DdlRule::DdlWithoutLockTimeout, table, &stmt.sql, &HeldLocks::default());
+        }
+        let Some(ddl) = &stmt.ddl else {
+            self.hold(&stmt.locks);
+            return;
+        };
+        let names = match &ddl.effect {
+            Some(Effect::Drop(names)) => names.len(),
+            _ => 1,
+        };
+        if self.absent >= names {
+            return;
+        }
+        let rules = self.broken_rules(ddl);
+        let new = self.only_new(ddl);
+        if new && !rules.is_empty() {
+            self.log.record_ddl_on_new_table();
+        } else if !new && (ddl.is_schema_change() || !rules.is_empty()) {
+            self.log.record_ddl_on_existing_table();
+            let table = ddl.table.iter().chain(&ddl.more_tables).find(|t| !self.is_new(t));
+            for rule in rules {
+                let held = self.held_during(rule, table);
+                self.log.record_ddl(rule, table, &stmt.sql, &held);
             }
         }
         // Before the effect: afterwards, a dropped or renamed table has another meaning.
@@ -1819,6 +2594,84 @@ mod tests {
         }
     }
 
+    /// `tests/ci_gate_ddl_test.py` checks on a real server that each of these reads or rewrites the
+    /// table, or takes the lock it is flagged for, and that the ones below do not.
+    #[test]
+    fn statements_that_stop_an_app_are_recognised() {
+        for (sql, want) in [
+            ("ALTER TABLE t ALTER COLUMN a SET NOT NULL", vec![SetNotNull]),
+            ("alter table only s.t alter \"a\" set not null, alter b set not null", vec![SetNotNull]),
+            // PostgreSQL 18.
+            ("ALTER TABLE t ADD CONSTRAINT n NOT NULL a", vec![SetNotNull]),
+            ("ALTER TABLE t ADD CONSTRAINT u UNIQUE (a)", vec![UniqueOrPrimaryKeyWithoutUsingIndex]),
+            ("ALTER TABLE t ADD UNIQUE NULLS NOT DISTINCT (a, b)", vec![UniqueOrPrimaryKeyWithoutUsingIndex]),
+            ("ALTER TABLE t ADD CONSTRAINT p PRIMARY KEY (a)", vec![UniqueOrPrimaryKeyWithoutUsingIndex]),
+            ("ALTER TABLE t ADD PRIMARY KEY (a) USING INDEX TABLESPACE fast", vec![UniqueOrPrimaryKeyWithoutUsingIndex]),
+            ("ALTER TABLE t ADD COLUMN b int UNIQUE", vec![UniqueOrPrimaryKeyWithoutUsingIndex]),
+            ("ALTER TABLE t ADD COLUMN b int REFERENCES u", vec![AddColumnWithForeignKey]),
+            (
+                "ALTER TABLE \"t\" ADD COLUMN \"u_id\" bigint NULL CONSTRAINT \"fk\" REFERENCES \"u\"(\"id\") DEFERRABLE INITIALLY DEFERRED",
+                vec![AddColumnWithForeignKey],
+            ),
+            ("ALTER TABLE t ADD b uuid DEFAULT gen_random_uuid()", vec![AddColumnWithVolatileDefault]),
+            ("ALTER TABLE t ADD COLUMN b float DEFAULT (1 + random() * 2) NOT NULL", vec![AddColumnWithVolatileDefault]),
+            ("ALTER TABLE t ADD COLUMN b uuid NOT NULL DEFAULT \"public\".uuid_generate_v4()", vec![AddColumnWithVolatileDefault]),
+            ("ALTER TABLE t ADD COLUMN b timestamptz DEFAULT CLOCK_TIMESTAMP()", vec![AddColumnWithVolatileDefault]),
+            ("ALTER TABLE t ADD COLUMN b text DEFAULT timeofday()", vec![AddColumnWithVolatileDefault]),
+            ("ALTER TABLE t ADD COLUMN b bigserial", vec![AddColumnWithVolatileDefault]),
+            ("ALTER TABLE t ADD COLUMN b int GENERATED BY DEFAULT AS IDENTITY", vec![AddColumnWithVolatileDefault]),
+            (
+                "ALTER TABLE t ADD COLUMN b uuid DEFAULT gen_random_uuid() UNIQUE REFERENCES u, ALTER a SET NOT NULL",
+                vec![AddColumnWithForeignKey, UniqueOrPrimaryKeyWithoutUsingIndex, AddColumnWithVolatileDefault, SetNotNull],
+            ),
+            ("REINDEX TABLE t", vec![ReindexWithoutConcurrently]),
+            ("REINDEX (VERBOSE) INDEX s.t_a", vec![ReindexWithoutConcurrently]),
+            ("REINDEX (CONCURRENTLY off) TABLE t", vec![ReindexWithoutConcurrently]),
+            ("REINDEX SCHEMA public", vec![ReindexWithoutConcurrently]),
+            ("REINDEX DATABASE app", vec![ReindexWithoutConcurrently]),
+            ("VACUUM FULL", vec![VacuumFull]),
+            ("VACUUM FULL FREEZE VERBOSE ANALYZE t (a, b), u", vec![VacuumFull]),
+            ("VACUUM (ANALYZE, FULL) t", vec![VacuumFull]),
+            ("ALTER TABLE p DETACH PARTITION s.p1", vec![DetachPartitionWithoutConcurrently]),
+        ] {
+            assert_eq!(rules(sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_online_way_to_do_the_same_is_not_flagged() {
+        for sql in [
+            "ALTER TABLE t ADD CONSTRAINT c CHECK (a IS NOT NULL) NOT VALID",
+            "ALTER TABLE t ADD CONSTRAINT n NOT NULL a NOT VALID",
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL",
+            "ALTER TABLE t ADD CONSTRAINT u UNIQUE USING INDEX t_a",
+            "ALTER TABLE t ADD CONSTRAINT p PRIMARY KEY USING INDEX t_a DEFERRABLE",
+            // Quoted names are never keywords.
+            "ALTER TABLE t ADD COLUMN \"unique\" int, ADD \"references\" text",
+            "ALTER TABLE t ADD COLUMN serial int",
+            // The default is evaluated once.
+            "ALTER TABLE t ADD COLUMN b timestamptz DEFAULT now() NOT NULL",
+            "ALTER TABLE t ADD COLUMN b timestamptz DEFAULT CURRENT_TIMESTAMP",
+            "ALTER TABLE t ADD COLUMN b text DEFAULT 'random()'",
+            "ALTER TABLE t ADD COLUMN b text DEFAULT upper('x') CHECK (b <> random()::text)",
+            "ALTER TABLE t ADD COLUMN random int DEFAULT 5",
+            // Only new rows get it.
+            "ALTER TABLE t ALTER COLUMN b SET DEFAULT gen_random_uuid()",
+            "REINDEX TABLE CONCURRENTLY t",
+            "REINDEX (CONCURRENTLY) INDEX t_a",
+            "REINDEX (VERBOSE, CONCURRENTLY true) SCHEMA public",
+            "REINDEX SYSTEM app",
+            "VACUUM t",
+            "VACUUM (FULL off, ANALYZE) t",
+            "VACUUM ANALYZE \"full\"",
+            "ALTER TABLE p DETACH PARTITION p1 CONCURRENTLY",
+            "ALTER TABLE p DETACH PARTITION p1 FINALIZE",
+            "ALTER TABLE p ATTACH PARTITION p1 DEFAULT",
+        ] {
+            assert_eq!(rules(sql), vec![], "{sql}");
+        }
+    }
+
     #[test]
     fn malformed_sql_never_panics() {
         for sql in [
@@ -1827,6 +2680,11 @@ mod tests {
             "CREATE INDEX i ON", "CREATE TABLE a.", "CREATE INDEX", "DROP INDEX", "DROP TABLE a,",
             "ALTER TABLE t RENAME TO", "ALTER INDEX", "SET search_path", "SET search_path TO", "SAVEPOINT",
             "ROLLBACK TO", "CREATE INDEX ( ON t", "(", ")))", "--",
+            "REINDEX", "REINDEX (", "REINDEX ()", "REINDEX TABLE", "VACUUM (", "VACUUM (FULL", "VACUUM FULL ,",
+            "SET lock_timeout", "SET lock_timeout =", "SET lock_timeout é", "SET LOCAL", "RESET", "CREATE TRIGGER",
+            "ALTER TABLE t DETACH PARTITION", "ALTER TABLE t ATTACH", "ALTER TABLE t ADD CHECK", "ALTER TABLE t ADD CHECK (",
+            "ALTER TABLE t ADD CONSTRAINT", "ALTER TABLE t ADD COLUMN", "ALTER TABLE t ADD COLUMN a", "ALTER TABLE t,",
+            "ALTER TABLE t ADD PRIMARY", "CREATE TABLE t (a int REFERENCES", "CREATE TABLE t PARTITION OF",
         ] {
             let _ = classify(sql, true);
         }
@@ -1853,10 +2711,11 @@ mod tests {
             let log = SafetyLog::new(SafetyPolicy {
                 max_unbounded_rows,
                 block_unsafe_ddl,
+                require_lock_timeout: false,
                 find_loops: true,
                 redact_literals: false,
             });
-            let tap = log.observer().expect("a check is enabled");
+            let tap = log.observer(&[]).expect("a check is enabled");
             Self { log, tap, chunk }
         }
 
@@ -1900,7 +2759,7 @@ mod tests {
 
         /// Another connection of the same gate run.
         fn connect(&self) -> Self {
-            let tap = self.log.observer().expect("a check is enabled");
+            let tap = self.log.observer(&[]).expect("a check is enabled");
             Self {
                 log: self.log.clone(),
                 tap,
@@ -2391,6 +3250,281 @@ mod tests {
         }
     }
 
+    /// Runs each message in a transaction of its own, unless it says `BEGIN` itself.
+    fn set_not_null_is_flagged(messages: &[&str]) -> bool {
+        let mut w = Wire::new(0, true, 4096);
+        let mut open = false;
+        for sql in messages {
+            open = (open || *sql == "BEGIN") && !matches!(*sql, "COMMIT" | "ROLLBACK");
+            w.query(sql, 0, if open { b'T' } else { b'I' });
+        }
+        w.query("ALTER TABLE t ALTER COLUMN a SET NOT NULL", 0, b'I');
+        w.ddl().contains(&SetNotNull)
+    }
+
+    #[test]
+    fn set_not_null_after_a_validated_check_is_what_the_fix_says() {
+        let add = "ALTER TABLE t ADD CONSTRAINT c CHECK (a IS NOT NULL) NOT VALID";
+        let validate = "ALTER TABLE t VALIDATE CONSTRAINT c";
+        for proven in [
+            &[add, validate][..],
+            &["ALTER TABLE public.t ADD CONSTRAINT \"c\" CHECK (((\"a\" IS NOT NULL) AND b > 0)) NOT VALID", validate],
+            &["ALTER TABLE t ADD CHECK (a IS NOT NULL) NOT VALID", "ALTER TABLE t VALIDATE CONSTRAINT t_a_check"],
+            &["ALTER TABLE t ADD CONSTRAINT c NOT NULL a NOT VALID", validate],
+            // Flagged for itself, and then there is nothing left to check.
+            &["ALTER TABLE t ADD CONSTRAINT c CHECK (a IS NOT NULL)"],
+            &[add, "BEGIN", validate, "COMMIT"],
+            &[add, validate, "BEGIN", "ALTER TABLE t DROP CONSTRAINT c", "ROLLBACK"],
+            // Added in an earlier deployment, so what it checks is not known.
+            &[validate],
+        ] {
+            assert!(!set_not_null_is_flagged(proven), "{proven:?}");
+        }
+        for unproven in [
+            &[][..],
+            &[add],
+            &["ALTER TABLE t ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES r NOT VALID", validate],
+            &[add, "BEGIN", validate, "ROLLBACK"],
+            // The table is locked while its rows are checked.
+            &["BEGIN", add, validate, "COMMIT"],
+            &[add, "ALTER TABLE t VALIDATE CONSTRAINT c, ADD COLUMN z int"],
+            &[add, validate, "ALTER TABLE t DROP CONSTRAINT IF EXISTS c"],
+            &[add, validate, "ALTER TABLE t RENAME COLUMN a TO b"],
+            &[add, validate, "DROP TABLE t"],
+            // Another table, column or condition.
+            &["ALTER TABLE u ADD CONSTRAINT c CHECK (a IS NOT NULL) NOT VALID", "ALTER TABLE u VALIDATE CONSTRAINT c"],
+            &["ALTER TABLE t ADD CONSTRAINT c CHECK (b IS NOT NULL) NOT VALID", validate],
+            &["ALTER TABLE t ADD CONSTRAINT c CHECK (a IS NOT NULL OR b > 0) NOT VALID", validate],
+            &["ALTER TABLE t ADD CONSTRAINT c CHECK (NOT a IS NOT NULL) NOT VALID", validate],
+            &["ALTER TABLE t ADD CONSTRAINT c CHECK (a IS NULL) NOT VALID", validate],
+        ] {
+            assert!(set_not_null_is_flagged(unproven), "{unproven:?}");
+        }
+        // Another connection of the run validated it.
+        let mut w = Wire::new(0, true, 4096);
+        w.migrate(&[add, validate]);
+        w.connect().migrate(&["ALTER TABLE t ALTER a SET NOT NULL"]);
+        assert_eq!(w.ddl(), vec![]);
+        // One of two columns is not proven.
+        w.migrate(&["ALTER TABLE t ALTER a SET NOT NULL, ALTER b SET NOT NULL"]);
+        assert_eq!(w.ddl(), vec![SetNotNull]);
+        // With `client_min_messages = debug1`, the server itself says so.
+        let mut w = Wire::new(0, true, 4096);
+        w.client(b'Q', b"ALTER TABLE t ALTER a SET NOT NULL\0");
+        w.server(b'N', b"SDEBUG\0C00000\0RNotNullImpliedByRelConstraints\0\0");
+        w.server(b'C', b"ALTER TABLE\0");
+        w.server(b'Z', b"I");
+        assert_eq!(w.ddl(), vec![]);
+        w.migrate(&["ALTER TABLE t ALTER z SET NOT NULL"]);
+        assert_eq!(w.ddl(), vec![SetNotNull]);
+    }
+
+    #[test]
+    fn what_does_not_exist_is_not_flagged_and_what_is_new_stays_exempt() {
+        let answered = |sql: &str, notices: &[&str]| {
+            let mut w = Wire::new(0, true, 4096);
+            w.client(b'Q', format!("{sql}\0").as_bytes());
+            for notice in notices {
+                w.server(b'N', format!("SNOTICE\0{notice}\0\0").as_bytes());
+            }
+            w.server(b'C', b"OK\0");
+            w.server(b'Z', b"I");
+            w
+        };
+        let gone = "C00000\0RDropErrorMsgNonExistent";
+        let there = "C42701\0Rcheck_for_column_name_collision";
+        for (sql, notices, want) in [
+            ("DROP INDEX IF EXISTS i", &[gone][..], vec![]),
+            ("DROP INDEX IF EXISTS i, j", &[gone, gone], vec![]),
+            ("DROP INDEX IF EXISTS i, j", &[gone], vec![DropIndexWithoutConcurrently]),
+            ("ALTER TABLE IF EXISTS t ALTER a SET NOT NULL", &["C00000\0RProcessUtilitySlow"], vec![]),
+            ("ALTER TABLE t ADD COLUMN IF NOT EXISTS b serial", &[there], vec![]),
+            ("ALTER TABLE t ADD COLUMN IF NOT EXISTS b serial", &[], vec![AddColumnWithVolatileDefault]),
+            ("ALTER TABLE t ADD COLUMN IF NOT EXISTS b serial, ALTER a SET NOT NULL", &[there], vec![SetNotNull]),
+            // One of the two is new, and the answer does not say which.
+            (
+                "ALTER TABLE t ADD IF NOT EXISTS b serial, ADD IF NOT EXISTS c int REFERENCES u",
+                &[there],
+                vec![AddColumnWithVolatileDefault, AddColumnWithForeignKey],
+            ),
+        ] {
+            assert_eq!(answered(sql, notices).ddl(), want, "{sql} {notices:?}");
+        }
+        // `DROP TABLE IF EXISTS` of a table that was never there does not make the new one an old one.
+        let mut w = answered("DROP TABLE IF EXISTS t", &[gone]);
+        w.migrate(&["CREATE TABLE t (a int)", "CREATE INDEX t_a ON t (a)"]);
+        assert_eq!((w.ddl(), w.exempt()), (vec![], 1));
+
+        // Every rule, on a table of this run.
+        w.migrate(&[
+            "ALTER TABLE t ALTER a SET NOT NULL",
+            "ALTER TABLE t ADD UNIQUE (a)",
+            "ALTER TABLE t ADD COLUMN b uuid DEFAULT gen_random_uuid() UNIQUE REFERENCES old",
+            "REINDEX TABLE t",
+            "REINDEX INDEX t_a",
+            "VACUUM FULL t",
+            "CREATE TABLE p (a int) PARTITION BY RANGE (a)",
+            "ALTER TABLE p DETACH PARTITION p1",
+        ]);
+        assert_eq!((w.ddl(), w.exempt(), w.log.findings().ddl_on_existing_tables), (vec![], 8, 0));
+        assert!(w.log.findings().all_ddl_exempt());
+        // A safe change to an old table is not flagged, but it is no longer true that all were new.
+        w.migrate(&["ALTER TABLE old ADD COLUMN z int"]);
+        assert_eq!((w.ddl(), w.log.findings().ddl_on_existing_tables), (vec![], 1));
+        assert!(!w.log.findings().all_ddl_exempt());
+        w.migrate(&["VACUUM FULL t, old", "REINDEX INDEX old_a", "REINDEX DATABASE app"]);
+        assert_eq!(w.ddl(), vec![VacuumFull, ReindexWithoutConcurrently, ReindexWithoutConcurrently]);
+        assert_eq!(w.log.findings().unsafe_ddl[0].table.as_deref(), Some("old"));
+    }
+
+    /// Statements in one transaction, after `SET lock_timeout` as given.
+    fn strict_wire(startup: &[(&str, &str)]) -> Wire {
+        let mut w = Wire::new(0, true, 4096);
+        w.log = SafetyLog::new(SafetyPolicy { require_lock_timeout: true, ..w.log.policy });
+        let startup: Vec<(String, String)> = startup.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        w.tap = w.log.observer(&startup).unwrap();
+        w
+    }
+
+    #[test]
+    fn lock_timeout_counts_for_as_long_as_it_is_set() {
+        const T: u8 = b'T';
+        const I: u8 = b'I';
+        let flagged = |startup: &[(&str, &str)], before: &[(&str, u8)]| {
+            let mut w = strict_wire(startup);
+            for (sql, status) in before {
+                w.query(sql, 0, *status);
+            }
+            w.query(ADD_COLUMN, 0, before.last().map_or(I, |(_, status)| *status));
+            w.ddl() == vec![DdlWithoutLockTimeout]
+        };
+        let set = "SET lock_timeout = '5s'";
+        let local = "SET LOCAL lock_timeout TO '750ms'";
+        for limited in [
+            &[(set, I)][..],
+            &[("SET SESSION lock_timeout TO 5000", I)],
+            &[("set lock_timeout='2min'", I)],
+            &[("BEGIN", T), (local, T)],
+            &[("BEGIN", T), (set, T), ("COMMIT", I)],
+            &[(set, I), ("BEGIN", T), ("SET lock_timeout = 0", T), ("ROLLBACK", I)],
+            &[(set, I), ("BEGIN", T), ("SET LOCAL lock_timeout = 0", T), ("COMMIT", I)],
+            &[("BEGIN", T), (local, T), ("SAVEPOINT s", T), ("SET LOCAL lock_timeout = 0", T), ("ROLLBACK TO s", T)],
+            &[("BEGIN", T), ("SAVEPOINT s", T), (local, T), ("RELEASE s", T)],
+            &[(set, I), ("RESET search_path", I)],
+        ] {
+            assert!(!flagged(&[], limited), "{limited:?}");
+        }
+        for unlimited in [
+            &[][..],
+            &[("SET lock_timeout = 0", I)],
+            &[("SET lock_timeout TO '0'", I)],
+            &[("SET lock_timeout = '0ms'", I)],
+            &[("SET statement_timeout = '5s'", I)],
+            &[("SET deadlock_timeout = '5s'", I)],
+            &[(set, I), ("RESET lock_timeout", I)],
+            &[(set, I), ("RESET ALL", I)],
+            &[(set, I), ("DISCARD ALL", I)],
+            &[(set, I), ("SET lock_timeout TO DEFAULT", I)],
+            // Outside a transaction block, it is over at once.
+            &[(local, I)],
+            &[("BEGIN", T), (local, T), ("COMMIT", I)],
+            &[("BEGIN", T), (local, T), ("ROLLBACK", I)],
+            &[("BEGIN", T), (set, T), ("ROLLBACK", I)],
+            &[("BEGIN", T), ("SAVEPOINT s", T), (local, T), ("ROLLBACK TO SAVEPOINT s", T)],
+        ] {
+            assert!(flagged(&[], unlimited), "{unlimited:?}");
+        }
+        for (startup, limited) in [
+            (("options", "-c lock_timeout=5s"), true),
+            (("options", "-c search_path=a -clock-timeout=5000"), true),
+            (("options", "--lock_timeout=5s"), true),
+            (("options", "-c lock_timeout=0"), false),
+            (("options", "-c deadlock_timeout=5s"), false),
+            (("lock_timeout", "5s"), true),
+            (("application_name", "lock_timeout=5s"), false),
+        ] {
+            assert_eq!(!flagged(&[startup], &[]), limited, "{startup:?}");
+            assert_eq!(!flagged(&[startup], &[("SET lock_timeout = 7", I), ("RESET ALL", I)]), limited, "{startup:?}");
+        }
+        // Each connection has its own.
+        let mut w = strict_wire(&[]);
+        w.migrate(&[set]);
+        w.connect().migrate(&[ADD_COLUMN]);
+        assert_eq!(w.ddl(), vec![DdlWithoutLockTimeout]);
+        assert_eq!((w.log.findings().ddl_without_lock_timeout, w.log.findings().unsafe_ddl_total), (1, 1));
+    }
+
+    #[test]
+    fn only_locks_that_others_wait_for_need_a_timeout() {
+        let waits = |sql: &str| {
+            let mut w = strict_wire(&[]);
+            w.migrate(&["CREATE TABLE n (a int)", "CREATE INDEX n_a ON n (a)", sql]);
+            w.ddl().contains(&DdlWithoutLockTimeout)
+        };
+        for sql in [
+            ADD_COLUMN,
+            INDEX_T,
+            "CREATE UNIQUE INDEX i ON t (a)",
+            "ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES r NOT VALID",
+            "ALTER TABLE n ADD FOREIGN KEY (a) REFERENCES t",
+            "ALTER TABLE t DISABLE TRIGGER g",
+            "ALTER TABLE n ATTACH PARTITION t FOR VALUES FROM (1) TO (2)",
+            "ALTER TABLE t DETACH PARTITION n",
+            "CREATE TABLE m (a int REFERENCES t (id))",
+            "CREATE TABLE m PARTITION OF t FOR VALUES FROM (1) TO (2)",
+            "CREATE OR REPLACE TRIGGER g AFTER UPDATE OF a ON t EXECUTE FUNCTION f()",
+            "DROP TRIGGER g ON t",
+            "CREATE POLICY p ON t",
+            "CREATE RULE r AS ON DELETE TO t DO NOTHING",
+            "DROP INDEX t_a",
+            "DROP TABLE n, t",
+            "REINDEX TABLE t",
+            "REINDEX SCHEMA s",
+            "VACUUM FULL t",
+        ] {
+            assert!(waits(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE INDEX CONCURRENTLY i ON t (a)",
+            "DROP INDEX CONCURRENTLY t_a",
+            "ALTER TABLE t VALIDATE CONSTRAINT f",
+            "ALTER TABLE t ALTER a SET STATISTICS 5",
+            "ALTER TABLE t DETACH PARTITION u CONCURRENTLY",
+            "REINDEX INDEX CONCURRENTLY t_a",
+            "ALTER INDEX t_a RENAME TO t_b",
+            "COMMENT ON TABLE t IS 'x'",
+            "CREATE VIEW v AS SELECT * FROM t",
+            "CREATE TABLE m (a int, m_id int REFERENCES m, n int REFERENCES n)",
+            // New in this run.
+            "ALTER TABLE n ADD COLUMN b int",
+            "DROP INDEX n_a",
+            "VACUUM FULL n",
+            // Not DDL.
+            "TRUNCATE t",
+            "LOCK TABLE t",
+            "UPDATE t SET a = 1",
+            "SELECT 1",
+        ] {
+            assert!(!waits(sql), "{sql}");
+        }
+        // Off unless it is asked for.
+        let mut w = Wire::new(0, true, 4096);
+        w.migrate(&[ADD_COLUMN]);
+        assert_eq!(w.ddl(), vec![]);
+    }
+
+    #[test]
+    fn a_setting_or_maintenance_does_not_end_a_loop() {
+        for between in ["SET lock_timeout = '5s'", "RESET lock_timeout", "REINDEX TABLE t", "VACUUM FULL t"] {
+            let mut w = Wire::new(0, true, 1024);
+            for id in 0..20 {
+                w.query(&format!("SELECT * FROM users WHERE id = {id}"), 1, b'T');
+                w.query(between, 0, b'T');
+            }
+            assert_eq!(loops(&mut w).len(), 1, "{between}");
+        }
+    }
+
     #[test]
     fn column_type_finding_does_not_promise_a_rewrite() {
         assert_eq!(rules("ALTER TABLE t ALTER COLUMN a TYPE varchar(200)"), vec![AlterColumnType]);
@@ -2451,7 +3585,7 @@ mod tests {
             redact_literals: true,
             ..w.log.policy
         });
-        w.tap = log.observer().unwrap();
+        w.tap = log.observer(&[]).unwrap();
         w.query("SELECT * FROM users WHERE name <> 'Müller 日本 ✅' AND id > 7", 2, b'I');
         w.query("ALTER TABLE t ADD CHECK (key <> 'sk_live_1')", 0, b'I');
         let f = log.findings();
@@ -2464,10 +3598,11 @@ mod tests {
         let policy = |max_unbounded_rows, block_unsafe_ddl| SafetyPolicy {
             max_unbounded_rows,
             block_unsafe_ddl,
+            require_lock_timeout: false,
             find_loops: false,
             redact_literals: true,
         };
-        assert!(SafetyLog::new(policy(0, false)).observer().is_none());
+        assert!(SafetyLog::new(policy(0, false)).observer(&[]).is_none());
         let mut w = Wire::new(5, false, 64);
         w.query("CREATE INDEX i ON t (a)", 0, b'I');
         assert_eq!(w.ddl(), vec![]);
@@ -2490,7 +3625,7 @@ mod tests {
     }
 
     fn loops(w: &mut Wire) -> Vec<(String, u64, u64)> {
-        w.tap = w.log.observer().unwrap();
+        w.tap = w.log.observer(&[]).unwrap();
         w.log.findings().possible_loops.into_iter().map(|l| (l.shape, l.longest, l.loops)).collect()
     }
 

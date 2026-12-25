@@ -238,6 +238,7 @@ impl Gate {
         let safety = SafetyLog::new(SafetyPolicy {
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
+            require_lock_timeout: false,
             find_loops: true,
             redact_literals: true,
         });
@@ -301,6 +302,7 @@ impl Gate {
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
             max_possible_loops: None,
+            ..CiPolicy::default()
         };
         let report = CiGateReport::evaluate(audit, policy, Vec::new(), Some(0), String::new(), self.safety.findings());
         let chains = report.audit.chains.iter().map(|c| {

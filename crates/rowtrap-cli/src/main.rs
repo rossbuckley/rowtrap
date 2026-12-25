@@ -333,10 +333,17 @@ struct CiGateArgs {
     #[arg(long, default_value_t = 1000)]
     max_unbounded_rows: u64,
 
-    /// Fail on migration statements that take dangerous locks: CREATE/DROP INDEX without
-    /// CONCURRENTLY, FOREIGN KEY/CHECK without NOT VALID, ALTER COLUMN ... TYPE
+    /// Fail on migration statements that take dangerous locks: CREATE/DROP INDEX, REINDEX and DETACH
+    /// PARTITION without CONCURRENTLY, FOREIGN KEY/CHECK without NOT VALID, UNIQUE/PRIMARY KEY
+    /// without USING INDEX, ALTER COLUMN ... TYPE, SET NOT NULL, ADD COLUMN with REFERENCES or a
+    /// volatile DEFAULT, VACUUM FULL
     #[arg(long, default_value_t = false)]
     block_unsafe_ddl: bool,
+
+    /// Also fail on DDL that waits for a SHARE or stronger lock on an existing table while no
+    /// lock_timeout is set
+    #[arg(long, default_value_t = false, requires = "block_unsafe_ddl")]
+    require_lock_timeout: bool,
 
     /// Fail if more queries than this repeat with different values without an earlier result that
     /// the values came from. By default they are only listed, because a test that loads several
@@ -1296,6 +1303,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     let safety = SafetyLog::new(SafetyPolicy {
         max_unbounded_rows: args.max_unbounded_rows,
         block_unsafe_ddl: args.block_unsafe_ddl,
+        require_lock_timeout: args.require_lock_timeout,
         find_loops: true,
         redact_literals: !args.report.show_sql_literals,
     });
@@ -1419,6 +1427,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             allow_zero_queries: args.allow_zero_queries,
             max_unbounded_rows: args.max_unbounded_rows,
             block_unsafe_ddl: args.block_unsafe_ddl,
+            require_lock_timeout: args.require_lock_timeout,
             max_possible_loops: args.max_possible_loops,
         },
         shown_command,

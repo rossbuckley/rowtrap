@@ -245,7 +245,7 @@ pub async fn handle_client_connection(
         return Ok(());
     };
 
-    if let Some(observer) = config.safety.as_ref().and_then(SafetyLog::observer) {
+    if let Some(observer) = config.safety.as_ref().and_then(|log| log.observer(&startup_params)) {
         client = client.observed(observer, &client_buf);
     }
 

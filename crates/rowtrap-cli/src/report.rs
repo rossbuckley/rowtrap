@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use rowtrap_engine::waste::{ChainCost, DB_TIME_NOTE, RunCost, headline, overlap_note, render_waste_summary, share, total};
 use rowtrap_engine::telemetry::ACROSS_CONNECTIONS_NOTE;
-use rowtrap_engine::{DetectedChainSummary, MIN_LOOP_VALUES, MetricsSnapshot, PossibleLoop, ProxyMode, SafetyFindings, telemetry};
+use rowtrap_engine::{DdlRule, DetectedChainSummary, MIN_LOOP_VALUES, MetricsSnapshot, PossibleLoop, ProxyMode, SafetyFindings, telemetry};
 use rowtrap_license::{LicenseStatus, format_unix_date};
 
 use crate::baseline::BaselineReport;
@@ -497,7 +497,7 @@ fn waste_html(h: &mut String, a: &AuditReport) {
 // ci-gate policy
 // -------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CiPolicy {
     pub max_n1_chains: u64,
     pub max_eliminated_queries: Option<u64>,
@@ -506,6 +506,7 @@ pub struct CiPolicy {
     /// `0` = check off.
     pub max_unbounded_rows: u64,
     pub block_unsafe_ddl: bool,
+    pub require_lock_timeout: bool,
     /// `None` = possible loops are listed, and never fail the run.
     pub max_possible_loops: Option<u64>,
 }
@@ -530,6 +531,10 @@ impl PolicyCheck {
                 "{RULE_DDL}: {} migration statement(s) take a dangerous lock",
                 self.observed
             ),
+            RULE_LOCK_TIMEOUT => format!(
+                "{RULE_LOCK_TIMEOUT}: {} migration statement(s) wait for a lock without a lock_timeout",
+                self.observed
+            ),
             _ => format!(
                 "{} exceeded: observed {} > limit {}",
                 self.rule, self.observed, self.limit
@@ -543,6 +548,7 @@ const RULE_ELIMINATED: &str = "max-eliminated-queries";
 const RULE_AMPLIFICATION: &str = "max-amplification";
 const RULE_UNBOUNDED: &str = "max-unbounded-rows";
 const RULE_DDL: &str = "block-unsafe-ddl";
+const RULE_LOCK_TIMEOUT: &str = "require-lock-timeout";
 const RULE_LOOPS: &str = "max-possible-loops";
 const LOOPS_LISTED: usize = 10;
 
@@ -669,11 +675,20 @@ impl CiGateReport {
             });
         }
         if policy.block_unsafe_ddl {
+            let dangerous = safety.unsafe_ddl_total - safety.ddl_without_lock_timeout;
             checks.push(PolicyCheck {
                 rule: RULE_DDL.to_owned(),
                 limit: "0".to_owned(),
-                observed: safety.unsafe_ddl_total.to_string(),
-                passed: ddl_ok,
+                observed: dangerous.to_string(),
+                passed: dangerous == 0,
+            });
+        }
+        if policy.require_lock_timeout {
+            checks.push(PolicyCheck {
+                rule: RULE_LOCK_TIMEOUT.to_owned(),
+                limit: "0".to_owned(),
+                observed: safety.ddl_without_lock_timeout.to_string(),
+                passed: safety.ddl_without_lock_timeout == 0,
             });
         }
 
@@ -795,7 +810,7 @@ fn proof_card(md: &mut String, r: &CiGateReport) {
         ("N+1 chains", check(true, &[RULE_CHAINS, RULE_ELIMINATED, RULE_AMPLIFICATION], chains)),
         ("Possible loops", check(true, &[RULE_LOOPS], format!("{loops}{}", if listed_only { " (listed only)" } else { "" }))),
         ("Unbounded `SELECT`s", check(r.policy.max_unbounded_rows > 0, &[RULE_UNBOUNDED], unbounded.to_string())),
-        ("Dangerous migration locks", check(r.policy.block_unsafe_ddl, &[RULE_DDL], locks_line(safety))),
+        ("Dangerous migration locks", check(r.policy.block_unsafe_ddl, &[RULE_DDL, RULE_LOCK_TIMEOUT], locks_line(safety))),
         ("Baseline", baseline_line(r)),
     ] {
         let _ = writeln!(md, "| **{name}** | {value} |");
@@ -807,7 +822,8 @@ fn proof_card(md: &mut String, r: &CiGateReport) {
 fn locks_line(safety: &SafetyFindings) -> String {
     let reads = safety.unsafe_ddl.iter().filter(|d| d.blocks_reads()).count();
     let escalated = safety.unsafe_ddl.iter().filter(|d| d.is_escalated()).count();
-    let writes = safety.unsafe_ddl.len() - reads;
+    let waits = safety.unsafe_ddl.iter().filter(|d| d.rule == DdlRule::DdlWithoutLockTimeout).count();
+    let writes = safety.unsafe_ddl.len() - reads - waits;
     let mut parts = Vec::new();
     if reads > 0 {
         let held = match escalated {
@@ -819,6 +835,9 @@ fn locks_line(safety: &SafetyFindings) -> String {
     }
     if writes > 0 {
         parts.push(format!("{writes} blocking writes only"));
+    }
+    if waits > 0 {
+        parts.push(format!("{waits} without a `lock_timeout`"));
     }
     let more = safety.unsafe_ddl_total.saturating_sub(safety.unsafe_ddl.len() as u64);
     if more > 0 {
@@ -1790,6 +1809,7 @@ pub(crate) mod tests {
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
             max_possible_loops: None,
+            ..CiPolicy::default()
         };
         let clean = CiGateReport::evaluate(
             sample_audit(vec![]),
@@ -1823,7 +1843,7 @@ pub(crate) mod tests {
 
     #[test]
     fn safety_findings_fail_ci_and_appear_in_every_format() {
-        use rowtrap_engine::{DdlRule, UnboundedSelect, UnsafeDdl};
+        use rowtrap_engine::{UnboundedSelect, UnsafeDdl};
         let rule = DdlRule::CreateIndexWithoutConcurrently;
         let index_sql = "CREATE INDEX i ON orders (note)";
         let safety = SafetyFindings {
@@ -1857,6 +1877,7 @@ pub(crate) mod tests {
                     max_unbounded_rows: 1000,
                     block_unsafe_ddl: true,
                     max_possible_loops: None,
+                    ..CiPolicy::default()
                 },
                 vec!["t".into()],
                 Some(test_exit),
@@ -1924,6 +1945,7 @@ pub(crate) mod tests {
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
             max_possible_loops: None,
+            ..CiPolicy::default()
         };
         let mut r = CiGateReport::evaluate(audit, policy, vec!["t".into()], Some(0), "x".into(), SafetyFindings::default());
         r.baseline = Some(BaselineReport {
@@ -1978,6 +2000,7 @@ pub(crate) mod tests {
             max_unbounded_rows: 1000,
             block_unsafe_ddl,
             max_possible_loops: None,
+            ..CiPolicy::default()
         };
         CiGateReport::evaluate(sample_audit(chains), policy, vec!["pytest".into()], Some(test_exit), "x".into(), safety)
     }
@@ -2041,9 +2064,36 @@ pub(crate) mod tests {
         );
         assert_eq!(line(vec![lock(CheckWithoutNotValid, None)], 0, 0), "❌ **1 blocking reads and writes** (`ACCESS EXCLUSIVE`)");
         assert_eq!(line(vec![], 0, 3), "0 (3 statements on new tables not counted)");
-        for rule in [CreateIndexWithoutConcurrently, DropIndexWithoutConcurrently, ForeignKeyWithoutNotValid, CheckWithoutNotValid, AlterColumnType] {
+        for rule in rowtrap_engine::DdlRule::ALL {
             assert_eq!(rule.blocks_reads(), rule.risk().contains("reads and writes"), "{rule:?}");
         }
+        let wait = || lock(DdlWithoutLockTimeout, None);
+        assert_eq!(line(vec![index(), wait(), wait()], 0, 0), "❌ 1 blocking writes only, 2 without a `lock_timeout`");
+        assert_eq!(line(vec![wait()], 0, 0), "❌ 1 without a `lock_timeout`");
+    }
+
+    #[test]
+    fn a_missing_lock_timeout_is_a_check_of_its_own() {
+        use rowtrap_engine::DdlRule::*;
+        let evaluate = |rules: &[rowtrap_engine::DdlRule], require_lock_timeout| {
+            let safety = SafetyFindings {
+                unsafe_ddl: rules.iter().map(|&rule| lock(rule, None)).collect(),
+                unsafe_ddl_total: rules.len() as u64,
+                ddl_without_lock_timeout: rules.iter().filter(|r| **r == DdlWithoutLockTimeout).count() as u64,
+                ..SafetyFindings::default()
+            };
+            let policy = CiPolicy { block_unsafe_ddl: true, require_lock_timeout, ..CiPolicy::default() };
+            let r = CiGateReport::evaluate(sample_audit(vec![]), policy, vec![], Some(0), String::new(), safety);
+            let failed: Vec<String> = r.checks.iter().filter(|c| !c.passed).map(PolicyCheck::failure).collect();
+            (r.exit_code, r.verdict, failed)
+        };
+        let lock_failed = "block-unsafe-ddl: 1 migration statement(s) take a dangerous lock".to_owned();
+        let wait_failed = "require-lock-timeout: 1 migration statement(s) wait for a lock without a lock_timeout".to_owned();
+        let verdict = "FAIL: migration lock policy violation".to_owned();
+        assert_eq!(evaluate(&[], true), (0, "PASS".to_owned(), vec![]));
+        assert_eq!(evaluate(&[SetNotNull], true), (2, verdict.clone(), vec![lock_failed.clone()]));
+        assert_eq!(evaluate(&[DdlWithoutLockTimeout], true), (2, verdict.clone(), vec![wait_failed.clone()]));
+        assert_eq!(evaluate(&[VacuumFull, DdlWithoutLockTimeout], true), (2, verdict, vec![lock_failed, wait_failed]));
     }
 
     #[test]
@@ -2129,6 +2179,7 @@ pub(crate) mod tests {
                     max_unbounded_rows: 1,
                     block_unsafe_ddl: true,
                     max_possible_loops: None,
+                    ..CiPolicy::default()
                 },
                 vec!["t".into()],
                 Some(0),
@@ -2179,6 +2230,7 @@ pub(crate) mod tests {
                 max_unbounded_rows: 1,
                 block_unsafe_ddl: false,
                 max_possible_loops: None,
+                ..CiPolicy::default()
             },
             vec!["t".into()],
             Some(0),
@@ -2210,6 +2262,7 @@ pub(crate) mod tests {
                     max_unbounded_rows: 0,
                     block_unsafe_ddl: false,
                     max_possible_loops: None,
+                    ..CiPolicy::default()
                 },
                 vec!["pytest".into()],
                 Some(test_exit),
@@ -2254,6 +2307,7 @@ pub(crate) mod tests {
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
             max_possible_loops: None,
+            ..CiPolicy::default()
         };
         let eval = |chains| {
             CiGateReport::evaluate(
@@ -2333,6 +2387,7 @@ pub(crate) mod tests {
                 max_unbounded_rows: 0,
                 block_unsafe_ddl: false,
                 max_possible_loops: None,
+                ..CiPolicy::default()
             },
             vec!["t".into()],
             Some(0),
@@ -2372,6 +2427,7 @@ pub(crate) mod tests {
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
             max_possible_loops: None,
+            ..CiPolicy::default()
         };
         let r = CiGateReport::evaluate(
             sample_audit(vec![sample_chain()]),
@@ -2400,6 +2456,7 @@ pub(crate) mod tests {
                 max_unbounded_rows: 0,
                 block_unsafe_ddl: false,
                 max_possible_loops: None,
+                ..CiPolicy::default()
             },
             vec!["t".into()],
             Some(0),
@@ -2435,6 +2492,7 @@ pub(crate) mod tests {
                 max_unbounded_rows: 0,
                 block_unsafe_ddl: false,
                 max_possible_loops: None,
+                ..CiPolicy::default()
             },
             vec!["pytest".into()],
             Some(0),
@@ -2476,6 +2534,7 @@ pub(crate) mod tests {
             max_unbounded_rows: 0,
             block_unsafe_ddl: false,
             max_possible_loops: None,
+            ..CiPolicy::default()
         };
         CiGateReport::evaluate(audit, policy, vec!["t".into()], Some(0), "x".into(), SafetyFindings::default())
     }
@@ -2572,6 +2631,7 @@ pub(crate) mod tests {
                 max_unbounded_rows: 0,
                 block_unsafe_ddl: false,
                 max_possible_loops,
+                ..CiPolicy::default()
             };
             CiGateReport::evaluate(sample_audit(vec![chain.clone()]), policy, vec!["t".into()], Some(0), "x".into(), safety.clone())
         };
