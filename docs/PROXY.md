@@ -35,7 +35,7 @@ rowtrap proxy --listen 0.0.0.0:6432 --upstream db.internal:5432 --metrics-listen
 | `--burst-gap-ms` | 15 | idle gap after which the micro-buffer is flushed (bounds cross-connection staleness). `rowtrap ci-gate` defaults to 500, because it never serves buffered rows |
 | `--pgbouncer-compat` | off | zero named backend statements/portals: every batch is `Parse("")→Bind→Execute→Sync` (PgBouncer < 1.21 / RDS Proxy transaction pooling) |
 | `--inline-limit-max` | 1024 | bound `LIMIT $N` values `1..=N` are inlined as literals into a dedicated `__rowtrap_b_*_l<n>` statement (per-connection LRU of 32, evicted statements closed upstream); `0` disables |
-| `--upstream-tls` | `disable` | `disable\|prefer\|require\|verify-ca\|verify-full`, with `--upstream-ca`, `--upstream-sni` |
+| `--upstream-tls` | `disable` | `auto\|disable\|prefer\|require\|verify-ca\|verify-full`, with `--upstream-ca`, `--upstream-sni`. `audit` and `ci-gate` default to `auto` |
 | `--tls-cert/--tls-key` | — | frontend TLS (answers `SSLRequest` with `S`) |
 | `--drain-timeout-ms` | 5000 | graceful drain budget on SIGINT/SIGTERM |
 | `--control-token` / `ROWTRAP_CONTROL_TOKEN` | unset | bearer token required for `POST /control/*` |
@@ -56,6 +56,26 @@ rowtrap proxy --listen 127.0.0.1:6432 --upstream mydb.example.eu-west-1.rds.amaz
 - **The host name is looked up once, at startup.** After a failover to another address, restart Rowtrap.
 
 This is tested against a local PostgreSQL that forces TLS and SCRAM (`tests/tls_login_test.py`), not against RDS itself.
+
+### TLS with `ci-gate` and `audit`
+
+These need no flags. If a client asks for TLS, it gets it, with a self-signed certificate that Rowtrap makes in memory at each start. `--upstream-tls=auto` then does what the client's side does:
+
+| Your tests connect with | Your tests → Rowtrap | Rowtrap → PostgreSQL |
+|---|---|---|
+| `sslmode=disable` | plain | plain |
+| `prefer`, or nothing (libpq's default) | encrypted | encrypted if the server offers TLS |
+| `require` | encrypted | encrypted if the server offers TLS; `ci-gate` prints a note if not |
+| `verify-ca`, `verify-full` | the client refuses the certificate, unless you pass one that it trusts with `--tls-cert` and `--tls-key` | verified, with `--upstream-ca` if your own CA signed it |
+
+`ci-gate` also reads `sslmode` from `DATABASE_URL`, or else from `PGSSLMODE`.
+
+- **SCRAM channel binding can't work with TLS on both sides.** libpq uses it for password logins if the server offers it. For a server on the same machine, or if nothing asked for `require`, Rowtrap then makes its own connection without TLS and `ci-gate` prints a note. Otherwise it refuses the login and says what to change: `channel_binding=disable`, `PGCHANNELBINDING=disable`, or `sslmode=disable` with `--upstream-tls=require`.
+- **With `--upstream-tls=prefer`, `require` or `verify-*`,** Rowtrap offers TLS to your tests only if `DATABASE_URL` or `PGSSLMODE` asks for `require` or more. Everything that can do without it then logs in over a plain local connection, also with SCRAM.
+- **node-postgres checks certificates even with `sslmode=require`,** and so does Prisma 7, which uses it. `sslmode=no-verify` or `disable` works.
+- **Not supported:** client certificates, and `sslnegotiation=direct` (PostgreSQL 17).
+
+`tests/ci_gate_tls_test.py` runs the same tests with psycopg, psycopg2, asyncpg, node-postgres, pgx and lib/pq over each combination, and compares the reports.
 
 ### Production operations
 
@@ -223,7 +243,7 @@ Forwarded without batching:
 cargo build --release
 ```
 
-Produces `target/release/rowtrap` and `target/release/rowtrap-keygen`. Requires Rust ≥ 1.85 (edition 2024). TLS uses
+Produces `target/release/rowtrap` and `target/release/rowtrap-keygen`. Requires Rust ≥ 1.88 (edition 2024). TLS uses
 rustls (aws-lc-rs, which needs a C toolchain and cmake).
 
 ## Verification

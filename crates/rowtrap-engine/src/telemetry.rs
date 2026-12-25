@@ -335,6 +335,13 @@ pub struct Telemetry {
     redact_literals: bool,
     /// Clients that asked for TLS, were told it is not offered, and hung up.
     pub tls_refused_disconnects: AtomicU64,
+    /// Clients that hung up during the TLS handshake or right after it, as they do if they don't
+    /// trust the certificate.
+    pub tls_abandoned: AtomicU64,
+    /// Connections to PostgreSQL that were to use TLS, but the server doesn't offer it.
+    pub upstream_tls_declined: AtomicU64,
+    /// Connections to PostgreSQL that were made again without TLS, because it didn't work.
+    pub upstream_plaintext_retries: AtomicU64,
     pub active_connections: AtomicU64,
     pub total_connections: AtomicU64,
     pub frontend_queries_total: AtomicU64,
@@ -392,6 +399,9 @@ impl Telemetry {
             mode,
             redact_literals: false,
             tls_refused_disconnects: AtomicU64::new(0),
+            tls_abandoned: AtomicU64::new(0),
+            upstream_tls_declined: AtomicU64::new(0),
+            upstream_plaintext_retries: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
             total_connections: AtomicU64::new(0),
             frontend_queries_total: AtomicU64::new(0),

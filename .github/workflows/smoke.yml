@@ -2,6 +2,8 @@ name: smoke
 
 # Runs the *published* action the way a customer does: a known N+1, an unbounded SELECT and an
 # unsafe migration must each fail the gate, and a clean test must pass it.
+# A second job runs the action of *this commit*, for the inputs that no release has yet, with a static
+# Linux binary built like the one in release.yml.
 on:
   push:
     branches: [main]
@@ -130,3 +132,155 @@ jobs:
           test "${EXIT_CODE}" = "0"
           jq -e '.exit_code == 0 and .audit.chains == []' "${RUNNER_TEMP}/eager/n1-report.json"
           "${RUNNER_TEMP}/rowtrap-bin/rowtrap" --version | grep -Fx "rowtrap 1.4.3"
+
+  this-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/rowtrap"
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: rowtrap
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      # Not a full clone, like most users: base-migrate-command has to fetch the base branch itself.
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build dependencies and psycopg
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq cmake clang musl-tools
+          rustup target add "${TARGET}"
+          pip install --quiet "psycopg[binary]==3.3.10"
+
+      - name: Build the static Linux binaries
+        run: RUSTFLAGS="-D warnings" cargo build --release --locked --target "${TARGET}" -p rowtrap-cli -p rowtrap-license
+
+      - name: Check them the way the release does
+        run: |
+          ./scripts/check_license_bypass.sh "target/${TARGET}/release"
+          bin="${PWD}/target/${TARGET}/release/rowtrap"
+          file "${bin}"
+          test -z "$(readelf -l "${bin}" | grep INTERP || true)"
+          test -z "$(readelf -d "${bin}" | grep NEEDED || true)"
+          for image in ubuntu:22.04 debian:12-slim alpine:3.20; do
+            echo "${image}: $(docker run --rm --network none -v "${bin}:/rowtrap:ro" "${image}" /rowtrap --version)"
+          done
+
+      # `setup` makes the tables with the base branch's code. Only `unsafe`, with this commit's code,
+      # may be checked. It must turn on block-unsafe-ddl by itself.
+      - name: base-migrate-command (the gate is expected to fail this step)
+        id: base
+        continue-on-error: true
+        uses: ./
+        with:
+          upstream: "127.0.0.1:5432"
+          rowtrap-bin: target/x86_64-unknown-linux-musl/release/rowtrap
+          base-migrate-command: git rev-parse HEAD > "${RUNNER_TEMP}/base-commit" && python tests/ci_gate_fixtures/migration_test.py setup
+          test-command: python tests/ci_gate_fixtures/migration_test.py unsafe
+          report-dir: ${{ runner.temp }}/base
+
+      - name: base-ref (the gate is expected to fail this step)
+        id: ref
+        continue-on-error: true
+        uses: ./
+        with:
+          upstream: "127.0.0.1:5432"
+          rowtrap-bin: target/x86_64-unknown-linux-musl/release/rowtrap
+          base-ref: v1.4.3
+          base-migrate-command: git rev-parse HEAD > "${RUNNER_TEMP}/ref-commit" && python tests/ci_gate_fixtures/migration_test.py setup
+          test-command: python tests/ci_gate_fixtures/migration_test.py unsafe
+          report-dir: ${{ runner.temp }}/ref
+
+      - name: Create a table outside the gate
+        run: psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -c "CREATE TABLE smoke_old (id int)"
+
+      - name: require-lock-timeout without a lock_timeout (the gate is expected to fail this step)
+        id: no-timeout
+        continue-on-error: true
+        uses: ./
+        with:
+          upstream: "127.0.0.1:5432"
+          rowtrap-bin: target/x86_64-unknown-linux-musl/release/rowtrap
+          block-unsafe-ddl: "true"
+          require-lock-timeout: "true"
+          test-command: psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -c "ALTER TABLE smoke_old ADD COLUMN a int"
+          report-dir: ${{ runner.temp }}/no-timeout
+
+      - name: require-lock-timeout with a lock_timeout (must pass)
+        id: timeout
+        uses: ./
+        with:
+          upstream: "127.0.0.1:5432"
+          rowtrap-bin: target/x86_64-unknown-linux-musl/release/rowtrap
+          block-unsafe-ddl: "true"
+          require-lock-timeout: "true"
+          test-command: psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -c "SET lock_timeout = '2s'" -c "ALTER TABLE smoke_old ADD COLUMN b int"
+          report-dir: ${{ runner.temp }}/timeout
+
+      - name: Only new tables, by default (must pass, with a warning)
+        id: exempt-warning
+        uses: ./
+        with:
+          upstream: "127.0.0.1:5432"
+          rowtrap-bin: target/x86_64-unknown-linux-musl/release/rowtrap
+          block-unsafe-ddl: "true"
+          test-command: psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -c "CREATE TABLE smoke_new1 (id int)" -c "CREATE INDEX ON smoke_new1 (id)"
+          report-dir: ${{ runner.temp }}/exempt-warning
+
+      - name: fail-on-all-exempt-ddl (the gate is expected to fail this step)
+        id: exempt
+        continue-on-error: true
+        uses: ./
+        with:
+          upstream: "127.0.0.1:5432"
+          rowtrap-bin: target/x86_64-unknown-linux-musl/release/rowtrap
+          block-unsafe-ddl: "true"
+          fail-on-all-exempt-ddl: "true"
+          test-command: psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -c "CREATE TABLE smoke_new2 (id int)" -c "CREATE INDEX ON smoke_new2 (id)"
+          report-dir: ${{ runner.temp }}/exempt
+
+      - name: Assert what each input did
+        env:
+          BASE: ${{ steps.base.outcome }} ${{ steps.base.outputs.exit-code }}
+          REF: ${{ steps.ref.outcome }} ${{ steps.ref.outputs.exit-code }}
+          NO_TIMEOUT: ${{ steps.no-timeout.outcome }} ${{ steps.no-timeout.outputs.exit-code }}
+          TIMEOUT: ${{ steps.timeout.outcome }} ${{ steps.timeout.outputs.exit-code }}
+          EXEMPT_WARNING: ${{ steps.exempt-warning.outcome }} ${{ steps.exempt-warning.outputs.exit-code }}
+          EXEMPT: ${{ steps.exempt.outcome }} ${{ steps.exempt.outputs.exit-code }}
+          PR_BASE: ${{ github.base_ref }}
+        run: |
+          set -x
+          test "${BASE}" = "failure 2"
+          test "${REF}" = "failure 2"
+          test "${NO_TIMEOUT}" = "failure 2"
+          test "${TIMEOUT}" = "success 0"
+          test "${EXEMPT_WARNING}" = "success 0"
+          test "${EXEMPT}" = "failure 4"
+          cd "${RUNNER_TEMP}"
+          # Every statement of the pull request, and none of the base branch's.
+          for run in base ref; do
+            jq -e '.safety.unsafe_ddl | length == 5' "${run}/n1-report.json"
+          done
+          # The base branch as GitHub merged this pull request into it, not the pull request's own code.
+          if [ -n "${PR_BASE}" ]; then
+            test "$(cat base-commit)" = "$(git -C "${GITHUB_WORKSPACE}" cat-file -p HEAD | awk '$1 == "parent" { print $2; exit }')"
+          fi
+          test "$(cat ref-commit)" = "98caa966246622a30ec7d5856a8035194ff9bd1a" # v1.4.3
+          jq -e '[.safety.unsafe_ddl[].sql] == ["ALTER TABLE smoke_old ADD COLUMN a int"]' no-timeout/n1-report.json
+          for run in exempt-warning exempt; do
+            jq -e '.all_ddl_exempt and (.warnings | length == 1)' "${run}/n1-report.json"
+          done
+          test -z "$(ls -d "${RUNNER_TEMP}"/rowtrap-base.* 2> /dev/null)" # no worktree left behind

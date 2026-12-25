@@ -4,7 +4,7 @@ Coding agents write N+1 queries that pass every test. This page connects Rowtrap
 
 There are two parts. Use either one, or both:
 
-- **The skill** teaches the agent when to run Rowtrap, how to read the result and how to fix it. It works in Claude Code, Cursor (Grok Build), Codex CLI and Gemini CLI.
+- **The skill** teaches the agent when to run Rowtrap, how to read the result and how to fix it. It works in Claude Code, Cursor, Codex CLI and Gemini CLI.
 - **The hook** runs Rowtrap by itself when the agent finishes, whether or not the agent remembered to. It works in Claude Code and Cursor.
 
 **Local agent runs are free.** They need no licence key.
@@ -16,7 +16,7 @@ You need `rowtrap` on your `PATH`, plus `git`, `jq` and a local PostgreSQL that 
 **Mac with Apple Silicon:** install the prebuilt binary. No Rust or cmake needed.
 
 ```bash
-sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/rowtrap/releases/download/v1.4.3/rowtrap-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
+sudo mkdir -p /usr/local/bin && curl -fsSL https://github.com/rossbuckley/rowtrap/releases/download/v1.5.0/rowtrap-macos-arm64.tar.gz | sudo tar -xz -C /usr/local/bin
 ```
 
 Before you run it, you can check that it was built by this repository's public workflow (needs the [GitHub CLI](https://cli.github.com), signed in):
@@ -30,7 +30,7 @@ Use `curl` as shown, not a browser: macOS blocks unnotarised programs that a bro
 **Intel Mac, or building from source** (needs Rust, a C toolchain and cmake):
 
 ```bash
-cargo install --locked --git https://github.com/rossbuckley/rowtrap --tag v1.4.3 rowtrap-cli
+cargo install --locked --git https://github.com/rossbuckley/rowtrap --tag v1.5.0 rowtrap-cli
 ```
 
 **x86-64 Linux:** [download the static binary](https://github.com/rossbuckley/rowtrap/releases/latest). Check who built it before you unpack it:

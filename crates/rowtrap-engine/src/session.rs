@@ -166,7 +166,11 @@ pub async fn handle_client_connection(
     let mut tls_refused = false;
     let (startup_raw, startup_params) = loop {
         let stream_ref = client_stream.as_mut().expect("client_stream active");
-        match read_startup_packet(stream_ref).await? {
+        let packet = read_startup_packet(stream_ref).await;
+        if stream_ref.is_tls() && matches!(packet, Ok(None) | Err(WireError::Io(_))) {
+            telemetry.tls_abandoned.fetch_add(1, Ordering::Relaxed);
+        }
+        match packet? {
             None => {
                 if tls_refused {
                     telemetry.tls_refused_disconnects.fetch_add(1, Ordering::Relaxed);
@@ -184,6 +188,7 @@ pub async fn handle_client_connection(
                         raw_tcp.write_all(b"S").await?;
                         raw_tcp.flush().await?;
                         let tls_server = acceptor.accept(raw_tcp).await.map_err(|e| {
+                            telemetry.tls_abandoned.fetch_add(1, Ordering::Relaxed);
                             WireError::Protocol(format!("frontend TLS handshake failed: {e}"))
                         })?;
                         client_stream = Some(PgStream::ServerTls(Box::new(tls_server)));
@@ -199,8 +204,8 @@ pub async fn handle_client_connection(
                 stream_ref.flush().await?;
             }
             Some(StartupPacket::CancelRequest { raw, .. }) => {
-                let upstream_tcp = TcpStream::connect(config.upstream_addr).await?;
-                let mut upstream = config.upstream_tls.connect_upstream(upstream_tcp).await?;
+                let client_is_tls = stream_ref.is_tls();
+                let mut upstream = connect_upstream(&config, &telemetry, client_is_tls).await?;
                 upstream.write_all(&raw).await?;
                 upstream.flush().await?;
                 return Ok(());
@@ -212,7 +217,7 @@ pub async fn handle_client_connection(
     let mut client = client_stream.expect("client_stream initialized");
 
     // 2. Connect upstream & optionally upgrade to TLS (`SSLRequest` -> `tokio-rustls`)
-    let mut upstream = match connect_upstream(&config).await {
+    let mut upstream = match connect_upstream(&config, &telemetry, client.is_tls()).await {
         Ok(upstream) => upstream,
         Err(e) => {
             let message = format!("Rowtrap could not connect to PostgreSQL: {e}{}", tls_hint(&e.to_string()));
@@ -237,15 +242,16 @@ pub async fn handle_client_connection(
 
     let mut client_buf = BytesMut::with_capacity(16 * 1024);
     let mut upstream_buf = BytesMut::with_capacity(64 * 1024);
+    let login = Login { config: &config, telemetry: &telemetry, startup: &startup_raw };
     let initial_tx_status =
-        relay_startup_handshake(&mut client, &mut upstream, &mut client_buf, &mut upstream_buf)
+        relay_startup_handshake(&mut client, &mut upstream, &mut client_buf, &mut upstream_buf, login)
             .await?;
 
     let Some(tx_status) = initial_tx_status else {
         return Ok(());
     };
 
-    if let Some(observer) = config.safety.as_ref().and_then(SafetyLog::observer) {
+    if let Some(observer) = config.safety.as_ref().and_then(|log| log.observer(&startup_params)) {
         client = client.observed(observer, &client_buf);
     }
 
@@ -286,9 +292,25 @@ pub async fn handle_client_connection(
     session.run_main_loop().await
 }
 
-async fn connect_upstream(config: &EngineConfig) -> Result<PgStream, WireError> {
+async fn connect_upstream(config: &EngineConfig, telemetry: &Telemetry, client_is_tls: bool) -> Result<PgStream, WireError> {
+    let tls = &config.upstream_tls;
     let tcp = TcpStream::connect(config.upstream_addr).await?;
-    config.upstream_tls.connect_upstream(tcp).await
+    match tls.connect_upstream(tcp, client_is_tls).await {
+        Ok(upstream) => {
+            if tls.wants_tls(client_is_tls) && !upstream.is_tls() {
+                telemetry.upstream_tls_declined.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(upstream)
+        }
+        Err(WireError::UpstreamTls(e)) if tls.plaintext_retry => {
+            debug!("connecting to PostgreSQL without TLS, because the handshake failed: {e}");
+            telemetry.upstream_plaintext_retries.fetch_add(1, Ordering::Relaxed);
+            let tcp = TcpStream::connect(config.upstream_addr).await?;
+            let _ = tcp.set_nodelay(true);
+            Ok(PgStream::Plain(tcp))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Which flag fixes a certificate that Rowtrap doesn't accept.
@@ -332,16 +354,59 @@ fn without_channel_binding(payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 const CHANNEL_BINDING_HELP: &str = "SCRAM channel binding can't pass through Rowtrap, because Rowtrap ends the TLS \
-connection. Add channel_binding=disable to the client's connection settings";
+connection. Add channel_binding=disable to the client's connection settings, or set PGCHANNELBINDING=disable. Or \
+let the client connect with sslmode=disable, and start Rowtrap with --upstream-tls=require";
+
+/// What it takes to start a login over.
+struct Login<'a> {
+    config: &'a EngineConfig,
+    telemetry: &'a Telemetry,
+    startup: &'a [u8],
+}
+
+impl Login<'_> {
+    /// Connects again, without TLS, up to the point where the server asks for a SCRAM login. `None` if
+    /// the server wants something else on such a connection: the client can't be asked twice.
+    async fn restart_without_tls(&self) -> Result<Option<(PgStream, BytesMut)>, WireError> {
+        let tcp = TcpStream::connect(self.config.upstream_addr).await?;
+        let _ = tcp.set_nodelay(true);
+        let mut upstream = PgStream::Plain(tcp);
+        upstream.write_all(self.startup).await?;
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        while let Some(frame) = read_raw_frame(&mut upstream, &mut buf).await? {
+            match frame.tag {
+                b'R' if frame.payload.starts_with(AUTH_SASL) => {
+                    self.telemetry.upstream_plaintext_retries.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some((upstream, buf)));
+                }
+                // The client already has the answer about protocol versions.
+                b'v' | b'N' => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether this first SCRAM message says "I could bind to the TLS connection, but the server can't". A
+/// server that can takes that for an attack and refuses the login.
+fn misses_channel_binding(sasl_initial_response: &[u8]) -> bool {
+    // The mechanism, the length of the message, and the message: `y,,n=user,r=...`
+    let message = sasl_initial_response.strip_prefix(b"SCRAM-SHA-256\0").and_then(|rest| rest.get(4..));
+    message.is_some_and(|m| m.starts_with(b"y,"))
+}
 
 async fn relay_startup_handshake(
     client: &mut PgStream,
     upstream: &mut PgStream,
     client_buf: &mut BytesMut,
     upstream_buf: &mut BytesMut,
+    login: Login<'_>,
 ) -> Result<Option<u8>, WireError> {
     let mut out = BytesMut::with_capacity(1024);
     let mut sasl_offered = false;
+    let can_restart = client.is_tls() && upstream.is_tls() && login.config.upstream_tls.plaintext_retry;
+    let mut binding_removed = false;
     loop {
         tokio::select! {
             backend_res = read_raw_frame(upstream, upstream_buf) => {
@@ -349,9 +414,10 @@ async fn relay_startup_handshake(
                     return Ok(None);
                 };
                 sasl_offered = frame.tag == b'R' && frame.payload.starts_with(AUTH_SASL);
-                if sasl_offered && !client.is_tls() {
+                if sasl_offered && (!client.is_tls() || can_restart) {
                     if let Some(payload) = without_channel_binding(&frame.payload) {
                         frame.payload = payload.into();
+                        binding_removed = true;
                     }
                 }
                 out.clear();
@@ -367,8 +433,16 @@ async fn relay_startup_handshake(
                 let Some(frame) = frontend_res? else {
                     return Ok(None);
                 };
+                let mut refused = sasl_offered && frame.tag == b'p' && frame.payload.starts_with(b"SCRAM-SHA-256-PLUS\0");
+                // Without TLS the server can't bind either, and accepts the login.
+                if can_restart && binding_removed && sasl_offered && frame.tag == b'p' && misses_channel_binding(&frame.payload) {
+                    match login.restart_without_tls().await? {
+                        Some((plain, buf)) => (*upstream, *upstream_buf) = (plain, buf),
+                        None => refused = true,
+                    }
+                }
                 // The server would only say "SCRAM channel binding check failed".
-                if sasl_offered && frame.tag == b'p' && frame.payload.starts_with(b"SCRAM-SHA-256-PLUS\0") {
+                if refused {
                     warn!("{CHANNEL_BINDING_HELP}");
                     refuse_login(client, "28000", CHANNEL_BINDING_HELP).await;
                     return Ok(None);
@@ -493,7 +567,16 @@ impl ConnectionSession {
                     }
                 }
                 fe_res = read_raw_frame(&mut self.client, &mut self.client_buf) => {
-                    let fe_opt = fe_res?;
+                    let fe_opt = match fe_res {
+                        // An app that exits without closing its TLS connection first. Without TLS,
+                        // the same thing is an ordinary end.
+                        Err(WireError::Io(e))
+                            if e.kind() == std::io::ErrorKind::UnexpectedEof && self.client_buf.is_empty() =>
+                        {
+                            None
+                        }
+                        other => other?,
+                    };
                     while !self.upstream_buf.is_empty() {
                         let Some(bframe) = read_raw_frame(&mut self.upstream, &mut self.upstream_buf).await?
                         else {
@@ -4052,5 +4135,45 @@ mod tests {
         for payload in [sasl("SCRAM-SHA-256\0\0"), sasl("SCRAM-SHA-256-PLUS\0\0"), vec![0, 0, 0, 0], vec![0, 0, 0, 11, b'r'], vec![]] {
             assert_eq!(without_channel_binding(&payload), None, "{payload:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    fn offer(names: &[&str]) -> Vec<u8> {
+        let mut out = AUTH_SASL.to_vec();
+        for name in names {
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn only_the_mechanisms_with_channel_binding_are_removed() {
+        let both = offer(&["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"]);
+        assert_eq!(without_channel_binding(&both), Some(offer(&["SCRAM-SHA-256"])));
+        assert_eq!(without_channel_binding(&offer(&["SCRAM-SHA-256"])), None);
+        assert_eq!(without_channel_binding(&offer(&["SCRAM-SHA-256-PLUS"])), None);
+        assert_eq!(without_channel_binding(&5i32.to_be_bytes()), None);
+    }
+
+    #[test]
+    fn a_client_that_misses_channel_binding_is_recognised() {
+        let first = |mechanism: &str, message: &str| {
+            let mut out = mechanism.as_bytes().to_vec();
+            out.push(0);
+            out.extend_from_slice(&(message.len() as i32).to_be_bytes());
+            out.extend_from_slice(message.as_bytes());
+            out
+        };
+        assert!(misses_channel_binding(&first("SCRAM-SHA-256", "y,,n=,r=abc")));
+        assert!(!misses_channel_binding(&first("SCRAM-SHA-256", "n,,n=,r=abc")));
+        assert!(!misses_channel_binding(&first("SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,n=,r=abc")));
+        assert!(!misses_channel_binding(b"SCRAM-SHA-256\0"));
+        assert!(!misses_channel_binding(b"md5abc\0"));
     }
 }

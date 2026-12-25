@@ -127,6 +127,8 @@ impl AsyncWrite for PgStream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamTlsMode {
     Disable,
+    /// `Prefer` for a client that uses TLS itself, `Disable` for one that doesn't.
+    Mirror,
     Prefer,
     Require,
     VerifyCa,
@@ -137,6 +139,8 @@ pub enum UpstreamTlsMode {
 pub struct UpstreamTlsConfig {
     pub mode: UpstreamTlsMode,
     pub server_name: String,
+    /// A connection on which TLS turns out not to work may be made again without it.
+    pub plaintext_retry: bool,
     connector: Option<TlsConnector>,
 }
 
@@ -145,6 +149,7 @@ impl UpstreamTlsConfig {
         Self {
             mode: UpstreamTlsMode::Disable,
             server_name: "localhost".to_owned(),
+            plaintext_retry: false,
             connector: None,
         }
     }
@@ -199,7 +204,7 @@ impl UpstreamTlsConfig {
                     .with_custom_certificate_verifier(verifier)
                     .with_no_client_auth()
             }
-            UpstreamTlsMode::Prefer | UpstreamTlsMode::Require => {
+            UpstreamTlsMode::Mirror | UpstreamTlsMode::Prefer | UpstreamTlsMode::Require => {
                 if ca_pem_path.is_some() {
                     let webpki_verifier = WebPkiServerVerifier::builder_with_provider(
                         Arc::new(roots),
@@ -233,15 +238,24 @@ impl UpstreamTlsConfig {
         Ok(Self {
             mode,
             server_name,
+            plaintext_retry: false,
             connector: Some(TlsConnector::from(Arc::new(client_cfg))),
         })
     }
 
+    pub fn wants_tls(&self, client_is_tls: bool) -> bool {
+        match self.mode {
+            UpstreamTlsMode::Disable => false,
+            UpstreamTlsMode::Mirror => client_is_tls,
+            _ => true,
+        }
+    }
+
     /// Negotiates PostgreSQL `SSLRequest` (`0x04d2162f`) on an open upstream `TcpStream`
     /// and upgrades it to `PgStream::ClientTls` (or keeps `PgStream::Plain` when permitted).
-    pub async fn connect_upstream(&self, mut tcp: TcpStream) -> Result<PgStream, WireError> {
+    pub async fn connect_upstream(&self, mut tcp: TcpStream, client_is_tls: bool) -> Result<PgStream, WireError> {
         let _ = tcp.set_nodelay(true);
-        if self.mode == UpstreamTlsMode::Disable {
+        if !self.wants_tls(client_is_tls) {
             return Ok(PgStream::Plain(tcp));
         }
 
@@ -263,12 +277,13 @@ impl UpstreamTlsConfig {
                 let sni = ServerName::try_from(self.server_name.clone()).map_err(|_| {
                     WireError::Protocol(format!("invalid TLS server name '{}'", self.server_name))
                 })?;
-                let tls_stream = connector.connect(sni, tcp).await.map_err(|e| {
-                    WireError::Protocol(format!("upstream TLS handshake failed: {e}"))
-                })?;
+                let tls_stream = connector
+                    .connect(sni, tcp)
+                    .await
+                    .map_err(|e| WireError::UpstreamTls(e.to_string()))?;
                 Ok(PgStream::ClientTls(Box::new(tls_stream)))
             }
-            b'N' if self.mode == UpstreamTlsMode::Prefer => Ok(PgStream::Plain(tcp)),
+            b'N' if matches!(self.mode, UpstreamTlsMode::Mirror | UpstreamTlsMode::Prefer) => Ok(PgStream::Plain(tcp)),
             b'N' => Err(WireError::Protocol(format!(
                 "upstream PostgreSQL refused SSLRequest ('N') under {:?} mode",
                 self.mode
@@ -278,6 +293,23 @@ impl UpstreamTlsConfig {
             ))),
         }
     }
+}
+
+/// TLS for clients that ask for it but don't check who answers, as with `sslmode=require`: a new key
+/// and self-signed certificate that exist only in the memory of this process.
+pub fn ephemeral_frontend_tls_acceptor() -> Result<TlsAcceptor, WireError> {
+    let failed = |e: rcgen::Error| WireError::Protocol(format!("could not make a TLS certificate: {e}"));
+    let key = rcgen::KeyPair::generate().map_err(failed)?;
+    let names = ["localhost", "127.0.0.1", "::1"].map(str::to_owned);
+    let mut params = rcgen::CertificateParams::new(names).map_err(failed)?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, "Rowtrap test tap");
+    let certificate = params.self_signed(&key).map_err(failed)?;
+    let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    let mut config = frontend_config(vec![certificate.der().clone()], key)?;
+    // PostgreSQL sends no session tickets either.
+    config.send_tls13_tickets = 0;
+    Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 pub fn build_frontend_tls_acceptor(
@@ -314,15 +346,17 @@ pub fn build_frontend_tls_acceptor(
             WireError::Protocol("no private key found in frontend --tls-key file".to_owned())
         })?;
 
+    Ok(TlsAcceptor::from(Arc::new(frontend_config(certs, key)?)))
+}
+
+fn frontend_config(certs: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<ServerConfig, WireError> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let server_cfg = ServerConfig::builder_with_provider(provider)
+    ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| WireError::Protocol(format!("frontend TLS protocol config error: {e}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| WireError::Protocol(format!("frontend TLS cert/key mismatch: {e}")))?;
-
-    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+        .map_err(|e| WireError::Protocol(format!("frontend TLS cert/key mismatch: {e}")))
 }
 
 #[derive(Debug)]
@@ -426,5 +460,73 @@ impl ServerCertVerifier for EncryptOnlyCertVerifier {
         self.provider
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// A server that answers `SSLRequest` with `answer`, and then says what the first byte was and whether
+    /// it came over TLS.
+    async fn server(answer: &'static [u8]) -> (TcpStream, tokio::task::JoinHandle<(u8, bool)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8];
+            tcp.peek(&mut request).await.unwrap();
+            if request[4..] != SSL_REQUEST_CODE.to_be_bytes() {
+                return (tcp.read_u8().await.unwrap(), false);
+            }
+            tcp.read_exact(&mut request).await.unwrap();
+            tcp.write_all(answer).await.unwrap();
+            if answer == b"N" {
+                return (tcp.read_u8().await.unwrap(), false);
+            }
+            let mut tls = ephemeral_frontend_tls_acceptor().unwrap().accept(tcp).await.unwrap();
+            (tls.read_u8().await.unwrap(), true)
+        });
+        (TcpStream::connect(addr).await.unwrap(), task)
+    }
+
+    #[tokio::test]
+    async fn the_server_side_follows_the_client_and_what_the_server_offers() {
+        use UpstreamTlsMode::{Disable, Mirror, Prefer, Require};
+        for (mode, client_is_tls, answer, expected) in [
+            (Mirror, true, b"S", Some(true)),
+            (Mirror, true, b"N", Some(false)),
+            (Mirror, false, b"S", Some(false)),
+            (Prefer, false, b"S", Some(true)),
+            (Prefer, false, b"N", Some(false)),
+            (Require, false, b"S", Some(true)),
+            (Require, true, b"N", None),
+            (Disable, true, b"S", Some(false)),
+        ] {
+            let what = format!("{mode:?}, client TLS {client_is_tls}, server says {}", char::from(answer[0]));
+            let (tcp, task) = server(answer).await;
+            let config = UpstreamTlsConfig::build(mode, "localhost".to_owned(), None).unwrap();
+            let connected = config.connect_upstream(tcp, client_is_tls).await;
+            let Some(tls) = expected else {
+                assert!(connected.is_err(), "{what}");
+                continue;
+            };
+            let mut stream = connected.unwrap();
+            assert_eq!(stream.is_tls(), tls, "{what}");
+            stream.write_all(b"12345678").await.unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(task.await.unwrap(), (b'1', tls), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_checks_certificates_refuses_the_ephemeral_one() {
+        for mode in [UpstreamTlsMode::VerifyCa, UpstreamTlsMode::VerifyFull] {
+            let (tcp, _task) = server(b"S").await;
+            let config = UpstreamTlsConfig::build(mode, "localhost".to_owned(), None).unwrap();
+            let refused = config.connect_upstream(tcp, true).await;
+            assert!(matches!(refused, Err(WireError::UpstreamTls(_))), "{mode:?}");
+        }
     }
 }

@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.4.3"
+version = "1.5.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Rowtrap Authors"]
@@ -20,6 +20,7 @@ bytes = "1.9"
 clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"] }
 getrandom = "0.2"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rustls = "0.23"
 rustls-pemfile = "2.2"
 rustls-pki-types = "1.10"

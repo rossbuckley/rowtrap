@@ -58,7 +58,8 @@ required workflow run; a green gate proves only what its tests observed.
 After installing Rowtrap and starting the test database, add these steps to
 the job that runs the gate. Replace the test command and preserve your actual
 CI policy, baseline and environment. For migrations, run against the base
-schema and add `--block-unsafe-ddl`.
+schema and add `--block-unsafe-ddl`; the Rowtrap action's `base-migrate-command`
+does both.
 
 ```yaml
 - name: Rowtrap gate

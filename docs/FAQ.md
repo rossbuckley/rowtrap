@@ -2,7 +2,7 @@
 
 ## Why a wire tap with no stack traces, instead of Bullet, Prosopite or Squawk?
 
-**Rowtrap needs no instrumentation, so by itself it can't show you the line of code that sent a query.** It only sees the connection. If you have one Rails app, Bullet or Prosopite will point you closer to the cause, and Squawk checks migration files without needing a database.
+**Rowtrap needs no instrumentation, so by itself it can't show you the line of code that sent a query.** It only sees the connection. If you have one Rails app, Bullet or Prosopite will point you closer to the cause, and Squawk checks migration files without needing a database. The README [compares Rowtrap with Squawk and n1scan](../README.md#how-rowtrap-differs).
 
 What you get for that trade-off:
 
@@ -36,15 +36,17 @@ With one or two rows Rowtrap reports nothing. That isn't proof that the code is 
 
 ## Will it spam our CI with false positives?
 
-**It can be wrong, so here is what we measured** on unmodified projects with the default settings:
+**It can be wrong, so we measure it on real projects.** On a build of v1.5.0, with the default settings:
 
 | Suite | Result |
 |---|---|
-| healthchecks, 1,806 tests, 56,181 queries | 0 N+1 chains in each of 3 runs |
-| FastAPI template, 58 tests, about 580 queries | 0 N+1 chains |
-| Umami API suite, 279 tests, about 4,980 queries | 0 chains in 11 of 12 runs, 1 false positive in the other |
+| Healthchecks, listmonk, Umami and the FastAPI template | 0 N+1 chains in every run |
+| Miniflux | 1 or 2 false positives, because its tests run in parallel on one database. 0 when they run one after another |
+| Wagtail and NetBox | many chains, which we did not check one by one |
 
-**The Umami false positive** is an app that re-reads the same rows on every request, for example to check who is signed in. If the pool happens to reuse the connection that listed those rows, it looks like a loop. We also replayed one recorded Umami run 8 times, with its queries packed onto only 2 or 4 connections. v1.2.0 reported exactly the same chains as the last build before pool matching, in 8 of 8 replays, so pool matching added none. But 7 of those 8 contained at least one chain, so a very small pool makes this more likely.
+The README has [the numbers for all seven](../README.md#tested-on-real-suites).
+
+**Umami had one false positive in 12 runs on v1.2.0,** and it can still happen: an app that re-reads the same rows on every request, for example to check who is signed in. If the pool happens to reuse the connection that listed those rows, it looks like a loop. A very small pool makes this more likely.
 
 Three limits matter most here. The [full list](../README.md#limits) is in the README.
 

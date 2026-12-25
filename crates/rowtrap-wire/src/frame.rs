@@ -17,6 +17,8 @@ pub enum WireError {
     Io(#[from] std::io::Error),
     #[error("pgwire protocol error: {0}")]
     Protocol(String),
+    #[error("upstream TLS handshake failed: {0}")]
+    UpstreamTls(String),
 }
 
 #[derive(Debug, Clone)]
