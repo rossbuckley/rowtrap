@@ -1,7 +1,7 @@
 name: gate tests
 
 # Runs the Rust tests, and tests this commit's own build against a real PostgreSQL: the coding agent
-# hook, the ci-gate baselines, migration locks, the choice of the PostgreSQL server, the report's proof
+# hook, the ci-gate baselines, migration locks, the choice of the PostgreSQL server, TLS, the report's proof
 # card and N+1s over a connection pool. (smoke.yml tests the published release.)
 on:
   push:
@@ -74,6 +74,13 @@ jobs:
       # Starts two servers of its own. The runner has PostgreSQL, but not on the PATH.
       - name: Upstream choice tests
         run: PATH="$(ls -d /usr/lib/postgresql/*/bin | tail -1):$PATH" python tests/ci_gate_upstream_test.py
+
+      # Starts two servers of its own too, and connects to them with six drivers.
+      - name: TLS tests
+        run: |
+          pip install --quiet asyncpg==0.32.0 psycopg2-binary==2.9.13
+          npm ci --prefix tests/drivers/node --no-audit --no-fund
+          PATH="$(ls -d /usr/lib/postgresql/*/bin | tail -1):$PATH" python tests/ci_gate_tls_test.py --all-drivers
 
       - name: Proof card tests
         run: python tests/ci_gate_proof_card_test.py

@@ -19,7 +19,7 @@ use rowtrap_engine::{
 };
 use rowtrap_license::{ENV_LICENSE_KEY, FEATURE_CI_GATE, OLD_ENV_LICENSE_KEY, LicenseStatus, resolve_license};
 use rowtrap_wire::{
-    KeyFamily, UpstreamTlsConfig, UpstreamTlsMode, build_frontend_tls_acceptor,
+    KeyFamily, UpstreamTlsConfig, UpstreamTlsMode, build_frontend_tls_acceptor, ephemeral_frontend_tls_acceptor,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -58,8 +58,9 @@ impl From<CliIsolationMode> for IsolationPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliUpstreamTlsMode {
+    Auto,
     Disable,
     Prefer,
     Require,
@@ -67,18 +68,6 @@ enum CliUpstreamTlsMode {
     VerifyCa,
     #[value(name = "verify-full")]
     VerifyFull,
-}
-
-impl From<CliUpstreamTlsMode> for UpstreamTlsMode {
-    fn from(v: CliUpstreamTlsMode) -> Self {
-        match v {
-            CliUpstreamTlsMode::Disable => Self::Disable,
-            CliUpstreamTlsMode::Prefer => Self::Prefer,
-            CliUpstreamTlsMode::Require => Self::Require,
-            CliUpstreamTlsMode::VerifyCa => Self::VerifyCa,
-            CliUpstreamTlsMode::VerifyFull => Self::VerifyFull,
-        }
-    }
 }
 
 /// Upstream connectivity & engine tuning flags shared by `proxy`, `audit` and `ci-gate`.
@@ -109,9 +98,11 @@ struct UpstreamArgs {
     #[arg(long, default_value_t = rowtrap_ast::MAX_INLINE_LIMIT, value_parser = clap::value_parser!(i64).range(0..=rowtrap_ast::MAX_INLINE_LIMIT))]
     inline_limit_max: i64,
 
-    /// Upstream PostgreSQL TLS negotiation mode (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`)
-    #[arg(long, value_enum, default_value_t = CliUpstreamTlsMode::Disable)]
-    upstream_tls: CliUpstreamTlsMode,
+    /// TLS to PostgreSQL. `auto` uses it if the client does and the server offers it; `ci-gate` also
+    /// goes by the sslmode in DATABASE_URL or PGSSLMODE [default: auto for `ci-gate` and `audit`,
+    /// disable for `proxy`]
+    #[arg(long, value_enum)]
+    upstream_tls: Option<CliUpstreamTlsMode>,
 
     /// Custom PEM CA bundle for upstream PostgreSQL TLS verification
     #[arg(long)]
@@ -120,6 +111,19 @@ struct UpstreamArgs {
     /// Optional TLS SNI / hostname override for upstream verification (defaults to the upstream's host)
     #[arg(long)]
     upstream_sni: Option<String>,
+}
+
+/// The certificate that clients see.
+#[derive(Debug, Clone, Args)]
+struct CertificateArgs {
+    /// PEM certificate chain for clients that connect with TLS. Without it, `ci-gate` and `audit` use
+    /// a self-signed one that they make in memory, and `proxy` offers no TLS
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// PEM private key of --tls-cert
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -131,13 +135,8 @@ struct CommonServerArgs {
     #[command(flatten)]
     upstream: UpstreamArgs,
 
-    /// Optional PEM certificate chain enabling frontend PostgreSQL SSLRequest -> 'S' TLS
-    #[arg(long)]
-    tls_cert: Option<PathBuf>,
-
-    /// Optional PEM private key enabling frontend PostgreSQL SSLRequest -> 'S' TLS
-    #[arg(long, requires = "tls_cert")]
-    tls_key: Option<PathBuf>,
+    #[command(flatten)]
+    certificate: CertificateArgs,
 
     /// HTTP endpoint listen address (/metrics, /healthz, /readyz, /control/*)
     #[arg(long, default_value = "127.0.0.1:9432")]
@@ -307,6 +306,9 @@ struct CiGateArgs {
 
     #[command(flatten)]
     upstream: UpstreamArgs,
+
+    #[command(flatten)]
+    certificate: CertificateArgs,
 
     /// HTTP metrics endpoint for the audit tap (port 0 = ephemeral)
     #[arg(long, default_value = "127.0.0.1:0")]
@@ -558,8 +560,8 @@ struct ServerSettings {
     redact_literals: bool,
     /// Serve metrics only: nothing over HTTP may change what the gate records.
     read_only_http: bool,
-    tls_cert: Option<PathBuf>,
-    tls_key: Option<PathBuf>,
+    certificate: CertificateArgs,
+    tls: TlsPlan,
     pgbouncer_compat: bool,
     control_token: Option<String>,
 }
@@ -591,15 +593,12 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
         .upstream_sni
         .clone()
         .unwrap_or_else(|| extract_host_from_endpoint(&s.upstream_label));
-    let upstream_tls = UpstreamTlsConfig::build(
-        s.upstream.upstream_tls.into(),
-        sni_host,
-        s.upstream.upstream_ca.as_deref(),
-    )?;
+    let mut upstream_tls = UpstreamTlsConfig::build(s.tls.upstream, sni_host, s.upstream.upstream_ca.as_deref())?;
+    upstream_tls.plaintext_retry = s.tls.plaintext_retry;
 
-    let frontend_tls = match (&s.tls_cert, &s.tls_key) {
+    let frontend_tls = match (&s.certificate.tls_cert, &s.certificate.tls_key) {
         (Some(cert), Some(key)) => Some(build_frontend_tls_acceptor(cert, key)?),
-        (Some(_), None) => return Err("--tls-cert requires --tls-key".into()),
+        _ if s.tls.offered => Some(ephemeral_frontend_tls_acceptor()?),
         _ => None,
     };
 
@@ -637,7 +636,7 @@ async fn start_server(mode: ProxyMode, s: ServerSettings) -> Result<RunningServe
         frontend_tls.is_some(),
         s.upstream_label,
         s.upstream_addr,
-        s.upstream.upstream_tls,
+        s.tls.upstream,
         isolation,
         s.burst_gap_ms,
         s.upstream.sim_rtt_ms,
@@ -741,6 +740,7 @@ async fn run_long_lived(
         .await?
         .next()
         .ok_or_else(|| format!("could not resolve upstream address '{upstream_label}'"))?;
+    let tls = TlsPlan::new(mode, args.upstream.upstream_tls, None, upstream_addr.ip().is_loopback());
     let server = start_server(
         mode,
         ServerSettings {
@@ -756,8 +756,8 @@ async fn run_long_lived(
             upstream: args.upstream,
             upstream_label: upstream_label.clone(),
             upstream_addr,
-            tls_cert: args.tls_cert,
-            tls_key: args.tls_key,
+            certificate: args.certificate,
+            tls,
             pgbouncer_compat,
             control_token: args.control_token,
         },
@@ -1212,27 +1212,86 @@ fn license_satisfies_gate(status: &LicenseStatus, required: bool) -> bool {
     !required || status.has_feature(FEATURE_CI_GATE)
 }
 
-const TLS_HINT: &str = "ci-gate listens for plain connections on this machine, so use sslmode=disable for this step (--upstream-tls still encrypts the hop to a remote server).";
+const CERTIFICATE_HELP: &str = "To see the queries, Rowtrap has to end the TLS connection with a certificate of its own, which no CA has signed. Clients that check certificates refuse it: with sslmode=verify-ca or verify-full, with a ~/.postgresql/root.crt, and node-postgres (also in Prisma 7) even with sslmode=require. Use sslmode=disable for this step: that connection stays on this machine, and with --upstream-tls=verify-full Rowtrap checks the server instead. With node-postgres, sslmode=no-verify works too. Or give Rowtrap a certificate that your tests trust, with --tls-cert and --tls-key.";
+const NOT_OFFERED_HELP: &str = "With this --upstream-tls, Rowtrap only offers TLS to your tests if DATABASE_URL or PGSSLMODE says sslmode=require. Set that, or leave --upstream-tls out: Rowtrap then also encrypts its connections to the server, if the server offers TLS.";
 
-/// The setting that makes a client insist on TLS, if any. The tap offers none, so say so up front
-/// instead of leaving the user with the driver's "server does not support SSL".
-fn tls_requirement(database_url: &str, pgsslmode: &str) -> Option<String> {
-    const STRICT: [&str; 3] = ["require", "verify-ca", "verify-full"];
-    let from_url = database_url
+/// libpq's `sslmode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SslMode {
+    Disable,
+    Allow,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl SslMode {
+    fn read(value: &str) -> Option<Self> {
+        Some(match value.trim_matches('\'').to_ascii_lowercase().as_str() {
+            "disable" | "false" => Self::Disable,
+            "allow" => Self::Allow,
+            "prefer" => Self::Prefer,
+            // `no-verify` is node-postgres' name for libpq's `require`.
+            "require" | "true" | "no-verify" => Self::Require,
+            "verify-ca" => Self::VerifyCa,
+            "verify-full" => Self::VerifyFull,
+            _ => return None,
+        })
+    }
+}
+
+/// The TLS mode that the tests' settings ask for, and which one. Clients prefer the connection string.
+fn requested_tls(database_url: &str, pgsslmode: &str) -> Option<(&'static str, SslMode)> {
+    database_url
         .split(|c: char| matches!(c, '?' | '&') || c.is_whitespace())
         .filter_map(|kv| kv.split_once('='))
-        .any(|(k, v)| {
-            let v = v.trim_matches('\'').to_ascii_lowercase();
-            match k.to_ascii_lowercase().as_str() {
-                "sslmode" => STRICT.contains(&v.as_str()),
-                "ssl" => v == "true" || STRICT.contains(&v.as_str()),
-                _ => false,
-            }
-        });
-    if from_url {
-        return Some("DATABASE_URL".to_owned());
+        .filter(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "sslmode" | "ssl"))
+        .find_map(|(_, v)| SslMode::read(v))
+        .map(|mode| ("DATABASE_URL", mode))
+        .or_else(|| SslMode::read(pgsslmode.trim()).map(|mode| ("PGSSLMODE", mode)))
+}
+
+/// Which connections to encrypt: the client's to Rowtrap, and Rowtrap's to PostgreSQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TlsPlan {
+    upstream: UpstreamTlsMode,
+    /// If TLS to PostgreSQL doesn't work, connect without it.
+    plaintext_retry: bool,
+    /// Offer TLS to clients, also without --tls-cert.
+    offered: bool,
+}
+
+impl TlsPlan {
+    fn new(mode: ProxyMode, flag: Option<CliUpstreamTlsMode>, wanted: Option<SslMode>, same_machine: bool) -> Self {
+        use CliUpstreamTlsMode as Flag;
+        let tap = mode == ProxyMode::Audit;
+        let flag = flag.unwrap_or(if tap { Flag::Auto } else { Flag::Disable });
+        // Encryption that the user asked for must not go away silently on a network.
+        let insists = wanted.is_some_and(|w| w >= SslMode::Require);
+        let upstream = match flag {
+            Flag::Auto => match wanted {
+                None | Some(SslMode::Allow) => UpstreamTlsMode::Mirror,
+                Some(SslMode::Disable) => UpstreamTlsMode::Disable,
+                Some(SslMode::Prefer | SslMode::Require) => UpstreamTlsMode::Prefer,
+                Some(SslMode::VerifyCa) => UpstreamTlsMode::VerifyCa,
+                Some(SslMode::VerifyFull) => UpstreamTlsMode::VerifyFull,
+            },
+            Flag::Disable => UpstreamTlsMode::Disable,
+            Flag::Prefer => UpstreamTlsMode::Prefer,
+            Flag::Require => UpstreamTlsMode::Require,
+            Flag::VerifyCa => UpstreamTlsMode::VerifyCa,
+            Flag::VerifyFull => UpstreamTlsMode::VerifyFull,
+        };
+        let verifies = matches!(upstream, UpstreamTlsMode::VerifyCa | UpstreamTlsMode::VerifyFull);
+        Self {
+            upstream,
+            plaintext_retry: flag == Flag::Auto && !verifies && (same_machine || (tap && !insists)),
+            // With TLS on both sides, clients that use SCRAM channel binding can't log in. libpq does if
+            // it can, but it is as happy without TLS, unless it was told to insist.
+            offered: tap && (matches!(flag, Flag::Auto | Flag::Disable) || insists),
+        }
     }
-    (!database_url.contains("sslmode=") && STRICT.contains(&pgsslmode)).then(|| format!("PGSSLMODE={pgsslmode}"))
 }
 
 async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
@@ -1312,6 +1371,12 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         find_loops: true,
         redact_literals: !args.report.show_sql_literals,
     });
+    let wanted_tls = requested_tls(
+        &std::env::var("DATABASE_URL").unwrap_or_default(),
+        &std::env::var("PGSSLMODE").unwrap_or_default(),
+    );
+    let wanted_mode = wanted_tls.as_ref().map(|(_, mode)| *mode);
+    let tls = TlsPlan::new(ProxyMode::Audit, args.upstream.upstream_tls, wanted_mode, upstream_addr.ip().is_loopback());
     let server = match start_server(
         ProxyMode::Audit,
         ServerSettings {
@@ -1326,8 +1391,8 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             pool: Some(PoolIndex::new(pool_window(burst_gap))),
             redact_literals: !args.report.show_sql_literals,
             read_only_http: true,
-            tls_cert: None,
-            tls_key: None,
+            certificate: args.certificate.clone(),
+            tls,
             pgbouncer_compat: false,
             control_token: None,
         },
@@ -1368,12 +1433,10 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     cmd.env_remove(ENV_LICENSE_KEY)
         .env_remove(OLD_ENV_LICENSE_KEY)
         .kill_on_drop(true);
-    let tls_requested = tls_requirement(
-        &std::env::var("DATABASE_URL").unwrap_or_default(),
-        &std::env::var("PGSSLMODE").unwrap_or_default(),
-    );
-    if let Some(setting) = &tls_requested {
-        eprintln!("rowtrap ci-gate: hint: {setting} asks for TLS. {TLS_HINT}");
+    if let Some((setting, SslMode::VerifyCa | SslMode::VerifyFull)) = &wanted_tls
+        && args.certificate.tls_cert.is_none()
+    {
+        eprintln!("rowtrap ci-gate: hint: {setting} makes your tests check the server's certificate. {CERTIFICATE_HELP}");
     }
     if let Ok(db_url) = std::env::var("DATABASE_URL") {
         if !db_url.trim().is_empty() {
@@ -1505,11 +1568,25 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     for warning in &report.warnings {
         eprintln!("\nrowtrap ci-gate: WARNING: {warning}\n");
     }
-    let tls_refused = server_telemetry
-        .tls_refused_disconnects
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if tls_requested.is_none() && tls_refused > 0 {
-        eprintln!("rowtrap ci-gate: hint: {tls_refused} connection(s) insisted on TLS and gave up. {TLS_HINT}");
+    let count = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    let failed = report.test_exit_code != Some(0) || report.tap_bypassed;
+    let tls_abandoned = count(&server_telemetry.tls_abandoned);
+    // Clients with sslmode=prefer go on without TLS, so this alone is no problem.
+    if tls_abandoned > 0 && failed && !matches!(wanted_mode, Some(SslMode::VerifyCa | SslMode::VerifyFull)) {
+        eprintln!("rowtrap ci-gate: hint: {tls_abandoned} connection(s) asked for TLS and hung up when they saw the certificate. {CERTIFICATE_HELP}");
+    }
+    let tls_refused = count(&server_telemetry.tls_refused_disconnects);
+    if tls_refused > 0 {
+        eprintln!("rowtrap ci-gate: hint: {tls_refused} connection(s) insisted on TLS and gave up. {NOT_OFFERED_HELP}");
+    }
+    if let Some((setting, SslMode::Require)) = &wanted_tls
+        && count(&server_telemetry.upstream_tls_declined) > 0
+    {
+        eprintln!("rowtrap ci-gate: note: {setting} asks for TLS, but {upstream_label} doesn't offer it, so Rowtrap's connections to it were not encrypted. Without Rowtrap, your tests would refuse this server");
+    }
+    let plaintext_retries = count(&server_telemetry.upstream_plaintext_retries);
+    if plaintext_retries > 0 {
+        eprintln!("rowtrap ci-gate: note: {plaintext_retries} connection(s) to {upstream_label} went without TLS, because their logins can't pass through a tap with it (SCRAM channel binding, or a failed handshake). To encrypt them, add channel_binding=disable to the connection settings of your tests");
     }
     for notice in &report.truncation_notices {
         eprintln!("  - {notice}");
@@ -1647,28 +1724,52 @@ mod tests {
     }
 
     #[test]
-    fn tls_requirement_is_recognised() {
-        for url in [
-            "postgresql://u@h/db?sslmode=require",
-            "postgresql://u@h/db?a=1&sslmode=verify-full",
-            "host=h sslmode='verify-ca'",
-            "postgresql+asyncpg://u@h/db?ssl=require",
-            "postgres://u@h/db?ssl=true",
+    fn the_tls_mode_is_read_from_the_settings_of_the_tests() {
+        let mode = |url: &str, pgsslmode: &str| requested_tls(url, pgsslmode).map(|(_, mode)| mode);
+        for (url, expected) in [
+            ("postgresql://u@h/db?sslmode=require", Some(SslMode::Require)),
+            ("postgresql://u@h/db?a=1&sslmode=verify-full", Some(SslMode::VerifyFull)),
+            ("host=h sslmode='verify-ca'", Some(SslMode::VerifyCa)),
+            ("postgresql+asyncpg://u@h/db?ssl=require", Some(SslMode::Require)),
+            ("postgres://u@h/db?ssl=true", Some(SslMode::Require)),
+            ("postgresql://u@h/db?sslmode=no-verify", Some(SslMode::Require)),
+            ("postgresql://u@h/db?SSLMODE=Require", Some(SslMode::Require)),
+            ("postgresql://u@h/db?sslmode=disable", Some(SslMode::Disable)),
+            ("postgresql://u@h/db?sslmode=prefer&ssl=false", Some(SslMode::Prefer)),
+            ("postgresql://u:sslmode@h/require", None),
+            ("postgresql://u@h/db", None),
+            ("", None),
         ] {
-            // The value is not shown: it could be a part of a badly encoded password.
-            assert_eq!(tls_requirement(url, "").as_deref(), Some("DATABASE_URL"), "{url}");
+            assert_eq!(mode(url, ""), expected, "{url}");
         }
-        for url in [
-            "",
-            "postgresql://u@h/db",
-            "postgresql://u@h/db?sslmode=disable",
-            "postgresql://u@h/db?sslmode=prefer&ssl=false",
-            "postgresql://u:sslmode@h/require",
-        ] {
-            assert!(tls_requirement(url, "").is_none(), "{url}");
-        }
-        assert!(tls_requirement("postgresql://u@h/db", "require").is_some());
-        assert!(tls_requirement("postgresql://u@h/db?sslmode=disable", "require").is_none());
+        assert_eq!(mode("postgresql://u@h/db", "require"), Some(SslMode::Require));
+        assert_eq!(mode("postgresql://u@h/db?sslmode=disable", "require"), Some(SslMode::Disable));
+        assert_eq!(requested_tls("postgresql://u@h/db", "prefer").unwrap().0, "PGSSLMODE");
+    }
+
+    #[test]
+    fn tls_follows_the_client_unless_a_flag_says_otherwise() {
+        use CliUpstreamTlsMode as Flag;
+        use UpstreamTlsMode as Up;
+        let plan = |mode, flag, wanted, same_machine| {
+            let p = TlsPlan::new(mode, flag, wanted, same_machine);
+            (p.upstream, p.plaintext_retry, p.offered)
+        };
+        let tap = |flag, wanted, same_machine| plan(ProxyMode::Audit, flag, wanted, same_machine);
+        assert_eq!(tap(None, None, false), (Up::Mirror, true, true));
+        assert_eq!(tap(Some(Flag::Auto), Some(SslMode::Prefer), false), (Up::Prefer, true, true));
+        // Asked for on a network: never dropped without a word.
+        assert_eq!(tap(None, Some(SslMode::Require), false), (Up::Prefer, false, true));
+        assert_eq!(tap(None, Some(SslMode::Require), true), (Up::Prefer, true, true));
+        assert_eq!(tap(None, Some(SslMode::VerifyFull), true), (Up::VerifyFull, false, true));
+        assert_eq!(tap(None, Some(SslMode::Disable), true).0, Up::Disable);
+        // As before v1.5.0, clients that can do without TLS get none if the flag makes the server's strict.
+        assert_eq!(tap(Some(Flag::Require), None, true), (Up::Require, false, false));
+        assert_eq!(tap(Some(Flag::VerifyFull), Some(SslMode::Require), true), (Up::VerifyFull, false, true));
+        assert_eq!(tap(Some(Flag::Disable), Some(SslMode::Require), true), (Up::Disable, false, true));
+        // `proxy` is as it was.
+        assert_eq!(plan(ProxyMode::Proxy, None, None, true), (Up::Disable, false, false));
+        assert_eq!(plan(ProxyMode::Proxy, Some(Flag::Auto), None, false), (Up::Mirror, false, false));
     }
 
     #[test]

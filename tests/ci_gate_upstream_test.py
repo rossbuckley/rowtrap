@@ -123,7 +123,7 @@ def main() -> int:
         written = "".join(file.read_text() for file in run.files if file.exists())
         check("no output or report shows credentials or parameters", run.server == "server B" and "$DATABASE_URL" in written and not any(s in run.out + run.err + written for s in SECRETS), run)
         run = Gate(folder, {"DATABASE_URL": f"{url}&sslmode=require"})
-        check("  nor does the hint about TLS", "DATABASE_URL asks for TLS" in run.err and not any(s in run.err.split("psql: error")[0] for s in SECRETS), run)
+        check("  nor does the note about TLS", run.server == "server B" and "DATABASE_URL asks for TLS, but" in run.err and not any(s in run.err for s in SECRETS), run)
 
         # The agent hook passes --upstream only when ROWTRAP_UPSTREAM is set.
         tools, work = folder / "bin", folder / "work"
