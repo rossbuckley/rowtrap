@@ -44,6 +44,18 @@ inputs:
     description: "Set to true, together with block-unsafe-ddl, to also fail on DDL that waits for a SHARE or stronger lock on an existing table while no lock_timeout is set."
     required: false
     default: "false"
+  fail-on-all-exempt-ddl:
+    description: "Set to true, together with block-unsafe-ddl, to fail with exit code 4 if only tables created in the same run were changed, so no existing table was checked. By default that is a warning."
+    required: false
+    default: "false"
+  base-migrate-command:
+    description: "Command that migrates the database, such as `alembic upgrade head`. It runs first, on your base branch's code and without Rowtrap, so that only the new migrations of this pull request are checked. Turns on block-unsafe-ddl. The database has to be empty."
+    required: false
+    default: ""
+  base-ref:
+    description: "Branch, tag or commit for base-migrate-command. Empty = the pull request's base branch, else main."
+    required: false
+    default: ""
   burst-gap-ms:
     description: "Longest pause in milliseconds between two queries of the same N+1 loop. Raise it if your tests do slow work per row. Empty = Rowtrap's default (500)."
     required: false
@@ -75,8 +87,8 @@ inputs:
 
 outputs:
   exit-code:
-    description: "ci-gate exit code: 0 pass, 2 policy violation (N+1, unbounded SELECT or migration lock), otherwise the test command's own code (3 license, 4 internal error or no queries intercepted)."
-    value: ${{ steps.gate.outputs.exit-code }}
+    description: "ci-gate exit code: 0 pass, 2 policy violation (N+1, unbounded SELECT or migration lock), otherwise the test command's own code (3 license, 4 internal error, base-migrate-command failed, or nothing was checked)."
+    value: ${{ steps.gate.outputs.exit-code || steps.base.outputs.exit-code }}
   markdown-report:
     value: ${{ steps.gate.outputs.markdown }}
     description: "Path to the Markdown report."
@@ -163,6 +175,76 @@ runs:
           echo "path=${ACTION_ROOT}/target/release/rowtrap" >> "${GITHUB_OUTPUT}"
         fi
 
+    # A step of its own, so that the licence key is not in the environment of the base branch's code.
+    - name: Migrate the database to the base branch
+      id: base
+      if: inputs.base-migrate-command != ''
+      shell: bash
+      env:
+        ROWTRAP_BASE_MIGRATE_COMMAND: ${{ inputs.base-migrate-command }}
+        ROWTRAP_BASE_REF: ${{ inputs.base-ref }}
+      run: |
+        set -uo pipefail
+        stop() {
+          echo "::error::$1"
+          echo "exit-code=4" >> "${GITHUB_OUTPUT}"
+          exit 4
+        }
+        # In a container job, the checkout belongs to another user.
+        repo="$(pwd)"
+        in_repo() { git -c "safe.directory=${repo}" -C "${repo}" "$@"; }
+        in_repo rev-parse --verify --quiet 'HEAD^{commit}' > /dev/null || stop "base-migrate-command needs a git checkout. Run actions/checkout first."
+
+        # Fetching with a depth would cut a full clone short.
+        depth=()
+        if [ "$(in_repo rev-parse --is-shallow-repository)" = "true" ]; then depth=(--depth=1); fi
+        fetch() { in_repo fetch --quiet --no-tags ${depth[@]+"${depth[@]}"} origin "$1"; }
+
+        base=""
+        from=""
+        # GitHub checks out the merge of a pull request into its base branch. The first parent is that
+        # branch as it was then. It may have new migrations by now, which this checkout does not have.
+        parents="$(in_repo cat-file -p HEAD | awk '/^$/ { body = 1 } !body && $1 == "parent" { print $2 }')"
+        if [ -z "${ROWTRAP_BASE_REF}" ] && [ -n "${GITHUB_BASE_REF:-}" ] \
+          && [ "$(in_repo rev-parse HEAD)" = "${GITHUB_SHA:-}" ] && [ "$(wc -w <<< "${parents}")" -eq 2 ]; then
+          base="$(head -n 1 <<< "${parents}")"
+          from="${GITHUB_BASE_REF}"
+          in_repo cat-file -e "${base}^{commit}" 2> /dev/null || fetch "${base}" || stop "Could not fetch ${base}, the base of this pull request."
+        else
+          from="${ROWTRAP_BASE_REF:-${GITHUB_BASE_REF:-main}}"
+          from="${from#origin/}"
+          if fetch "${from}"; then
+            base="$(in_repo rev-parse FETCH_HEAD)"
+          else
+            base="$(in_repo rev-parse --verify --quiet "origin/${from}^{commit}" || in_repo rev-parse --verify --quiet "${from}^{commit}")" \
+              || stop "Could not find ${from}. Set base-ref to the branch that your database is migrated to before this change."
+          fi
+          # Where this branch started, if the clone goes back that far.
+          if start="$(in_repo merge-base HEAD "${base}" 2> /dev/null)"; then
+            base="${start}"
+          else
+            echo "This clone is too shallow to tell where the branch started, so the newest ${from} is used. If that has migrations which this branch doesn't, check out with fetch-depth: 0."
+          fi
+        fi
+        if [ "${base}" = "$(in_repo rev-parse HEAD)" ]; then
+          echo "::warning::This commit is part of ${from} already, so base-migrate-command leaves no new migration to check."
+        fi
+
+        folder="$(mktemp -d "${RUNNER_TEMP:-/tmp}/rowtrap-base.XXXXXX")"
+        clean_up() {
+          in_repo worktree remove --force "${folder}/repo" > /dev/null 2>&1 || true
+          rm -rf "${folder}"
+          in_repo worktree prune || true
+        }
+        trap clean_up EXIT
+        in_repo worktree add --quiet --detach "${folder}/repo" "${base}" || stop "Could not check out ${base}."
+        echo "Migrating the database to ${from} (${base}), without Rowtrap: ${ROWTRAP_BASE_MIGRATE_COMMAND}"
+        rc=0
+        (cd "${folder}/repo" && bash -c "${ROWTRAP_BASE_MIGRATE_COMMAND}") || rc=$?
+        if [ "${rc}" -ne 0 ]; then
+          stop "base-migrate-command failed with exit code ${rc} on ${from} (${base}), so Rowtrap did not run. It runs in a clean checkout of that commit: installed dependencies and files that are not committed are not in it."
+        fi
+
     - name: Run tests behind the Rowtrap gate
       id: gate
       shell: bash
@@ -178,6 +260,8 @@ runs:
         ROWTRAP_BASELINE: ${{ inputs.baseline }}
         ROWTRAP_BLOCK_DDL: ${{ inputs.block-unsafe-ddl }}
         ROWTRAP_REQUIRE_LOCK_TIMEOUT_INPUT: ${{ inputs.require-lock-timeout }}
+        ROWTRAP_FAIL_ON_ALL_EXEMPT_INPUT: ${{ inputs.fail-on-all-exempt-ddl }}
+        ROWTRAP_BASE_MIGRATE_COMMAND: ${{ inputs.base-migrate-command }}
         ROWTRAP_BURST_GAP_MS_INPUT: ${{ inputs.burst-gap-ms }}
         ROWTRAP_ALLOW_ZERO: ${{ inputs.allow-zero-queries }}
         ROWTRAP_LICENSE_KEY: ${{ inputs.license-key }}
@@ -201,8 +285,9 @@ runs:
         if [ -n "${ROWTRAP_MAX_UNBOUNDED}" ]; then args+=(--max-unbounded-rows "${ROWTRAP_MAX_UNBOUNDED}"); fi
         if [ -n "${ROWTRAP_MAX_LOOPS}" ]; then args+=(--max-possible-loops "${ROWTRAP_MAX_LOOPS}"); fi
         if [ -n "${ROWTRAP_BASELINE}" ]; then args+=(--baseline "${ROWTRAP_BASELINE}"); fi
-        if [ "${ROWTRAP_BLOCK_DDL}" = "true" ]; then args+=(--block-unsafe-ddl); fi
+        if [ "${ROWTRAP_BLOCK_DDL}" = "true" ] || [ -n "${ROWTRAP_BASE_MIGRATE_COMMAND}" ]; then args+=(--block-unsafe-ddl); fi
         if [ "${ROWTRAP_REQUIRE_LOCK_TIMEOUT_INPUT}" = "true" ]; then args+=(--require-lock-timeout); fi
+        if [ "${ROWTRAP_FAIL_ON_ALL_EXEMPT_INPUT}" = "true" ]; then args+=(--fail-on-all-exempt-ddl); fi
         if [ -n "${ROWTRAP_BURST_GAP_MS_INPUT}" ]; then args+=(--burst-gap-ms "${ROWTRAP_BURST_GAP_MS_INPUT}"); fi
         if [ "${ROWTRAP_ALLOW_ZERO}" = "true" ]; then args+=(--allow-zero-queries); fi
         if [ "${ROWTRAP_REPO_PRIVATE}" = "true" ]; then args+=(--require-license); fi

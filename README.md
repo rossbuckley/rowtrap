@@ -154,24 +154,47 @@ If the port is written into your settings, use [this recipe](#the-test-database-
 
 ### Check your migrations
 
-Turn on `block-unsafe-ddl` in the step that runs your migrations:
+Give Rowtrap your migration command twice: once to build your base branch's schema, and once to check what your pull request adds to it.
 
 ```yaml
+- uses: actions/checkout@v4
 - uses: rossbuckley/rowtrap@v1.4.3
   env:
-    DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/app_test"
+    DATABASE_URL: "postgresql://postgres:postgres@127.0.0.1:5432/migration_check" # empty
   with:
     upstream: "127.0.0.1:5432"
+    base-migrate-command: "alembic upgrade head"
     test-command: "alembic upgrade head"
-    block-unsafe-ddl: "true"
     license-key: ${{ secrets.ROWTRAP_LICENSE_KEY }} # private repositories only
 ```
 
-It flags `CREATE INDEX` and `DROP INDEX` without `CONCURRENTLY`, `FOREIGN KEY` and `CHECK` constraints added without `NOT VALID`, and `ALTER COLUMN … TYPE`.
+`base-migrate-command` runs first, in a temporary checkout of the base branch and without Rowtrap. Then `test-command` runs your branch's migrations behind the gate, so only the new ones are checked, against tables that your app already uses. For Django, use `python manage.py migrate` in both lines.
+
+- **It needs an empty database,** not the one your tests use.
+- **Only committed files are in that checkout.** Install dependencies in an earlier step. For tools that look for them next to the code, install them there too: `npm ci && npx prisma migrate deploy`.
+- **The base** is the commit that GitHub merged your pull request with. In other workflows it is `main`, or the branch, tag or commit in `base-ref`; use `fetch-depth: 0` there.
+
+If your database already has the old schema, leave `base-migrate-command` out and set `block-unsafe-ddl: "true"` instead.
+
+**What it flags** on tables from before the run:
+
+| Statement | Why | Instead |
+|---|---|---|
+| `CREATE INDEX`, `REINDEX` without `CONCURRENTLY` | writes wait for the whole build | `CONCURRENTLY`, outside a transaction |
+| `DROP INDEX`, `DETACH PARTITION` without `CONCURRENTLY` | waits for every open transaction on the table, and everything else waits behind it | `CONCURRENTLY`, outside a transaction |
+| `ADD … FOREIGN KEY`, `ADD … CHECK` without `NOT VALID` | every row is checked under the lock | `NOT VALID`, then `VALIDATE CONSTRAINT` later |
+| `ALTER COLUMN … SET NOT NULL` | every row is checked, and reads wait too | `CHECK (col IS NOT NULL) NOT VALID`, `VALIDATE CONSTRAINT`, then `SET NOT NULL`, in three transactions |
+| `ADD … UNIQUE`, `ADD … PRIMARY KEY` without `USING INDEX` | builds an index while reads wait too | `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT … USING INDEX` |
+| `ADD COLUMN … REFERENCES` | locks both tables, and with a `DEFAULT` checks every row | add the column, then the foreign key as above |
+| `ADD COLUMN` with a volatile `DEFAULT`, `serial` or identity | rewrites the table: each row gets its own value | add the column, then `SET DEFAULT`, then backfill in batches |
+| `ALTER COLUMN … TYPE` | can rewrite the table | new column, backfill, switch over |
+| `VACUUM FULL` | rewrites the table while reads wait too | plain `VACUUM` |
+
+**A `lock_timeout` for every migration.** Even a quick `ALTER TABLE` has to wait for its lock, and everything that needs the table queues up behind it. Set `require-lock-timeout: "true"` to also fail on DDL that waits for a `SHARE` or stronger lock on an existing table while no `lock_timeout` is set. Rowtrap reads `SET`, `SET LOCAL`, `RESET` and the connection options (`PGOPTIONS`), and follows transactions and savepoints.
 
 **Locks add up within a transaction.** By itself, `CREATE INDEX` blocks writes but not reads. After an `ALTER TABLE` in the same transaction, PostgreSQL still holds that statement's `ACCESS EXCLUSIVE` lock until `COMMIT`, so reads wait too while the index is built. The report then says so, and names the table, also if the index is on another one. It can't say for how long: Rowtrap sees the statements, not how many rows a table has. On an empty or small table, or with a partial index, a build can finish in milliseconds.
 
-**Start from a database that already has your main branch's schema**, so that the new migrations are checked against tables your app already uses. A table created earlier in the same run is exempt, because no deployed code can be using it yet. If you replay your full history on an empty database, that is every table: the step passes, but it has checked nothing. The report says how many statements were exempt. [How to run only the new migrations](#check-only-the-new-migrations)
+**New tables are exempt,** because no deployed code can be using them yet. Replay your full history on an empty database, and that is every table: nothing gets checked. If that happens, the log, the proof card and the JSON report warn you, and with `fail-on-all-exempt-ddl: "true"` the step exits `4`. A pull request that only adds new tables looks the same, so leave that off if you use `base-migrate-command`.
 
 ## Real-world recipes
 
@@ -187,7 +210,7 @@ If your tests still reach a database without going through Rowtrap, the gate exi
 
 ### Check only the new migrations
 
-If your test suite builds its schema from an empty database, every table is new, and [new tables are exempt](#check-your-migrations). So build the base branch's schema first, without Rowtrap, and then run your branch's migrations behind the gate. With Alembic, on an empty test database and with your work committed:
+In GitHub Actions, [`base-migrate-command`](#check-your-migrations) does this for you. Elsewhere, build the base branch's schema first, without Rowtrap, and then run your branch's migrations behind the gate. With Alembic, on an empty test database and with your work committed:
 
 ```bash
 git checkout -q origin/main && alembic upgrade head && git checkout -q -
@@ -197,7 +220,7 @@ git checkout -q origin/main && alembic upgrade head && git checkout -q -
 rowtrap ci-gate --block-unsafe-ddl -- alembic upgrade head
 ```
 
-Now `alembic` runs only the migrations that `main` doesn't have, against tables your app already uses. Locks on them are found, including an `ALTER TABLE` and a `CREATE INDEX` in one transaction. For Django, use `python manage.py migrate` in both steps. In GitHub Actions, check out with `fetch-depth: 0`, so that `origin/main` is there.
+Now `alembic` runs only the migrations that `main` doesn't have, against tables your app already uses. Locks on them are found, including an `ALTER TABLE` and a `CREATE INDEX` in one transaction. For Django, use `python manage.py migrate` in both steps.
 
 ## Claude Code and Cursor (Grok Build)
 
@@ -414,7 +437,9 @@ A clean result means little if the gate can't fail, so [this repository's smoke 
 - **N+1: some query forms are not matched:** `IN (…)` or `= ANY(…)` with a single id, `SELECT EXISTS (…)`, SQL-level `PREPARE`/`EXECUTE`, and one `INSERT` per row.
 - **N+1: loops that lock rows, write or commit on every pass are found from v1.4.0 on.** One form is still missed: if each pass writes something and then also reads a new list of 2 or more rows that doesn't belong to the loop, the loop ends there.
 - **Unbounded `SELECT`: your test data has to reach the threshold.** Rowtrap counts the rows a query really returned; it doesn't guess from the SQL. If your fixtures are small, lower `max-unbounded-rows`, for example to `"100"`. Any `LIMIT` counts as a bound, however large. Catalog queries, migration bookkeeping tables, `COPY` and cursors are ignored.
-- **Migration locks: only the statements listed above are checked,** and only when they are sent as SQL. `SET NOT NULL`, `UNIQUE` constraints, `REINDEX`, `VACUUM FULL` and a foreign key added inline with a new column are examples of risky statements it does not check. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. Rowtrap can't know how big your production table is, so it also flags changes that would be quick on a small one.
+- **Migration locks: only [the statements in the table above](#check-your-migrations) are checked,** and only when they are sent as SQL. These also go through a whole table under a strong lock, and are not checked: `ADD COLUMN … CHECK (…)`, `ADD COLUMN … GENERATED ALWAYS AS (…) STORED`, `ATTACH PARTITION`, `EXCLUDE` constraints and `CLUSTER`. A default that calls your own function is not recognised as volatile. DDL inside a `DO` block or a function is not seen. New tables are recognised by schema and name, and a `search_path` set in the connection options is not seen. Rowtrap can't know how big your production table is, so it also flags changes that would be quick on a small one.
+- **Migration locks: `SET NOT NULL` is only accepted if this run validated a constraint on the table first.** If you validated the `CHECK` in an earlier pull request, PostgreSQL skips the scan, but Rowtrap can't see that and still flags it. Run the migration with `PGOPTIONS="-c client_min_messages=debug1"`: PostgreSQL then says that the `CHECK` was enough, and Rowtrap listens.
+- **Migration locks: a `lock_timeout` set for the role or database, or with `set_config()`, is not seen.** `TRUNCATE` and `LOCK TABLE` don't need one, because applications and tests use them too.
 - **Migration locks: locks held by earlier statements are only added to `CREATE INDEX` findings.** Rowtrap reads them from `ALTER TABLE`, `DROP TABLE`, `DROP INDEX`, `TRUNCATE` and `LOCK TABLE`, and follows `COMMIT`, `ROLLBACK` and savepoints. It does not name tables that PostgreSQL locks along with the one in the statement, such as partitions or the other side of a dropped foreign key. If the client hides notices, `… IF EXISTS` on a missing table looks like a lock on it.
 - **Query-heavy suites run slower.** The healthchecks suite (56,181 queries) took about 17% longer behind Rowtrap: 12.7 s instead of 10.8 s, the average of three runs each on an Apple M5 laptop.
 - **Waste summary: some queries fit two N+1s.** The table then counts them in both, the headline once, and the report says so. It can tell for the first 4,096 different child queries of a run. The terminal lists the 5 most expensive chains and says how many more there are; the job summary and the JSON report list all of them.
@@ -434,7 +459,11 @@ A clean result means little if the gate can't fail, so [this repository's smoke 
 | `baseline` | `--baseline` | none | file of known N+1s and unbounded `SELECT`s that don't fail the build ([how](#already-have-problems)); from v1.2.0 |
 | — | `--write-baseline` | — | write that file from this run, and pass if the tests passed; from v1.2.0 |
 | `max-possible-loops` | `--max-possible-loops` | list only | fail when there are more [possible loops](#possible-loops) than this; from v1.4.0 |
-| `block-unsafe-ddl` | `--block-unsafe-ddl` | `false` | fail on migration statements that take dangerous locks |
+| `block-unsafe-ddl` | `--block-unsafe-ddl` | `false` | fail on [migration statements that take dangerous locks](#check-your-migrations) |
+| `base-migrate-command` | — | none | build the base branch's schema first, without Rowtrap, and turn on `block-unsafe-ddl` |
+| `base-ref` | — | the pull request's base, else `main` | branch, tag or commit for `base-migrate-command` |
+| `require-lock-timeout` | `--require-lock-timeout` | `false` | with `block-unsafe-ddl`: also fail on DDL that waits for a lock while no `lock_timeout` is set |
+| `fail-on-all-exempt-ddl` | `--fail-on-all-exempt-ddl` | `false` | with `block-unsafe-ddl`: exit `4` if only tables created in the same run were changed |
 | `max-eliminated-queries` | `--max-eliminated-queries` | unlimited | redundant queries allowed |
 | `max-amplification` | `--max-amplification` | unlimited | child queries issued ÷ child queries needed, per chain |
 | `burst-gap-ms` | `--burst-gap-ms` | `500` | longest pause, in milliseconds, between two queries of the same loop |
@@ -452,7 +481,7 @@ Your test command also receives `ROWTRAP_HOST`, `ROWTRAP_PORT` and `ROWTRAP_ADDR
 | `0` | tests passed, policy passed |
 | `2` | tests passed, but a check failed: N+1, unbounded `SELECT` or migration lock |
 | `3` | licence error |
-| `4` | nothing was checked: no queries went through the tap, the baseline file is missing or invalid, it is unclear which server to use, or an internal error |
+| `4` | nothing was checked: no queries went through the tap, the baseline file is missing or invalid, it is unclear which server to use, `base-migrate-command` failed, only new tables were changed (with `fail-on-all-exempt-ddl`), or an internal error |
 | other | your test command failed; its own exit code is kept |
 
 ## Run it locally or in other CI

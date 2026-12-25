@@ -345,6 +345,11 @@ struct CiGateArgs {
     #[arg(long, default_value_t = false, requires = "block_unsafe_ddl")]
     require_lock_timeout: bool,
 
+    /// Exit 4 if the migration check only saw tables created in the same run, which are exempt. By
+    /// default it warns and passes. A change that only adds new tables looks the same
+    #[arg(long, default_value_t = false, requires = "block_unsafe_ddl")]
+    fail_on_all_exempt_ddl: bool,
+
     /// Fail if more queries than this repeat with different values without an earlier result that
     /// the values came from. By default they are only listed, because a test that loads several
     /// records one by one looks the same
@@ -1428,6 +1433,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
             max_unbounded_rows: args.max_unbounded_rows,
             block_unsafe_ddl: args.block_unsafe_ddl,
             require_lock_timeout: args.require_lock_timeout,
+            fail_on_all_exempt_ddl: args.fail_on_all_exempt_ddl,
             max_possible_loops: args.max_possible_loops,
         },
         shown_command,
@@ -1496,6 +1502,9 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
     if report.tap_bypassed {
         eprintln!("  - {TAP_BYPASSED_HELP}");
     }
+    for warning in &report.warnings {
+        eprintln!("\nrowtrap ci-gate: WARNING: {warning}\n");
+    }
     let tls_refused = server_telemetry
         .tls_refused_disconnects
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -1527,7 +1536,7 @@ async fn run_ci_gate(args: CiGateArgs) -> ExitCode {
         let origin = s.origin.as_ref().map(|o| format!(" (called from {})", o.label()));
         eprintln!("  - unbounded SELECT: {} rows: {}{}", s.max_rows, s.sql, origin.unwrap_or_default());
     }
-    if report.safety.ddl_on_new_tables > 0 {
+    if report.safety.ddl_on_new_tables > 0 && !report.all_ddl_exempt {
         eprintln!("  - migration check: {}", new_table_note(report.safety.ddl_on_new_tables));
     }
     for d in report.safety.unsafe_ddl.iter().take(5) {

@@ -68,6 +68,9 @@ jobs:
       - name: Migration rule tests
         run: python tests/ci_gate_ddl_test.py
 
+      - name: Base branch migration tests
+        run: python tests/ci_gate_base_migrate_test.py
+
       # Starts two servers of its own. The runner has PostgreSQL, but not on the PATH.
       - name: Upstream choice tests
         run: PATH="$(ls -d /usr/lib/postgresql/*/bin | tail -1):$PATH" python tests/ci_gate_upstream_test.py

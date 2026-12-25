@@ -507,6 +507,7 @@ pub struct CiPolicy {
     pub max_unbounded_rows: u64,
     pub block_unsafe_ddl: bool,
     pub require_lock_timeout: bool,
+    pub fail_on_all_exempt_ddl: bool,
     /// `None` = possible loops are listed, and never fail the run.
     pub max_possible_loops: Option<u64>,
 }
@@ -535,6 +536,7 @@ impl PolicyCheck {
                 "{RULE_LOCK_TIMEOUT}: {} migration statement(s) wait for a lock without a lock_timeout",
                 self.observed
             ),
+            RULE_ALL_EXEMPT => format!("{RULE_ALL_EXEMPT}: {}", self.observed),
             _ => format!(
                 "{} exceeded: observed {} > limit {}",
                 self.rule, self.observed, self.limit
@@ -549,6 +551,7 @@ const RULE_AMPLIFICATION: &str = "max-amplification";
 const RULE_UNBOUNDED: &str = "max-unbounded-rows";
 const RULE_DDL: &str = "block-unsafe-ddl";
 const RULE_LOCK_TIMEOUT: &str = "require-lock-timeout";
+const RULE_ALL_EXEMPT: &str = "fail-on-all-exempt-ddl";
 const RULE_LOOPS: &str = "max-possible-loops";
 const LOOPS_LISTED: usize = 10;
 
@@ -575,6 +578,14 @@ pub fn new_table_note(n: u64) -> String {
         "{n} statement(s) were not counted because their table was created earlier in this run, so your deployed app cannot be using it yet. On an empty database that is true of every table: to check new migrations, apply your main branch's migrations first and gate only the new ones."
     )
 }
+
+/// The migration check ran, but all it saw were new tables. Without this, that looks like a clean result.
+pub fn all_exempt_warning(n: u64) -> String {
+    format!(
+        "No existing table was checked. All {} that would be risky changed tables that were created earlier in this run, which are exempt. That is what a fresh CI database looks like when every migration runs from scratch, and a dangerous migration passes there too. Apply your base branch's migrations first, outside Rowtrap, and gate only the new ones: the action input base-migrate-command does both. If this change only adds new tables, there was nothing to check.",
+        counted(n, "migration statement")
+    )
+}
 /// Printed below the migration locks.
 const LOCK_NOTE: &str = "Rowtrap sees the statements, not how many rows a table has or how long a lock is held. On an empty or small table, or with a partial index, a build can finish in milliseconds.";
 const UNBOUNDED_FIX: &str = "Add a LIMIT and paginate, or stream the rows with a cursor. The result grows with the table, so production returns far more than the test data does.";
@@ -591,6 +602,10 @@ pub struct CiGateReport {
     pub violating_chain_ranks: Vec<usize>,
     /// The tests passed but sent nothing through the tap, so no policy was actually checked.
     pub tap_bypassed: bool,
+    /// The migration check saw no change to a table from before the run, only exempt ones.
+    pub all_ddl_exempt: bool,
+    /// What a reader must know to not misread the verdict.
+    pub warnings: Vec<String>,
     pub safety: SafetyFindings,
     /// One sentence for each category that has more findings than are listed.
     pub truncation_notices: Vec<String>,
@@ -606,6 +621,8 @@ pub struct CiGateReport {
 pub const EXIT_POLICY_VIOLATION: i32 = 2;
 /// The gate could not do its job: here, because no query reached the tap.
 pub const EXIT_TAP_BYPASSED: i32 = 4;
+/// The same, because `--fail-on-all-exempt-ddl` was given and only new tables were changed.
+pub const EXIT_ALL_DDL_EXEMPT: i32 = EXIT_TAP_BYPASSED;
 pub const TAP_BYPASSED_HELP: &str = "The tests passed, but none of their queries went through the Rowtrap tap, so nothing was checked. Set DATABASE_URL in the environment Rowtrap runs in (not inside the test command), or pass the tap's port to your app, for example DB_PORT=$ROWTRAP_PORT. If this suite really runs no queries, use --allow-zero-queries (action input: allow-zero-queries).";
 
 impl CiGateReport {
@@ -714,6 +731,16 @@ impl CiGateReport {
             .collect();
 
         let policy_ok = checks.iter().all(|c| c.passed);
+        let all_ddl_exempt = policy.block_unsafe_ddl && safety.all_ddl_exempt();
+        if policy.fail_on_all_exempt_ddl {
+            checks.push(PolicyCheck {
+                rule: RULE_ALL_EXEMPT.to_owned(),
+                limit: "an existing table".to_owned(),
+                observed: if all_ddl_exempt { "only new tables were changed" } else { "ok" }.to_owned(),
+                passed: !all_ddl_exempt,
+            });
+        }
+        let nothing_gated = policy.fail_on_all_exempt_ddl && all_ddl_exempt;
         let tap_bypassed = test_exit_code == Some(0)
             && audit.intercepted_queries == 0
             && !policy.allow_zero_queries;
@@ -721,6 +748,10 @@ impl CiGateReport {
             Some(0) if tap_bypassed => (
                 "FAIL: 0 queries intercepted, tests bypassed the tap".to_owned(),
                 EXIT_TAP_BYPASSED,
+            ),
+            Some(0) if policy_ok && nothing_gated => (
+                "FAIL: no existing table was checked, every risky migration statement was exempt".to_owned(),
+                EXIT_ALL_DDL_EXEMPT,
             ),
             Some(0) if policy_ok => ("PASS".to_owned(), 0),
             Some(0) => {
@@ -751,6 +782,8 @@ impl CiGateReport {
             checks,
             violating_chain_ranks,
             tap_bypassed,
+            all_ddl_exempt,
+            warnings: all_ddl_exempt.then(|| all_exempt_warning(safety.ddl_on_new_tables)).into_iter().collect(),
             truncation_notices: safety.truncation_notices(),
             safety,
             audit,
@@ -810,7 +843,7 @@ fn proof_card(md: &mut String, r: &CiGateReport) {
         ("N+1 chains", check(true, &[RULE_CHAINS, RULE_ELIMINATED, RULE_AMPLIFICATION], chains)),
         ("Possible loops", check(true, &[RULE_LOOPS], format!("{loops}{}", if listed_only { " (listed only)" } else { "" }))),
         ("Unbounded `SELECT`s", check(r.policy.max_unbounded_rows > 0, &[RULE_UNBOUNDED], unbounded.to_string())),
-        ("Dangerous migration locks", check(r.policy.block_unsafe_ddl, &[RULE_DDL, RULE_LOCK_TIMEOUT], locks_line(safety))),
+        ("Dangerous migration locks", check(r.policy.block_unsafe_ddl, &[RULE_DDL, RULE_LOCK_TIMEOUT, RULE_ALL_EXEMPT], locks_line(safety))),
         ("Baseline", baseline_line(r)),
     ] {
         let _ = writeln!(md, "| **{name}** | {value} |");
@@ -820,6 +853,9 @@ fn proof_card(md: &mut String, r: &CiGateReport) {
 
 /// Locks that also stop reads are an outage of their own kind, so they are counted apart.
 fn locks_line(safety: &SafetyFindings) -> String {
+    if safety.all_ddl_exempt() {
+        return format!("⚠️ **No existing table was checked**: {} on new tables only", counted(safety.ddl_on_new_tables, "statement"));
+    }
     let reads = safety.unsafe_ddl.iter().filter(|d| d.blocks_reads()).count();
     let escalated = safety.unsafe_ddl.iter().filter(|d| d.is_escalated()).count();
     let waits = safety.unsafe_ddl.iter().filter(|d| d.rule == DdlRule::DdlWithoutLockTimeout).count();
@@ -904,6 +940,9 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
     let _ = writeln!(md);
     if r.tap_bypassed {
         let _ = writeln!(md, "> {TAP_BYPASSED_HELP}\n");
+    }
+    for warning in &r.warnings {
+        let _ = writeln!(md, "> [!WARNING]\n> {warning}\n");
     }
     let _ = writeln!(md, "| Policy | Limit | Observed | Result |");
     let _ = writeln!(md, "|---|---:|---:|:---:|");
@@ -1034,7 +1073,7 @@ pub fn render_ci_markdown(r: &CiGateReport) -> String {
     for notice in &r.truncation_notices {
         let _ = writeln!(md, "\n**{notice}**");
     }
-    if r.safety.ddl_on_new_tables > 0 {
+    if r.safety.ddl_on_new_tables > 0 && !r.all_ddl_exempt {
         let _ = writeln!(md, "\n_Migration check: {}_", new_table_note(r.safety.ddl_on_new_tables));
     }
     md
@@ -1195,6 +1234,7 @@ pub fn render_ci_junit(r: &CiGateReport) -> String {
         ("unbounded_selects", r.safety.unbounded_selects_total),
         ("unsafe_ddl", r.safety.unsafe_ddl_total),
         ("ddl_on_new_tables", r.safety.ddl_on_new_tables),
+        ("ddl_on_existing_tables", r.safety.ddl_on_existing_tables),
         ("possible_loops", r.safety.possible_loops_total),
     ];
     if let Some(b) = &r.baseline {
@@ -1548,7 +1588,9 @@ fn render_safety_html(h: &mut String, safety: &SafetyFindings, policy: &CiPolicy
     for notice in safety.truncation_notices() {
         let _ = write!(h, "<p><strong>{}</strong></p>", html_escape(&notice));
     }
-    if safety.ddl_on_new_tables > 0 {
+    if policy.block_unsafe_ddl && safety.all_ddl_exempt() {
+        let _ = write!(h, "<p><strong>{}</strong></p>", html_escape(&all_exempt_warning(safety.ddl_on_new_tables)));
+    } else if safety.ddl_on_new_tables > 0 {
         let _ = write!(
             h,
             "<p class=\"note\">Migration check: {}</p>",
@@ -2063,13 +2105,63 @@ pub(crate) mod tests {
             "❌ **2 blocking reads and writes** (`ACCESS EXCLUSIVE`, 1 held from earlier in the transaction), 1 blocking writes only, 4 more not listed (1 statement on new tables not counted)"
         );
         assert_eq!(line(vec![lock(CheckWithoutNotValid, None)], 0, 0), "❌ **1 blocking reads and writes** (`ACCESS EXCLUSIVE`)");
-        assert_eq!(line(vec![], 0, 3), "0 (3 statements on new tables not counted)");
+        assert_eq!(line(vec![], 0, 3), "⚠️ **No existing table was checked**: 3 statements on new tables only");
         for rule in rowtrap_engine::DdlRule::ALL {
             assert_eq!(rule.blocks_reads(), rule.risk().contains("reads and writes"), "{rule:?}");
         }
         let wait = || lock(DdlWithoutLockTimeout, None);
         assert_eq!(line(vec![index(), wait(), wait()], 0, 0), "❌ 1 blocking writes only, 2 without a `lock_timeout`");
         assert_eq!(line(vec![wait()], 0, 0), "❌ 1 without a `lock_timeout`");
+    }
+
+    #[test]
+    fn a_run_that_only_changed_new_tables_says_so_everywhere() {
+        let evaluate = |on_new, on_existing, risky, fail, test_exit| {
+            let safety = SafetyFindings {
+                ddl_on_new_tables: on_new,
+                ddl_on_existing_tables: on_existing,
+                unsafe_ddl: (0..risky).map(|_| lock(rowtrap_engine::DdlRule::SetNotNull, None)).collect(),
+                unsafe_ddl_total: risky,
+                ..SafetyFindings::default()
+            };
+            let policy = CiPolicy { block_unsafe_ddl: true, fail_on_all_exempt_ddl: fail, ..CiPolicy::default() };
+            CiGateReport::evaluate(sample_audit(vec![]), policy, vec![], Some(test_exit), String::new(), safety)
+        };
+        let says_so = |r: &CiGateReport| {
+            let html = {
+                let mut h = String::new();
+                render_safety_html(&mut h, &r.safety, &r.policy);
+                h
+            };
+            let json = serde_json::to_value(r).unwrap();
+            let shown = [
+                render_ci_markdown(r).contains("> [!WARNING]\n> No existing table was checked. All 3 migration statements"),
+                card(r, "Dangerous migration locks").contains("**No existing table was checked**: 3 statements on new tables only"),
+                html.contains("<strong>No existing table was checked."),
+                json["all_ddl_exempt"] == true && json["warnings"][0].as_str().is_some_and(|w| w.contains("base-migrate-command")),
+            ];
+            assert!(shown.iter().all(|s| *s == shown[0]), "{shown:?}");
+            shown[0]
+        };
+        let warned = evaluate(3, 0, 0, false, 0);
+        assert_eq!((warned.verdict.as_str(), warned.exit_code), ("PASS", 0));
+        assert!(says_so(&warned));
+        let failed = evaluate(3, 0, 0, true, 0);
+        assert_eq!(failed.exit_code, EXIT_ALL_DDL_EXEMPT);
+        assert!(failed.verdict.contains("no existing table was checked"), "{}", failed.verdict);
+        assert!(says_so(&failed) && render_ci_junit(&failed).contains("fail-on-all-exempt-ddl: only new tables were changed"));
+        assert!(card(&failed, "Dangerous migration locks").starts_with("❌ "));
+        // An existing table was changed, safely or not, or there was nothing risky at all.
+        for (on_new, on_existing, risky, exit) in [(3, 1, 0, 0), (3, 1, 1, EXIT_POLICY_VIOLATION), (0, 0, 0, 0)] {
+            let r = evaluate(on_new, on_existing, risky, true, 0);
+            assert_eq!(r.exit_code, exit);
+            assert!(!says_so(&r));
+        }
+        // Failed tests keep their own exit code, and so does a check that found something.
+        assert_eq!(evaluate(3, 0, 0, true, 7).exit_code, 7);
+        let mut chains = evaluate(3, 0, 0, true, 0);
+        chains = CiGateReport::evaluate(sample_audit(vec![sample_chain()]), chains.policy, vec![], Some(0), String::new(), chains.safety);
+        assert_eq!(chains.exit_code, EXIT_POLICY_VIOLATION);
     }
 
     #[test]
