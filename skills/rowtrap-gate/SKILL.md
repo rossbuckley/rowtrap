@@ -19,7 +19,7 @@ rowtrap ci-gate --upstream 127.0.0.1:5432 --json-out /tmp/rowtrap-agent/report.j
 echo "exit $?"
 ```
 
-- Prefer the tests that cover what you changed. They must load at least 3 parent rows, or an N+1 cannot show up.
+- Prefer the tests that cover what you changed. They must look up at least 3 different keys, or an N+1 cannot show up. Rows that share a foreign key count once, so don't point all test rows at the same record.
 - For a migration, add `--block-unsafe-ddl` and run the migration command instead of the tests. Start from a database that already has the old schema.
 - If `ROWTRAP_BASELINE` is set, or the repository root has a `.rowtrap-baseline.json`, add `--baseline <path>` with that file. It lists known problems, so Rowtrap fails only on new ones.
 - If `rowtrap` is missing, stop and tell the user: https://github.com/rossbuckley/rowtrap#run-it-locally-or-in-other-ci
