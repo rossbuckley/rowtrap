@@ -20,7 +20,7 @@ It depends on the check:
 
 | Check | What your tests need |
 |---|---|
-| N+1 | at least 3 different parent rows. List, API and integration tests often have them; unit tests often don't |
+| N+1 | a loop that looks up at least 3 different keys. Rows that point to the same record count once. List, API and integration tests often have such loops; unit tests often don't |
 | Unbounded `SELECT` | a query that really returns 1,000 rows. Lower `max-unbounded-rows` if your test data is small |
 | Migration locks | no rows at all, but the check is opt-in, and the table has to exist before the run |
 
